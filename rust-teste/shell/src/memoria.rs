@@ -23,6 +23,7 @@ use comum::windows::Win32::Graphics::Dxgi::IDXGIDevice3;
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::Media::Audio::*;
 use comum::windows::Win32::System::Com::*;
+use comum::windows::Win32::System::Diagnostics::ToolHelp::*;
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::UI::Accessibility::*;
@@ -33,17 +34,24 @@ use crate::{log, shell, ui};
 
 const T_MEM: usize = 0x4D454D;
 const NAP_AFTER: u32 = 30000; // escondido há 30 s
+const TRIM_AFTER_NAP: u32 = 15000; // compacta working set 15 s após entrar em soneca
+const RETRIM_PRESSURE_MS: u32 = 120000; // sob pressão alta/crítica, recompacta a cada 2 min
 const HELPERS_EVERY: u32 = 300000; // ajudantes: a cada 5 min
 
 #[derive(Default)]
 struct Nap {
     exe: String,
     hidden_since: u32, // 0 = à vista
+    napped_at: u32,
+    trimmed_at: u32,
     retry_at: u32,     // a soneca falhou: só tenta de novo depois disso
     napped: bool,
     wake_pending: bool,
     before: PROCESS_POWER_THROTTLING_STATE,
     had_before: bool,
+    before_mem: MEMORY_PRIORITY_INFORMATION,
+    had_mem_before: bool,
+    before_prio: u32,
 }
 #[derive(Default)]
 struct S {
@@ -183,6 +191,7 @@ fn set_throttle(pid: u32, on: bool, n: &mut Nap) -> bool {
             Err(_) => return !on && GetLastError() == ERROR_INVALID_PARAMETER,
         };
         let sz = std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32;
+        let msz = std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32;
         let mut s_ = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ..Default::default() };
         if on {
             let mut cur = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ..Default::default() };
@@ -200,19 +209,55 @@ fn set_throttle(pid: u32, on: bool, n: &mut Nap) -> bool {
             s_.StateMask = n.before.StateMask;
         }
         let ok = SetProcessInformation(h, ProcessPowerThrottling, &s_ as *const _ as *const _, sz).is_ok();
-        let exited = if !on && !ok {
+        let mut ok_all = ok;
+        if on && ok {
+            let mut mcur = MEMORY_PRIORITY_INFORMATION::default();
+            n.had_mem_before = GetProcessInformation(h, ProcessMemoryPriority, &mut mcur as *mut _ as *mut _, msz).is_ok();
+            n.before_mem = mcur;
+            if !n.had_mem_before || mcur.MemoryPriority.0 > MEMORY_PRIORITY_LOW.0 {
+                let low = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_LOW };
+                let _ = SetProcessInformation(h, ProcessMemoryPriority, &low as *const _ as *const _, msz);
+            }
+            let pcur = GetPriorityClass(h);
+            n.before_prio = pcur;
+            if pcur == NORMAL_PRIORITY_CLASS.0 {
+                let _ = SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS);
+            }
+        } else if !on {
+            if n.had_mem_before {
+                let restore_mem = if n.before_mem.MemoryPriority.0 != 0 {
+                    n.before_mem
+                } else {
+                    MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_NORMAL }
+                };
+                if SetProcessInformation(h, ProcessMemoryPriority, &restore_mem as *const _ as *const _, msz).is_err() {
+                    ok_all = false;
+                }
+            } else {
+                let norm = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_NORMAL };
+                let _ = SetProcessInformation(h, ProcessMemoryPriority, &norm as *const _ as *const _, msz);
+            }
+            if n.before_prio == NORMAL_PRIORITY_CLASS.0 && GetPriorityClass(h) == BELOW_NORMAL_PRIORITY_CLASS.0 {
+                if SetPriorityClass(h, NORMAL_PRIORITY_CLASS).is_err() {
+                    ok_all = false;
+                }
+            }
+        }
+        let exited = if !on && !ok_all {
             let mut code = 0u32;
             GetExitCodeProcess(h, &mut code).is_ok() && code != 259 // STILL_ACTIVE
         } else {
             false
         };
         let _ = CloseHandle(h);
-        ok || exited
+        ok_all || exited
     }
 }
 fn restore_nap(pid: u32, n: &mut Nap, why: &str) -> bool {
     if set_throttle(pid, false, n) {
         n.napped = false;
+        n.napped_at = 0;
+        n.trimmed_at = 0;
         n.wake_pending = false;
         log!("memoria: {} acordou ({why})", n.exe);
         true
@@ -232,8 +277,20 @@ fn wake_nap(pid: u32, n: &mut Nap, why: &str) {
     restore_nap(pid, n, why);
 }
 fn wake(pid: u32, why: &str) {
-    let Some(n) = s().procs.get_mut(&pid) else { return };
-    wake_nap(pid, n, why);
+    let st = s();
+    let exe = st.procs.get(&pid).map(|n| n.exe.clone()).unwrap_or_default();
+    if exe.is_empty() {
+        if let Some(n) = st.procs.get_mut(&pid) {
+            wake_nap(pid, n, why);
+        }
+        return;
+    }
+    let siblings: Vec<u32> = st.procs.iter().filter(|(_, n)| n.exe == exe).map(|(p, _)| *p).collect();
+    for p in siblings {
+        if let Some(n) = st.procs.get_mut(&p) {
+            wake_nap(p, n, why);
+        }
+    }
 }
 fn trim(pid: u32) {
     unsafe {
@@ -305,10 +362,34 @@ struct WindowSnapshot {
     any: HashSet<u32>,
     visible: HashSet<u32>,
     foreground: u32,
+    /// Todos os PIDs pertencentes aos executáveis com janela (inclui subprocessos sem janela, ex. Chrome/Electron)
+    proc_exes: HashMap<u32, String>,
 }
 enum NapUpdate {
     Windows(WindowSnapshot),
     Audio(HashSet<u32>),
+}
+fn collect_proc_exes(app_pids: &HashSet<u32>) -> HashMap<u32, String> {
+    let mut all: Vec<(u32, String)> = Vec::new();
+    let mut app_exes: HashSet<String> = HashSet::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return HashMap::new() };
+        let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ok = Process32FirstW(snap, &mut pe).is_ok();
+        while ok {
+            let n = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+            let exe = String::from_utf16_lossy(&pe.szExeFile[..n]).to_lowercase();
+            if !exe.is_empty() && !excluded(&exe) {
+                if app_pids.contains(&pe.th32ProcessID) {
+                    app_exes.insert(exe.clone());
+                }
+                all.push((pe.th32ProcessID, exe));
+            }
+            ok = Process32NextW(snap, &mut pe).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    all.into_iter().filter(|(_, exe)| app_exes.contains(exe)).collect()
 }
 fn scan_windows() -> WindowSnapshot {
     let mut sc = unsafe {
@@ -321,7 +402,8 @@ fn scan_windows() -> WindowSnapshot {
     }
     let mut foreground = 0u32;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground)) };
-    WindowSnapshot { any: sc.any, visible: sc.visible, foreground }
+    let proc_exes = collect_proc_exes(&sc.any);
+    WindowSnapshot { any: sc.any, visible: sc.visible, foreground, proc_exes }
 }
 fn wait_worker(stop: &AtomicBool) -> bool {
     for _ in 0..40 {
@@ -391,13 +473,14 @@ fn nap_tick(now: u32) {
         return;
     }
     let Some(scan) = st.window_scan.as_ref() else { return };
-    let (any, visible, fg_pid) = (scan.any.clone(), scan.visible.clone(), scan.foreground);
+    let (any, visible, fg_pid, proc_exes) = (scan.any.clone(), scan.visible.clone(), scan.foreground, scan.proc_exes.clone());
     let (audio, audio_ready) = (st.audio.clone(), st.audio_ready);
+    let level = st.level;
 
     // processos que sumiram (ou ficaram sem janela: Discord e Spotify fechados para a bandeja continuam rodando); em
     // soneca, acordam antes de sair da lista (sem isso o modo de eficiência ficava ligado para sempre)
     st.procs.retain(|pid, n| {
-        if any.contains(pid) {
+        if any.contains(pid) || proc_exes.contains_key(pid) {
             return true;
         }
         if n.napped && !restore_nap(*pid, n, "sem janela") {
@@ -406,16 +489,19 @@ fn nap_tick(now: u32) {
         false
     });
     // por programa, não por processo: o Chrome toca o som num processo à parte; se qualquer processo do mesmo exe toca
-    // som ou está à vista, o programa inteiro fica acordado
+    // som ou está à vista, o programa inteiro fica acordado (e se dormir, todos os subprocessos dormem juntos)
     let sound_exe: HashSet<String> = audio.iter().map(|&a| exe_of_cached_in(st, a, now)).filter(|e| !e.is_empty()).collect();
     let mut shown_exe = HashSet::new();
     for &pid in &any {
-        let n = st.procs.entry(pid).or_insert_with(|| Nap { exe: exe_of(pid), ..Default::default() });
+        let n = st.procs.entry(pid).or_insert_with(|| Nap { exe: proc_exes.get(&pid).cloned().unwrap_or_else(|| exe_of(pid)), ..Default::default() });
         if visible.contains(&pid) || pid == fg_pid {
             shown_exe.insert(n.exe.clone());
         }
     }
-    let pids: Vec<u32> = any.iter().copied().collect();
+    for (pid, exe) in &proc_exes {
+        st.procs.entry(*pid).or_insert_with(|| Nap { exe: exe.clone(), ..Default::default() });
+    }
+    let pids: Vec<u32> = st.procs.keys().copied().collect();
     for pid in pids {
         let n = st.procs.get_mut(&pid).unwrap();
         let sound = audio.contains(&pid) || sound_exe.contains(&n.exe);
@@ -433,9 +519,19 @@ fn nap_tick(now: u32) {
         if !n.napped && now.wrapping_sub(n.hidden_since) >= NAP_AFTER && (n.retry_at == 0 || now.wrapping_sub(n.retry_at) as i32 >= 0) {
             if set_throttle(pid, true, n) {
                 n.napped = true;
+                n.napped_at = now.max(1);
+                n.trimmed_at = 0;
                 log!("memoria: soneca para {} ({pid})", n.exe);
             } else {
                 n.retry_at = now.wrapping_add(600000); // não deu (elevado ou já em eficiência): tenta de novo em 10 min
+            }
+        }
+        if n.napped {
+            let should_trim = (n.trimmed_at == 0 && (now.wrapping_sub(n.napped_at) >= TRIM_AFTER_NAP || level >= 1))
+                || (level >= 1 && now.wrapping_sub(n.trimmed_at) >= RETRIM_PRESSURE_MS);
+            if should_trim {
+                trim(pid);
+                n.trimmed_at = now.max(1);
             }
         }
     }
