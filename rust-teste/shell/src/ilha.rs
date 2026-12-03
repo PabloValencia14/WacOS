@@ -103,6 +103,7 @@ const TM_PALAVRA: usize = 146;
 const TM_T3: usize = 147;
 const WM_IL_T3: u32 = WM_APP + 79;
 const WM_IL_FLOW: u32 = WM_APP + 80;
+const WM_IL_SIMP: u32 = WM_APP + 81;
 /// a pessoa falou por cima da resposta (voz::vigia_interrupcao): a Ilha já se calou e a gravação segue
 const WM_IL_INTERROMPE: u32 = WM_APP + 31;
 static SEM_OUVIR: AtomicBool = AtomicBool::new(false);
@@ -181,6 +182,7 @@ enum Mode {
     Peek,
     Open,
     Ia,
+    FlowLive,
 }
 const TAB_HOME: usize = 0;
 const TAB_TIMER: usize = 1;
@@ -504,6 +506,7 @@ struct S {
     self_copy: bool,
     shelf: Vec<String>,
     shelf_icons: HashMap<String, Option<ID2D1Bitmap>>,
+    simp_thumbs: HashMap<String, Option<ID2D1Bitmap>>,
     st: Stats,
     last_idle: u64,
     last_kern: u64,
@@ -603,6 +606,7 @@ fn s() -> &'static mut S {
         self_copy: false,
         shelf: Vec::new(),
         shelf_icons: HashMap::new(),
+        simp_thumbs: HashMap::new(),
         st: Stats::default(),
         last_idle: 0,
         last_kern: 0,
@@ -1645,6 +1649,8 @@ fn want() -> Mode {
     }
     if !st.on || st.full {
         Mode::Hidden
+    } else if st.flow.live.state != flow::LiveState::Idle && !st.open_on {
+        Mode::FlowLive
     } else if st.peek_on {
         Mode::Peek
     } else if st.hud_on {
@@ -1692,6 +1698,17 @@ fn size_of(m: Mode) -> Size {
             sz(pw + 38.0, st.bar_pt + ph, 19.0, 24.0)
         };
     }
+    if m == Mode::FlowLive {
+        let has_prev = !st.flow.live.preview.trim().is_empty();
+        let body_h = if has_prev { 86.0 } else { 52.0 };
+        return if !notch() {
+            sz(344.0, body_h, 24.0, 24.0)
+        } else if liquid::leopard() {
+            sz(344.0, st.bar_pt + body_h, 0.0, 10.0)
+        } else {
+            sz(344.0 + 24.0, st.bar_pt + body_h, 12.0, 22.0)
+        };
+    }
     if m == Mode::Ia {
         return if !notch() {
             sz(IA_W, ia_corpo(), 20.0, 20.0)
@@ -1711,7 +1728,7 @@ fn size_of(m: Mode) -> Size {
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
                 Mode::Open => sz(OPEN_W, h + BODY_H + letra_h(), 0.0, 10.0),
-                Mode::Hidden | Mode::Ia => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
+                Mode::Hidden | Mode::Ia | Mode::FlowLive => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
             };
         }
         return match m {
@@ -1720,7 +1737,7 @@ fn size_of(m: Mode) -> Size {
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
             Mode::Open => sz(OPEN_W + 38.0, h + BODY_H + letra_h(), 19.0, 24.0), // com as orelhas (19 em cima, 24 embaixo)
-            Mode::Hidden | Mode::Ia => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
+            Mode::Hidden | Mode::Ia | Mode::FlowLive => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
         };
     }
     match m {
@@ -1738,7 +1755,7 @@ fn size_of(m: Mode) -> Size {
             };
             sz(OPEN_W, 28.0 + BODY_H + letra_h(), r, r)
         }
-        Mode::Hidden | Mode::Ia => sz(90.0, 14.0, 7.0, 7.0),
+        Mode::Hidden | Mode::Ia | Mode::FlowLive => sz(90.0, 14.0, 7.0, 7.0),
     }
 }
 fn update_timers() {
@@ -1770,6 +1787,7 @@ fn update_timers() {
         // a IA: barrinhas e pontinhos a 30 q/s só enquanto ouve, pensa ou fala
         let a = ia();
         let mut tick = st.shown && st.mode == Mode::Ia && (matches!(a.fase, IaFase::Ouvindo | IaFase::Pensando) || (a.fase == IaFase::Resposta && (!a.fim_marcado || a.mascote)));
+        tick = tick || (st.shown && st.mode == Mode::FlowLive && st.flow.live.state != flow::LiveState::Idle);
         // a prévia das expressões, o cursor piscando e a conversa no painel
         tick = tick || (st.shown && st.mode == Mode::Open && st.tab == TAB_IA && a.mascote && a.sub == SUB_PERSONALIZAR);
         tick = tick || (st.shown && st.mode == Mode::Open && (a.digitando || (a.no_painel && a.fase != IaFase::Nada)));
@@ -1860,8 +1878,8 @@ fn update() {
     }
     let now = anim::now();
     if m != st.mode {
-        let big = matches!(m, Mode::Open | Mode::Peek | Mode::Ia);
-        let was_big = matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia);
+        let big = matches!(m, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive);
+        let was_big = matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive);
         st.spring_kind = if big {
             1
         } else if was_big {
@@ -3435,6 +3453,92 @@ fn t3_status_label(t: &t3code::ActiveThread) -> (String, Cor) {
     };
     (lbl, col(0.35, 0.76, 1.0, 1.0))
 }
+unsafe fn draw_flow_live(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let f = fonts();
+    let live = &st.flow.live;
+    let top = b.top + if notch() { st.bar_pt } else { 0.0 };
+    let (l, r) = (b.left + 16.0, b.right - 16.0);
+    let cy = top + 25.0;
+
+    let (dot_col, status_txt) = match live.state {
+        flow::LiveState::Recording => (
+            hexcor(0xff7464, 1.0),
+            if live.elapsed.is_empty() { "0:00".to_string() } else { live.elapsed.clone() },
+        ),
+        flow::LiveState::Processing => (
+            hexcor(0xf59e0b, 1.0),
+            if live.elapsed.is_empty() { tr_pick("Transcrevendo", "Transcribing") } else { live.elapsed.clone() },
+        ),
+        flow::LiveState::Success => (hexcor(0xb9e957, 1.0), "[OK]".to_string()),
+        flow::LiveState::Idle => (hexcor(0xb9e957, 1.0), String::new()),
+    };
+
+    let pulse = t3_pulse();
+    let dot_pt = pt(l + 6.0, cy);
+    br.SetColor(&tinta(&col(dot_col.r, dot_col.g, dot_col.b, 0.30 * pulse)));
+    dc.FillEllipse(&ell(dot_pt, 7.5, 7.5), br);
+    br.SetColor(&tinta(&dot_col));
+    dc.FillEllipse(&ell(dot_pt, 3.8, 3.8), br);
+
+    let ink = hexcor(0xf1f4e8, 1.0);
+    let right_w = if live.state == flow::LiveState::Processing { 96.0 } else { 54.0 };
+    text(dc, br, &status_txt, &f.small_r, rf(r - right_w, cy - 9.0, r, cy + 9.0), ink);
+
+    let wave_l = l + 22.0;
+    let wave_r = r - right_w - 10.0;
+    let wave_w = (wave_r - wave_l).max(20.0);
+    let t = (anim::now() / 160.0) as f32;
+    match live.state {
+        flow::LiveState::Recording => {
+            let n = 18usize;
+            let gap = 3.0;
+            let bw = ((wave_w - gap * (n as f32 - 1.0)) / n as f32).clamp(2.0, 4.0);
+            let total_w = n as f32 * bw + (n - 1) as f32 * gap;
+            let x0 = wave_l + (wave_w - total_w) / 2.0;
+            let lvl = (live.level_milli as f32 / 1000.0).clamp(0.05, 1.0);
+            let lime = hexcor(0xb9e957, 1.0);
+            br.SetColor(&tinta(&lime));
+            for i in 0..n {
+                let env = 0.55 + 0.45 * (t + i as f32 * 0.7).sin().abs();
+                let h = (4.0 + 18.0 * lvl * env).clamp(3.5, 22.0);
+                let bx = x0 + i as f32 * (bw + gap);
+                dc.FillRoundedRectangle(&comum::rr(rf(bx, cy - h / 2.0, bx + bw, cy + h / 2.0), bw / 2.0, bw / 2.0), br);
+            }
+        }
+        flow::LiveState::Processing => {
+            let n = 10usize;
+            let gap = 3.5;
+            let bw = 2.6;
+            let total_w = n as f32 * bw + (n - 1) as f32 * gap;
+            let x0 = wave_l + (wave_w - total_w) / 2.0;
+            br.SetColor(&tinta(&dot_col));
+            for i in 0..n {
+                let h = 4.0 + 8.0 * (0.5 + 0.5 * (t * 1.4 + i as f32 * 0.65).sin());
+                let bx = x0 + i as f32 * (bw + gap);
+                dc.FillRoundedRectangle(&comum::rr(rf(bx, cy - h / 2.0, bx + bw, cy + h / 2.0), bw / 2.0, bw / 2.0), br);
+            }
+        }
+        flow::LiveState::Success => {
+            text(dc, br, &tr_pick("Ditado pronto", "Dictation ready"), &f.small, rf(wave_l, cy - 9.0, wave_r, cy + 9.0), hexcor(0xb9e957, 1.0));
+        }
+        flow::LiveState::Idle => {}
+    }
+
+    let prev = live.preview.trim();
+    if !prev.is_empty() && b.bottom - (top + 48.0) >= 18.0 {
+        let shown = if prev.chars().count() > 110 {
+            let tail: String = prev.chars().rev().take(107).collect::<String>().chars().rev().collect();
+            format!("...{tail}")
+        } else {
+            prev.to_string()
+        };
+        let tf = fonte_painel(11.5, DWRITE_FONT_WEIGHT_NORMAL);
+        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        text(dc, br, &shown, &tf, rf(l, top + 46.0, r, b.bottom - 8.0), ink);
+    }
+}
+
 unsafe fn draw_flow_wing(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, closed_box: RectF, right_x: f32, cy: f32) {
     let st = s();
     if !st.flow.recording {
@@ -5919,24 +6023,26 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let len = if st.m.len > 1.0 { st.m.len } else { crate::letra::duracao() };
     let tl = has && len > 1.0;
     let pos = if has { (st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len.max(0.0)) } else { 0.0 };
-    let ty = tp + if compact_h { 78.0 } else { 106.0 };
-    let trk = rf(x, ty - 1.8, r, ty + 1.8);
-    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.16)));
-    dc.FillRoundedRectangle(&comum::rr(trk, 1.8, 1.8), br);
-    if tl {
-        let fr = (pos / len) as f32;
-        let kx = trk.left + (trk.right - trk.left) * fr;
-        if let Some(g) = degrade(dc, pt(trk.left, 0.0), pt(trk.right, 0.0), &[(0.0, WHITE), (1.0, clarear(tc, 0.8))]) {
-            dc.FillRoundedRectangle(&comum::rr(rf(trk.left, trk.top, kx, trk.bottom), 1.8, 1.8), &g);
+    if has {
+        let ty = tp + if compact_h { 78.0 } else { 106.0 };
+        let trk = rf(x, ty - 1.8, r, ty + 1.8);
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.16)));
+        dc.FillRoundedRectangle(&comum::rr(trk, 1.8, 1.8), br);
+        if tl {
+            let fr = (pos / len) as f32;
+            let kx = trk.left + (trk.right - trk.left) * fr;
+            if let Some(g) = degrade(dc, pt(trk.left, 0.0), pt(trk.right, 0.0), &[(0.0, WHITE), (1.0, clarear(tc, 0.8))]) {
+                dc.FillRoundedRectangle(&comum::rr(rf(trk.left, trk.top, kx, trk.bottom), 1.8, 1.8), &g);
+            }
+            let quente = hover(HitId::Seek, 0);
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.25)));
+            dc.FillEllipse(&ell(pt(kx, ty), 8.0, 8.0), br);
+            br.SetColor(&tinta(&WHITE));
+            dc.FillEllipse(&ell(pt(kx, ty), if quente { 5.6 } else { 4.8 }, if quente { 5.6 } else { 4.8 }), br);
+            add_hit(HitId::Seek, rf(trk.left, ty - 8.0, trk.right, ty + 8.0), 0);
+            text(dc, br, &clock_floor(pos), &f.small, rf(x, ty + 7.0, x + 80.0, ty + 21.0), clarear(tc, 0.6));
+            text(dc, br, &format!("−{}", clock_floor(len - pos)), &f.small_r, rf(r - 80.0, ty + 7.0, r, ty + 21.0), clarear(tc, 0.6));
         }
-        let quente = hover(HitId::Seek, 0);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.25)));
-        dc.FillEllipse(&ell(pt(kx, ty), 8.0, 8.0), br);
-        br.SetColor(&tinta(&WHITE));
-        dc.FillEllipse(&ell(pt(kx, ty), if quente { 5.6 } else { 4.8 }, if quente { 5.6 } else { 4.8 }), br);
-        add_hit(HitId::Seek, rf(trk.left, ty - 8.0, trk.right, ty + 8.0), 0);
-        text(dc, br, &clock_floor(pos), &f.small, rf(x, ty + 7.0, x + 80.0, ty + 21.0), clarear(tc, 0.6));
-        text(dc, br, &format!("−{}", clock_floor(len - pos)), &f.small_r, rf(r - 80.0, ty + 7.0, r, ty + 21.0), clarear(tc, 0.6));
     }
     // os botões: a letra à esquerda, anterior / play grande / próxima no meio, o volume à direita
     let cy = art.bottom + if compact_h { 24.0 } else { 36.0 };
@@ -6038,19 +6144,48 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
             let card = rf(cx0, row_t, cx0 + cw, row_b);
             let q = hover(HitId::SimpItem, i as i32);
             cartao(dc, br, card, 10.0, q);
-            let s_ = match it.kind {
-                simpmusic::SimpKind::Album => "square.stack.fill",
-                simpmusic::SimpKind::Playlist => "music.note.list",
-                simpmusic::SimpKind::Song => "music.note",
+            let thumb_r = rf(card.left + 5.0, card.top + 4.0, card.left + 35.0, card.top + 34.0);
+            let bmp = if it.thumb_url.is_empty() {
+                None
+            } else {
+                if !st.simp_thumbs.contains_key(&it.thumb_url) {
+                    if let Some((w, h, px)) = simpmusic::thumb_pixels(&it.thumb_url) {
+                        let b = ui::bitmap(&dc.cast().unwrap(), w, h, &px);
+                        st.simp_thumbs.insert(it.thumb_url.clone(), b);
+                    }
+                }
+                st.simp_thumbs.get(&it.thumb_url).and_then(|o| o.clone())
             };
-            sym(dc, br, s_, rf(card.left + 8.0, card.top + 11.0, card.left + 22.0, card.top + 25.0), WHITE);
-            text(dc, br, &it.title, &f.small, rf(card.left + 26.0, card.top + 4.0, card.right - 8.0, card.top + 20.0), WHITE);
-            text(dc, br, &it.subtitle, &f.small, rf(card.left + 26.0, card.top + 19.0, card.right - 8.0, card.bottom - 3.0), GRAY);
+            if let Some(a) = bmp {
+                let bs = a.GetSize();
+                let side = bs.width.min(bs.height);
+                let src = rf((bs.width - side) / 2.0, (bs.height - side) / 2.0, (bs.width + side) / 2.0, (bs.height + side) / 2.0);
+                let g = ui::d2d().CreateRoundedRectangleGeometry(&comum::rr(thumb_r, 6.0, 6.0)).ok();
+                let has_clip = g.is_some();
+                if let Some(g) = g {
+                    layer_op(dc, 1.0, Some(g.cast().unwrap()), None, INF);
+                }
+                dc.DrawBitmap(&a, Some(&thumb_r), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&src), None);
+                if has_clip {
+                    dc.PopLayer();
+                }
+            } else {
+                br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.10)));
+                dc.FillRoundedRectangle(&comum::rr(thumb_r, 6.0, 6.0), br);
+                let s_ = match it.kind {
+                    simpmusic::SimpKind::Album => "square.stack.fill",
+                    simpmusic::SimpKind::Playlist => "music.note.list",
+                    simpmusic::SimpKind::Song => "music.note",
+                };
+                sym(dc, br, s_, rf(thumb_r.left + 8.0, thumb_r.top + 8.0, thumb_r.right - 8.0, thumb_r.bottom - 8.0), WHITE);
+            }
+            text(dc, br, &it.title, &f.small, rf(card.left + 42.0, card.top + 4.0, card.right - 8.0, card.top + 20.0), WHITE);
+            text(dc, br, &it.subtitle, &f.small, rf(card.left + 42.0, card.top + 19.0, card.right - 8.0, card.bottom - 3.0), GRAY);
             add_hit(HitId::SimpItem, card, i as i32);
         }
         vt = row_b + 6.0;
     }
-    if ca.bottom - vt >= 18.0 {
+    if has && ca.bottom - vt >= 18.0 {
         draw_visualizer(dc, br, rf(l, vt, r, ca.bottom));
     }
 }
@@ -6794,6 +6929,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             draw_priv_dot(dc, br, closed_box)
         }
         Mode::Ia => draw_ia(dc, br, b),
+        Mode::FlowLive => draw_flow_live(dc, br, b),
         Mode::Media | Mode::Timer => {
             if m == Mode::Media {
                 // com o mascote: ele de fones ao lado da capa, balançando a cabeça (como no vídeo)
@@ -7108,7 +7244,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     if painel_grande {
         fill = col(0.0, 0.0, 0.0, 1.0);
     }
-    if st.painel_estilo == "flow" && !usa_vidro() {
+    if (st.painel_estilo == "flow" || st.mode == Mode::FlowLive) && !usa_vidro() {
         fill = hexcor(0x101012, 0.98);
     }
     if usa_vidro() {
@@ -7182,7 +7318,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     st.hits.clear();
     let delay = if st.mode == Mode::Open {
         0.0
-    } else if matches!(st.prev, Mode::Open | Mode::Peek | Mode::Ia) {
+    } else if matches!(st.prev, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive) {
         110.0
     } else {
         40.0
@@ -7721,6 +7857,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             update();
             return LRESULT(0);
         }
+        WM_IL_SIMP => {
+            update();
+            return LRESULT(0);
+        }
         WM_IL_T3 => {
             st.t3 = t3code::snapshot();
             let mut chosen: Option<t3code::T3Notice> = None;
@@ -8000,7 +8140,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
                 TM_HOVER => {
                     let _ = KillTimer(h, TM_HOVER);
-                    if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia) {
+                    if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive) {
                         if st.mode == Mode::Timer {
                             st.tab = TAB_TIMER;
                         }
@@ -8319,7 +8459,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 let _ = KillTimer(h, TM_SAIDA); // voltou: não fecha
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut t);
-                if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia) {
+                if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia | Mode::FlowLive) {
                     SetTimer(h, TM_HOVER, 200, None); // passar o ponteiro abre
                 }
             }
@@ -8455,6 +8595,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             if st.mode == Mode::Ia {
                 return LRESULT(0); // a IA: só a bolinha e o X respondem ao clique
+            }
+            if st.mode == Mode::FlowLive {
+                flow::focus_app();
+                return LRESULT(0);
             }
             if st.mode == Mode::Peek {
                 let click = st.peek.click.take();
@@ -8772,6 +8916,7 @@ pub fn reload() {
             std::thread::spawn(downloads_thread);
             t3code::start(st.wnd, WM_IL_T3);
             flow::start(st.wnd, WM_IL_FLOW);
+            simpmusic::set_notify(st.wnd, WM_IL_SIMP);
             if st.clips.is_empty() {
                 load_clips();
             }

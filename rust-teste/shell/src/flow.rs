@@ -44,11 +44,29 @@ pub struct FlowNotice {
     pub app_name: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LiveState {
+    #[default]
+    Idle,
+    Recording,
+    Processing,
+    Success,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct LiveBubble {
+    pub state: LiveState,
+    pub elapsed: String,
+    pub preview: String,
+    pub level_milli: u16,
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub available: bool,
     pub running: bool,
     pub recording: bool,
+    pub live: LiveBubble,
     pub total_dictations: usize,
     pub recent: Vec<DictationItem>,
 }
@@ -224,7 +242,7 @@ fn flow_pids() -> Vec<u32> {
         while ok {
             let n = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
             let name = String::from_utf16_lossy(&pe.szExeFile[..n]);
-            if name.eq_ignore_ascii_case("Flow.exe") {
+            if name.eq_ignore_ascii_case("Flow.exe") || name.eq_ignore_ascii_case("Flow.Windows.exe") {
                 out.push(pe.th32ProcessID);
             }
             ok = Process32NextW(snap, &mut pe).is_ok();
@@ -272,26 +290,115 @@ fn detect_recording(pids: &[u32]) -> bool {
     probe.found
 }
 
+fn json_str_field(json: &str, key: &str) -> String {
+    let pat = format!("\"{key}\":\"");
+    let Some(i) = json.find(&pat) else { return String::new() };
+    let rest = &json[i + pat.len()..];
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => {}
+                Some('t') => out.push(' '),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                }
+                Some(o) => out.push(o),
+                None => break,
+            }
+        } else if c == '"' {
+            break;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn json_num_field(json: &str, key: &str) -> f64 {
+    let pat = format!("\"{key}\":");
+    let Some(i) = json.find(&pat) else { return 0.0 };
+    let rest = json[i + pat.len()..].trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .unwrap_or(rest.len());
+    rest[..end].parse::<f64>().unwrap_or(0.0)
+}
+
+fn read_live_bubble(dir: &Path, running: bool) -> LiveBubble {
+    if !running {
+        return LiveBubble::default();
+    }
+    let Ok(raw) = std::fs::read_to_string(dir.join("notch-state.json")) else {
+        return LiveBubble::default();
+    };
+    let state = match json_str_field(&raw, "state").as_str() {
+        "recording" => LiveState::Recording,
+        "processing" => LiveState::Processing,
+        "success" => LiveState::Success,
+        _ => return LiveBubble::default(),
+    };
+    let elapsed = json_str_field(&raw, "elapsed");
+    let preview = json_str_field(&raw, "preview");
+    let lvl = (json_num_field(&raw, "level").clamp(0.0, 1.0) * 1000.0).round() as u16;
+    LiveBubble {
+        state,
+        elapsed,
+        preview,
+        level_milli: lvl,
+    }
+}
+
+fn flow_exe_path() -> Option<PathBuf> {
+    let loc = std::env::var_os("LOCALAPPDATA")?;
+    let base = PathBuf::from(loc).join("Programs").join("Flow");
+    for name in ["Flow.Windows.exe", "Flow.exe"] {
+        let p = base.join(name);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn is_installed(running: bool) -> bool {
+    running || flow_exe_path().is_some()
+}
+
 fn poll_once(dir: &Path, last_id: &mut i64) -> (Snapshot, Option<FlowNotice>) {
     let pids = flow_pids();
     let running = !pids.is_empty();
-    let recording = detect_recording(&pids);
+    if !is_installed(running) {
+        return (Snapshot::default(), None);
+    }
+    let live = read_live_bubble(dir, running);
+    let recording = live.state == LiveState::Recording || detect_recording(&pids);
     let db_path = dir.join("flow.db");
     if !db_path.exists() {
         return (
-            Snapshot { available: false, running, recording, total_dictations: 0, recent: Vec::new() },
+            Snapshot { available: false, running, recording, live, total_dictations: 0, recent: Vec::new() },
             None,
         );
     }
     let Some(api) = sqlite_api() else {
         return (
-            Snapshot { available: false, running, recording, total_dictations: 0, recent: Vec::new() },
+            Snapshot { available: false, running, recording, live, total_dictations: 0, recent: Vec::new() },
             None,
         );
     };
     let Some(db) = Db::open_ro(api, &db_path) else {
         return (
-            Snapshot { available: true, running, recording, total_dictations: 0, recent: Vec::new() },
+            Snapshot { available: true, running, recording, live, total_dictations: 0, recent: Vec::new() },
             None,
         );
     };
@@ -335,7 +442,7 @@ fn poll_once(dir: &Path, last_id: &mut i64) -> (Snapshot, Option<FlowNotice>) {
     }
 
     (
-        Snapshot { available: true, running, recording, total_dictations, recent },
+        Snapshot { available: true, running, recording, live, total_dictations, recent },
         notice,
     )
 }
@@ -430,7 +537,10 @@ fn watcher_loop() {
 
     let mut watch = DirWatch::open(&dir);
     loop {
-        let timeout = if last_snap.recording {
+        let live_active = last_snap.live.state != LiveState::Idle;
+        let timeout = if live_active {
+            60
+        } else if last_snap.recording {
             500
         } else if last_snap.running {
             2000
@@ -446,7 +556,7 @@ fn watcher_loop() {
             }
         };
         if changed {
-            std::thread::sleep(std::time::Duration::from_millis(180));
+            std::thread::sleep(std::time::Duration::from_millis(if live_active { 15 } else { 100 }));
         }
         let (snap, notice) = poll_once(&dir, &mut last_id);
         let snap_changed = snap != last_snap;
@@ -526,10 +636,7 @@ pub fn focus_app() {
             }
         }
     }
-    if let Ok(loc) = std::env::var("LOCALAPPDATA") {
-        let exe = PathBuf::from(loc).join("Programs").join("Flow").join("Flow.exe");
-        if exe.exists() {
-            shell::abrir(Some("open"), &exe.to_string_lossy(), "", "", SW_SHOWNORMAL);
-        }
+    if let Some(exe) = flow_exe_path() {
+        shell::abrir(Some("open"), &exe.to_string_lossy(), "", "", SW_SHOWNORMAL);
     }
 }
