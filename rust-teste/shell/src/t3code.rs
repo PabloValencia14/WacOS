@@ -913,15 +913,23 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
         }
     }
 
-fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payload: &str) -> PendingPrompt {
-    let is_input = kind.contains("input") || payload.contains("\"questions\"");
+fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, q_payload: &str, ti_payload: &str) -> PendingPrompt {
+    let payload = if !ti_payload.is_empty() { ti_payload } else { q_payload };
+    let is_input = kind.contains("input") || payload.contains("\"questions\"") || q_payload.contains("\"questions\"");
     if !is_input {
-        let req_kind = json_object_field(payload, "requestKind").unwrap_or_else(|| kind.to_string());
-        let detail = json_object_field(payload, "prompt")
-            .or_else(|| json_object_field(payload, "command"))
-            .or_else(|| json_object_field(payload, "input"))
-            .or_else(|| json_object_field(payload, "detail"))
-            .or_else(|| json_object_field(payload, "title"))
+        let req_kind = json_object_field(q_payload, "requestKind")
+            .or_else(|| json_object_field(ti_payload, "requestKind"))
+            .unwrap_or_else(|| kind.to_string());
+        let detail = json_object_field(ti_payload, "prompt")
+            .or_else(|| json_object_field(ti_payload, "command"))
+            .or_else(|| json_object_field(ti_payload, "input"))
+            .or_else(|| json_object_field(ti_payload, "detail"))
+            .or_else(|| json_object_field(ti_payload, "title"))
+            .or_else(|| json_object_field(q_payload, "prompt"))
+            .or_else(|| json_object_field(q_payload, "command"))
+            .or_else(|| json_object_field(q_payload, "input"))
+            .or_else(|| json_object_field(q_payload, "detail"))
+            .or_else(|| json_object_field(q_payload, "title"))
             .unwrap_or_default();
         return PendingPrompt {
             request_id: request_id.to_string(),
@@ -933,14 +941,16 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payl
             options: Vec::new(),
         };
     }
-    let q_slice = payload
+    let src = if ti_payload.contains("\"questions\"") { ti_payload } else { q_payload };
+    let q_slice = src
         .find("\"questions\"")
-        .map(|i| &payload[i..])
-        .unwrap_or(payload);
+        .map(|i| &src[i..])
+        .unwrap_or(src);
     let qid = json_object_field(q_slice, "id").unwrap_or_else(|| "q1".into());
     let header = json_object_field(q_slice, "header").unwrap_or_else(|| "Question".into());
     let question = json_object_field(q_slice, "question")
-        .or_else(|| json_object_field(payload, "prompt"))
+        .or_else(|| json_object_field(src, "prompt"))
+        .or_else(|| json_object_field(q_payload, "prompt"))
         .unwrap_or_else(|| header.clone());
     let mut options = Vec::new();
     if let Some(oi) = q_slice.find("\"options\"") {
@@ -948,7 +958,10 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payl
         while let Some(li) = rest.find("\"label\":\"") {
             let sub = &rest[li..];
             let label = json_object_field(sub, "label").unwrap_or_default();
-            let desc = json_object_field(sub, "description").unwrap_or_default();
+            let mut desc = json_object_field(sub, "description").unwrap_or_default();
+            if desc == label {
+                desc.clear();
+            }
             if !label.is_empty() && options.len() < 5 {
                 options.push(PromptOption { label, description: desc });
             }
@@ -970,10 +983,11 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payl
     let mut pending_requests = 0usize;
     let mut pending_prompts: Vec<PendingPrompt> = Vec::new();
     if let Some(st) = db.prepare(
-        "SELECT q.thread_id, q.kind, COALESCE(t.title, ''), COALESCE(p.title, ''), q.runtime_request_id, COALESCE(q.payload_json, '') \
+        "SELECT q.thread_id, q.kind, COALESCE(t.title, ''), COALESCE(p.title, ''), q.runtime_request_id, COALESCE(q.payload_json, ''), COALESCE(ti.payload_json, '') \
          FROM orchestration_v2_projection_runtime_requests q \
          LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = q.thread_id \
          LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+         LEFT JOIN orchestration_v2_projection_turn_items ti ON ti.node_id = q.node_id \
          WHERE q.status = 'pending' AND t.deleted_at IS NULL \
          ORDER BY q.created_at DESC",
     ) {
@@ -983,13 +997,14 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payl
             let title = st.col_str(2);
             let project = st.col_str(3);
             let req_id = st.col_str(4);
-            let payload = st.col_str(5);
+            let q_payload = st.col_str(5);
+            let ti_payload = st.col_str(6);
             if tid.is_empty() {
                 continue;
             }
             pending_requests += 1;
             if !req_id.is_empty() {
-                pending_prompts.push(parse_prompt_from_request(&req_id, &tid, &kind, &payload));
+                pending_prompts.push(parse_prompt_from_request(&req_id, &tid, &kind, &q_payload, &ti_payload));
             }
             ensure_thread(&mut threads_map, &mut order, &tid, &title, &project);
             if let Some(t) = threads_map.get_mut(&tid) {
