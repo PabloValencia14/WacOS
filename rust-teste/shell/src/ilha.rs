@@ -47,6 +47,8 @@ use crate::{anim, apps, central, liquid, log, menubar, shell, tray, ui};
 
 #[path = "t3code.rs"]
 mod t3code;
+#[path = "simpmusic.rs"]
+mod simpmusic;
 
 const WM_IL_FRAME: u32 = WM_APP + 1;
 const WM_IL_MEDIA: u32 = WM_APP + 2;
@@ -212,11 +214,14 @@ const PANEL_H0: f32 = 400.0;
 fn panel_z() -> f32 {
     if ia().panel_z > 0.0 { ia().panel_z } else { PANEL_Z_GRANDE }
 }
+fn panel_h_scale() -> f32 {
+    if (panel_z() - PANEL_Z_MEDIO).abs() < 0.01 { 0.75 } else { 1.0 }
+}
 fn panel_w() -> f32 {
     PANEL_W0 * panel_z()
 }
 fn panel_h() -> f32 {
-    PANEL_H0 * panel_z() + 6.0
+    PANEL_H0 * panel_z() * panel_h_scale() + 6.0
 }
 /// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; com a ilha média/grande (ilha_tamanho), cresce para o painel
 fn wmax() -> f32 {
@@ -384,6 +389,7 @@ enum HitId {
     T3Wing,
     T3Thread,
     T3Focus,
+    SimpItem,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -5761,19 +5767,22 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let st = s();
     let f = fonts();
     let (l, r, tp) = (ca.left, ca.right, ca.top);
+    let ch = ca.bottom - ca.top;
+    let compact_h = ch < 300.0;
     let has = st.m.has;
     let tc = cor_da_capa_suave();
     let claro = clarear(tc, 0.7);
     // a capa e a sombra colorida embaixo dela
-    let art = rf(l, tp + 4.0, l + 148.0, tp + 152.0);
+    let art_sz = if compact_h { 108.0 } else { 148.0 };
+    let art = rf(l, tp + 4.0, l + art_sz, tp + 4.0 + art_sz);
     if has {
-        mancha(dc, pt((art.left + art.right) / 2.0, art.bottom - 2.0), 84.0, 34.0, col(tc.r, tc.g, tc.b, 0.62));
+        mancha(dc, pt((art.left + art.right) / 2.0, art.bottom - 2.0), art_sz * 0.56, art_sz * 0.23, col(tc.r, tc.g, tc.b, 0.62));
     }
-    draw_art(dc, br, art, 16.0);
+    draw_art(dc, br, art, if compact_h { 12.0 } else { 16.0 });
     if has {
         add_hit(HitId::Art, art, 0);
     }
-    let x = art.right + 20.0;
+    let x = art.right + 18.0;
     // a etiqueta em pílula
     if has {
         let et = format!("{} {}", tr("Tocando no"), nome_do_app_tocando()).to_uppercase();
@@ -5799,7 +5808,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let len = if st.m.len > 1.0 { st.m.len } else { crate::letra::duracao() };
     let tl = has && len > 1.0;
     let pos = if has { (st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len.max(0.0)) } else { 0.0 };
-    let ty = tp + 106.0;
+    let ty = tp + if compact_h { 78.0 } else { 106.0 };
     let trk = rf(x, ty - 1.8, r, ty + 1.8);
     br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.16)));
     dc.FillRoundedRectangle(&comum::rr(trk, 1.8, 1.8), br);
@@ -5819,7 +5828,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         text(dc, br, &format!("−{}", clock_floor(len - pos)), &f.small_r, rf(r - 80.0, ty + 7.0, r, ty + 21.0), clarear(tc, 0.6));
     }
     // os botões: a letra à esquerda, anterior / play grande / próxima no meio, o volume à direita
-    let cy = art.bottom + 36.0;
+    let cy = art.bottom + if compact_h { 24.0 } else { 36.0 };
     let cx = (l + r) / 2.0 - 30.0;
     let ink = if has { WHITE } else { GRAY2 };
     let lr_ = around(l + 16.0, cy, 32.0, 32.0);
@@ -5898,13 +5907,41 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         dc.FillEllipse(&ell(pt(kx, cy), kr, kr), br);
         add_hit(HitId::AppVol, rf(vr.left - 6.0, cy - 11.0, vr.right + 6.0, cy + 11.0), 0);
     }
-    // a letra (se ligada) e o visualizador embaixo
-    let mut vt = cy + 32.0;
+    // a letra (se ligada), biblioteca SimpMusic e visualizador embaixo
+    let mut vt = cy + if compact_h { 26.0 } else { 32.0 };
     if has && letra_h() > 0.0 {
         text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l, vt, r, vt + 18.0), col(1.0, 1.0, 1.0, 0.86));
         vt += 20.0;
     }
-    draw_visualizer(dc, br, rf(l, vt, r, ca.bottom));
+    let simp = simpmusic::items();
+    if !simp.is_empty() && ca.bottom - vt >= 52.0 {
+        text(dc, br, "SimpMusic", &f.small, rf(l + 2.0, vt, r, vt + 14.0), GRAY);
+        let row_t = vt + 16.0;
+        let row_b = (row_t + 38.0).min(ca.bottom);
+        let cols = if compact_h { 3 } else { 4 };
+        let show_n = simp.len().min(cols);
+        let gap = 8.0;
+        let cw = ((r - l) - gap * (show_n as f32 - 1.0)) / show_n as f32;
+        for (i, it) in simp.iter().take(show_n).enumerate() {
+            let cx0 = l + i as f32 * (cw + gap);
+            let card = rf(cx0, row_t, cx0 + cw, row_b);
+            let q = hover(HitId::SimpItem, i as i32);
+            cartao(dc, br, card, 10.0, q);
+            let s_ = match it.kind {
+                simpmusic::SimpKind::Album => "square.stack.fill",
+                simpmusic::SimpKind::Playlist => "music.note.list",
+                simpmusic::SimpKind::Song => "music.note",
+            };
+            sym(dc, br, s_, rf(card.left + 8.0, card.top + 11.0, card.left + 22.0, card.top + 25.0), WHITE);
+            text(dc, br, &it.title, &f.small, rf(card.left + 26.0, card.top + 4.0, card.right - 8.0, card.top + 20.0), WHITE);
+            text(dc, br, &it.subtitle, &f.small, rf(card.left + 26.0, card.top + 19.0, card.right - 8.0, card.bottom - 3.0), GRAY);
+            add_hit(HitId::SimpItem, card, i as i32);
+        }
+        vt = row_b + 6.0;
+    }
+    if ca.bottom - vt >= 18.0 {
+        draw_visualizer(dc, br, rf(l, vt, r, ca.bottom));
+    }
 }
 
 
@@ -7369,6 +7406,11 @@ fn click_hit(h: Hit, p: Ponto) {
         HitId::T3Thread | HitId::T3Focus => {
             close();
             t3code::focus_app();
+        }
+        HitId::SimpItem => {
+            if let Some(it) = simpmusic::items().get(h.arg.max(0) as usize) {
+                simpmusic::play_item(it);
+            }
         }
         HitId::T3Wing => {
             set_tab(TAB_T3);
