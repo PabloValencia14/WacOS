@@ -194,13 +194,16 @@ fn alfa(c: Cor, a: f32) -> Cor {
 /// os três pontinhos do "pensando": pulam em onda, nas cores da Siri, com brilho
 unsafe fn pensando_pontos(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, x: f32, cy: f32, k: f32) {
     let t = (anim::now() / 1000.0) as f32;
+    let wacos = painel_wacos_aberto();
     for i in 0..3 {
         let f = t * 6.0 - i as f32 * 0.7;
         let up = f.sin().max(0.0);
         let y = cy - up * 4.0 * k;
         let r = (2.3 + up * 0.8) * k;
-        let c = hexcor(SIRI[(i + 1) % 4], 1.0);
-        mancha(dc, pt(x + i as f32 * 8.5 * k, y), r * 3.2, r * 3.2, alfa(c, 0.18 + 0.3 * up));
+        let c = if wacos { acento_wacos() } else { hexcor(SIRI[(i + 1) % 4], 1.0) };
+        if !wacos {
+            mancha(dc, pt(x + i as f32 * 8.5 * k, y), r * 3.2, r * 3.2, alfa(c, 0.18 + 0.3 * up));
+        }
         br.SetColor(&tinta(&clarear(c, 0.15 * up)));
         dc.FillEllipse(&ell(pt(x + i as f32 * 8.5 * k, y), r, r), br);
     }
@@ -211,15 +214,16 @@ unsafe fn orbita(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, r
         return;
     }
     let t = (anim::now() / 1000.0) as f32;
+    let wacos = painel_wacos_aberto();
     for i in 0..3 {
-        let cor = hexcor(SIRI[i + 1], 1.0);
+        let cor = if wacos { acento_wacos() } else { hexcor(SIRI[i + 1], 1.0) };
         for j in 0..7 {
             let a = t * 2.4 + i as f32 * 2.094 - j as f32 * 0.09;
             let p = pt(c.x + a.cos() * raio, c.y + a.sin() * raio * 0.42 - a.cos() * raio * 0.12);
             let k = 1.0 - j as f32 / 7.0;
             br.SetColor(&tinta(&alfa(clarear(cor, 0.2), 0.85 * k)));
             dc.FillEllipse(&ell(p, raio * 0.06 * k + 0.6, raio * 0.06 * k + 0.6), br);
-            if j == 0 {
+            if j == 0 && !wacos {
                 mancha(dc, p, raio * 0.28, raio * 0.28, alfa(cor, 0.35));
             }
         }
@@ -521,7 +525,8 @@ unsafe fn px_conversa(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Re
     let a = ia();
     let f = fonts();
     let p = px();
-    let ac = acc();
+    let wacos = painel_wacos_aberto();
+    let ac = if wacos { acento_wacos() } else { acc() };
     let now = anim::now();
     let campo_h = 32.0;
     let mw = if a.mascote { 42.0 } else { 0.0 };
@@ -539,7 +544,9 @@ unsafe fn px_conversa(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Re
             IaFase::Resposta if crate::voz::falando() => (Humor::Falando, Adereco::Nada, a.bars[0].max(a.bars[2])),
             _ => (Humor::Parado, Adereco::Nada, 0.0),
         });
-        mancha(dc, c, 26.0, 22.0, alfa(masc_cor(), 0.28));
+        if !wacos {
+            mancha(dc, c, 26.0, 22.0, alfa(masc_cor(), 0.28));
+        }
         draw_mascote(dc, br, c, 30.0, hm, lv, ad, -1.0);
         if pensando {
             orbita(dc, br, pt(c.x, c.y - 2.0), 22.0);
@@ -639,7 +646,7 @@ unsafe fn px_conversa(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Re
     let off = mola_px(K_CHAT, p.chat_alvo).clamp(-30.0, max + 30.0);
     dc.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     // as bordas somem num degradê quando há mais para rolar
-    let fade = max > 0.5;
+    let fade = max > 0.5 && !wacos;
     if fade {
         let h = vista.max(1.0);
         let (a0, a1) = (if off > 1.0 { 0.0 } else { 1.0 }, if off < max - 1.0 { 0.0 } else { 1.0 });
@@ -671,13 +678,25 @@ unsafe fn px_conversa(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Re
         let rad = 14.0f32.min(bh / 2.0);
         let quente = hq(HitId::ChatMsg, *i as i32);
         if *eu {
-            match degrade(dc, pt(r.left, r.top), pt(r.right, r.bottom), &[(0.0, clarear(ac, 0.12 + 0.08 * quente)), (1.0, col(ac.r * 0.78, ac.g * 0.78, ac.b * 0.78, 1.0))]) {
-                Some(g) => dc.FillRoundedRectangle(&comum::rr(r, rad, rad), &g),
-                None => {
-                    br.SetColor(&tinta(&ac));
-                    dc.FillRoundedRectangle(&comum::rr(r, rad, rad), br);
+            if wacos {
+                br.SetColor(&tinta(&if quente > 0.5 { hexcor(0xc9f274, 1.0) } else { ac }));
+                dc.FillRoundedRectangle(&comum::rr(r, 8.0, 8.0), br);
+            } else {
+                match degrade(dc, pt(r.left, r.top), pt(r.right, r.bottom), &[(0.0, clarear(ac, 0.12 + 0.08 * quente)), (1.0, col(ac.r * 0.78, ac.g * 0.78, ac.b * 0.78, 1.0))]) {
+                    Some(g) => dc.FillRoundedRectangle(&comum::rr(r, rad, rad), &g),
+                    None => {
+                        br.SetColor(&tinta(&ac));
+                        dc.FillRoundedRectangle(&comum::rr(r, rad, rad), br);
+                    }
                 }
             }
+        } else if wacos {
+            let fundo = if *erro { 0x352522 } else if quente > 0.5 { 0x20262b } else { 0x171c20 };
+            let contorno = if *erro { 0x6d3c32 } else if quente > 0.5 { 0x4a555d } else { 0x30373d };
+            br.SetColor(&tinta(&hexcor(fundo, 1.0)));
+            dc.FillRoundedRectangle(&comum::rr(r, 8.0, 8.0), br);
+            br.SetColor(&tinta(&hexcor(contorno, 1.0)));
+            dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), 8.0, 8.0), br, 0.8, None);
         } else {
             br.SetColor(&tinta(&if *erro { col(1.0, 0.55, 0.2, 0.16) } else { col(1.0, 1.0, 1.0, 0.075 + 0.04 * quente) }));
             dc.FillRoundedRectangle(&comum::rr(r, rad, rad), br);
@@ -685,7 +704,7 @@ unsafe fn px_conversa(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Re
             dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.4, r.top + 0.4, r.right - 0.4, r.bottom - 0.4), rad, rad), br, 0.8, None);
         }
         // a bolha azul (minha) segura o texto branco também no tema Claro
-        br.SetColor(&if *eu { WHITE } else { tinta(&if *erro { col(1.0, 0.78, 0.6, 1.0) } else { WHITE }) });
+        br.SetColor(&if *eu && wacos { hexcor(0x111417, 1.0) } else if *eu { WHITE } else { tinta(&if *erro { col(1.0, 0.78, 0.6, 1.0) } else { WHITE }) });
         dc.DrawText(&w(t), &tf, &rf(r.left + padx, r.top + pady - 0.5, r.right - padx + 4.0, r.bottom + 4.0), br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         if op < 0.999 {
             dc.PopLayer();
@@ -1031,7 +1050,7 @@ unsafe fn botao_redondo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: P
     let rr = r * k;
     br.SetColor(&tinta(&fundo));
     dc.FillEllipse(&ell(c, rr, rr), br);
-    br.SetColor(&tinta(&alfa(fundo, (fundo.a * 1.6).min(1.0))));
+    br.SetColor(&tinta(&if painel_wacos_aberto() { hexcor(0x30373d, 1.0) } else { alfa(fundo, (fundo.a * 1.6).min(1.0)) }));
     dc.DrawEllipse(&ell(c, rr - 3.0, rr - 3.0), br, 1.4, None);
     text(dc, br, txt, &fonte_n(12.5 * k, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER), rf(c.x - rr, c.y - 10.0, c.x + rr, c.y + 10.0), cor_txt);
     add_hit(id, around(c.x, c.y, r * 2.0, r * 2.0), 0);
@@ -1040,9 +1059,10 @@ unsafe fn px_timer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF
     let st = s();
     let f = fonts();
     let p = px();
+    let wacos = painel_wacos_aberto();
     px_giro_le();
-    let verde = hexcor(0x30d158, 1.0);
-    let laranja = hexcor(0xff9f0a, 1.0);
+    let verde = if wacos { acento_wacos() } else { hexcor(0x30d158, 1.0) };
+    let laranja = if wacos { acento_wacos() } else { hexcor(0xff9f0a, 1.0) };
     // o som do fim, embaixo
     let som = px_som_timer();
     let sr = rf(ca.left, ca.bottom - 30.0, ca.left + 230.0, ca.bottom - 2.0);
@@ -1062,8 +1082,12 @@ unsafe fn px_timer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF
         let cy = ca.top + 6.0 + rh * 2.5;
         let x0 = ca.left + ((rx - 24.0 - ca.left) - (3.0 * cw + 2.0 * gap)).max(0.0) / 2.0;
         let faixa = rf(x0 - 2.0, cy - rh / 2.0, x0 + 3.0 * cw + 2.0 * gap + 2.0, cy + rh / 2.0);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.09)));
+        br.SetColor(&tinta(&if wacos { hexcor(0x171c20, 1.0) } else { col(1.0, 1.0, 1.0, 0.09) }));
         dc.FillRoundedRectangle(&comum::rr(faixa, 10.0, 10.0), br);
+        if wacos {
+            br.SetColor(&tinta(&hexcor(0x30373d, 1.0)));
+            dc.DrawRoundedRectangle(&comum::rr(faixa, 10.0, 10.0), br, 0.8, None);
+        }
         const ROT: [&str; 3] = ["horas", "min", "seg"];
         let fnum = fonte_n(26.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
         for c in 0..3 {
@@ -1143,11 +1167,12 @@ unsafe fn px_timer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF
     let e = surge(K_ANEL ^ (st.t_total as u64));
     let raio = ((sr.top - ca.top - 16.0) / 2.0).min(96.0);
     let c = pt(ca.left + raio + 8.0, ca.top + raio + 4.0);
-    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.10)));
+    br.SetColor(&tinta(&if wacos { hexcor(0x30373d, 1.0) } else { col(1.0, 1.0, 1.0, 0.10) }));
     dc.DrawEllipse(&ell(c, raio, raio), br, 9.0, None);
     let fv = (fr * e.min(1.0)).clamp(0.0, 1.0);
     if fv > 0.001 {
-        if let (Ok(g), Some(gr)) = (ui::d2d().CreatePathGeometry(), degrade(dc, pt(c.x, c.y - raio), pt(c.x, c.y + raio), &[(0.0, laranja), (1.0, hexcor(0xff4f6a, 1.0))])) {
+        let gradient = if wacos { None } else { degrade(dc, pt(c.x, c.y - raio), pt(c.x, c.y + raio), &[(0.0, laranja), (1.0, hexcor(0xff4f6a, 1.0))]) };
+        if let Ok(g) = ui::d2d().CreatePathGeometry() {
             if let Ok(sk) = g.Open() {
                 let a0 = -std::f32::consts::FRAC_PI_2;
                 let a1 = a0 + std::f32::consts::TAU * fv.min(0.9999);
@@ -1155,12 +1180,17 @@ unsafe fn px_timer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF
                 sk.AddArc(&D2D1_ARC_SEGMENT { point: pt(c.x + raio * a1.cos(), c.y + raio * a1.sin()), size: D2D_SIZE_F { width: raio, height: raio }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: if fv > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL } });
                 sk.EndFigure(D2D1_FIGURE_END_OPEN);
                 let _ = sk.Close();
-                dc.DrawGeometry(&g, &gr, 9.0, redondo().as_ref());
+                if wacos {
+                    br.SetColor(&tinta(&acento_wacos()));
+                    dc.DrawGeometry(&g, br, 9.0, redondo().as_ref());
+                } else if let Some(gr) = gradient {
+                    dc.DrawGeometry(&g, &gr, 9.0, redondo().as_ref());
+                }
                 let pp = pt(c.x + raio * a1.cos(), c.y + raio * a1.sin());
-                if !st.t_paused {
+                if !st.t_paused && !wacos {
                     mancha(dc, pp, 16.0, 16.0, alfa(laranja, 0.55 + 0.2 * ((anim::now() / 300.0) as f32).sin()));
                 }
-                br.SetColor(&tinta(&WHITE));
+                br.SetColor(&tinta(&if wacos { acento_wacos() } else { WHITE }));
                 dc.FillEllipse(&ell(pp, 3.0, 3.0), br);
             }
         }
@@ -1514,16 +1544,24 @@ unsafe fn linha_viva(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, d: &Vec
         sk.Close().ok()?;
         Some(g)
     };
-    if let (Some(g), Some(gr)) = (faz(true), degrade(dc, pt(0.0, r.top), pt(0.0, r.bottom), &[(0.0, alfa(c, 0.38)), (1.0, alfa(c, 0.0))])) {
-        dc.FillGeometry(&g, &gr, None);
+    let wacos = painel_wacos_aberto();
+    if let Some(g) = faz(true) {
+        if wacos {
+            br.SetColor(&tinta(&alfa(c, 0.12)));
+            dc.FillGeometry(&g, br, None);
+        } else if let Some(gr) = degrade(dc, pt(0.0, r.top), pt(0.0, r.bottom), &[(0.0, alfa(c, 0.38)), (1.0, alfa(c, 0.0))]) {
+            dc.FillGeometry(&g, &gr, None);
+        }
     }
     if let Some(g) = faz(false) {
         br.SetColor(&tinta(&c));
         dc.DrawGeometry(&g, br, 1.6, redondo().as_ref());
     }
     let ult = *pts.last().unwrap();
-    mancha(dc, ult, 8.0, 8.0, alfa(c, 0.6));
-    br.SetColor(&tinta(&WHITE));
+    if !wacos {
+        mancha(dc, ult, 8.0, 8.0, alfa(c, 0.6));
+    }
+    br.SetColor(&tinta(&if wacos { c } else { WHITE }));
     dc.FillEllipse(&ell(ult, 2.0, 2.0), br);
 }
 fn bytes_txt(b: u64) -> String {
@@ -1594,7 +1632,10 @@ unsafe fn px_pc(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
         br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.12)));
         dc.FillRoundedRectangle(&comum::rr(barra, 3.0, 3.0), br);
         let cu = if uso > 0.9 { RED } else if uso > 0.75 { ORANGE } else { azul };
-        if let Some(g) = degrade(dc, pt(barra.left, 0.0), pt(barra.right, 0.0), &[(0.0, clarear(cu, 0.25)), (1.0, cu)]) {
+        if painel_wacos_aberto() {
+            br.SetColor(&tinta(&cu));
+            dc.FillRoundedRectangle(&comum::rr(rf(barra.left, barra.top, barra.left + bw * uso.clamp(0.02, 1.0), barra.bottom), 3.0, 3.0), br);
+        } else if let Some(g) = degrade(dc, pt(barra.left, 0.0), pt(barra.right, 0.0), &[(0.0, clarear(cu, 0.25)), (1.0, cu)]) {
             dc.FillRoundedRectangle(&comum::rr(rf(barra.left, barra.top, barra.left + bw * uso.clamp(0.02, 1.0), barra.bottom), 3.0, 3.0), &g);
         }
         let ix = r.right - 144.0;
@@ -1733,15 +1774,18 @@ unsafe fn px_inicio(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Rect
     let st = s();
     let f = fonts();
     let a = ia();
+    let wacos = painel_wacos_aberto();
     let ac = acc();
     let (l, r) = (ca.left, ca.right);
     let y = ca.top + 2.0;
     let t = (anim::now() / 1000.0) as f32;
     // o mascote com halo (respira), a data, a saudação e a frase do dia
-    let mc = if a.mascote { masc_cor() } else { ac };
+    let mc = if wacos { acento_wacos() } else if a.mascote { masc_cor() } else { ac };
     // o mascote já mora no alto do painel: aqui só um brilho suave da cor dele atrás da saudação
     let resp = 1.0 + 0.05 * (t * 1.4).sin();
-    mancha(dc, pt(l + 60.0, y + 30.0), 120.0 * resp, 50.0 * resp, alfa(mc, 0.22));
+    if !wacos {
+        mancha(dc, pt(l + 60.0, y + 30.0), 120.0 * resp, 50.0 * resp, alfa(mc, 0.22));
+    }
     let x = l + 2.0;
     let hoje = GetLocalTime();
     let pt_br = comum::idioma::pt();
@@ -1751,7 +1795,7 @@ unsafe fn px_inicio(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Rect
     const MONTHS: [&str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
     let (dw, mm) = ((hoje.wDayOfWeek as usize).min(6), (hoje.wMonth as usize).clamp(1, 12) - 1);
     let data = if pt_br { format!("{}, {} de {}", DIAS[dw], hoje.wDay, MESES[mm]) } else { format!("{}, {} {}", DAYS[dw], MONTHS[mm], hoje.wDay) }.to_uppercase();
-    text(dc, br, &data, &f.small, rf(x, y + 4.0, r, y + 18.0), clarear(mc, 0.35));
+    text(dc, br, &data, &f.small, rf(x, y + 4.0, r, y + 18.0), if wacos { mc } else { clarear(mc, 0.35) });
     let oi = if hoje.wHour < 12 { "Bom dia" } else if hoje.wHour < 18 { "Boa tarde" } else { "Boa noite" };
     let nome = crate::assistente::primeiro_nome();
     text(dc, br, &format!("{}{}.", tr(oi), if nome.is_empty() { String::new() } else { format!(", {nome}") }), &fonte_painel(25.0, DWRITE_FONT_WEIGHT_EXTRA_BOLD), rf(x, y + 18.0, r, y + 50.0), WHITE);
@@ -1779,11 +1823,19 @@ unsafe fn px_inicio(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Rect
         let mut old = Default::default();
         dc.GetTransform(&mut old);
         dc.SetTransform(&mat::mul(&mat::scale(k, k, (q.left + q.right) / 2.0, (q.top + q.bottom) / 2.0), &old));
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.05 + 0.06 * quente)));
-        dc.FillRoundedRectangle(&comum::rr(q, 11.5, 11.5), br);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.10 + 0.08 * quente)));
-        dc.DrawRoundedRectangle(&comum::rr(rf(q.left + 0.4, q.top + 0.4, q.right - 0.4, q.bottom - 0.4), 11.5, 11.5), br, 0.8, None);
-        text(dc, br, &tx, &fs, q, col(0.9, 0.9, 0.93, 1.0));
+        if wacos {
+            br.SetColor(&tinta(&hexcor(if quente > 0.5 { 0x252c31 } else { 0x171c20 }, 1.0)));
+            dc.FillRoundedRectangle(&comum::rr(q, 7.0, 7.0), br);
+            br.SetColor(&tinta(&hexcor(if quente > 0.5 { 0x59636a } else { 0x30373d }, 1.0)));
+            dc.DrawRoundedRectangle(&comum::rr(rf(q.left + 0.5, q.top + 0.5, q.right - 0.5, q.bottom - 0.5), 7.0, 7.0), br, 0.8, None);
+            text(dc, br, &tx, &fs, q, if quente > 0.5 { acento_wacos() } else { col(0.9, 0.9, 0.93, 1.0) });
+        } else {
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.05 + 0.06 * quente)));
+            dc.FillRoundedRectangle(&comum::rr(q, 11.5, 11.5), br);
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.10 + 0.08 * quente)));
+            dc.DrawRoundedRectangle(&comum::rr(rf(q.left + 0.4, q.top + 0.4, q.right - 0.4, q.bottom - 0.4), 11.5, 11.5), br, 0.8, None);
+            text(dc, br, &tx, &fs, q, col(0.9, 0.9, 0.93, 1.0));
+        }
         dc.SetTransform(&old);
         if a.on {
             add_hit(HitId::Sugestao, q, i as i32);
@@ -1829,7 +1881,7 @@ unsafe fn px_inicio(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Rect
         let c = pt(wb.left + 26.0, (wb.top + wb.bottom) / 2.0);
         ring(dc, br, c, 15.0, if st.t_total > 0.0 { (left / st.t_total) as f32 } else { 0.0 }, 4.0);
         text(dc, br, &clock(left / 1000.0), &fonte_n(17.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING), rf(c.x + 22.0, c.y - 14.0, wb.right - 6.0, c.y + 6.0), if st.t_paused { GRAY } else { WHITE });
-        text(dc, br, &tr(if st.t_paused { "Pausado" } else { "Timer" }), &f.small, rf(c.x + 22.0, c.y + 5.0, wb.right - 6.0, c.y + 18.0), ORANGE);
+        text(dc, br, &tr(if st.t_paused { "Pausado" } else { "Timer" }), &f.small, rf(c.x + 22.0, c.y + 5.0, wb.right - 6.0, c.y + 18.0), if wacos { acento_wacos() } else { ORANGE });
         add_hit(HitId::Painel, wb, 8);
     } else {
         quadradinho(dc, br, rf(wb.left + 11.0, wb.top + 11.0, wb.left + 31.0, wb.top + 31.0), SECAO_COR[8], "timer");
@@ -1838,9 +1890,17 @@ unsafe fn px_inicio(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Rect
         for (j, m) in [5, 10, 25].iter().enumerate() {
             let q = rf(wb.left + 11.0 + j as f32 * (qw + 4.0), wb.bottom - 32.0, wb.left + 11.0 + j as f32 * (qw + 4.0) + qw, wb.bottom - 10.0);
             let h = hq(HitId::Quick, *m);
-            br.SetColor(&tinta(&col(1.0, 0.62, 0.04, 0.16 + 0.14 * h)));
-            dc.FillRoundedRectangle(&comum::rr(q, 11.0, 11.0), br);
-            text(dc, br, &m.to_string(), &fonte_n(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER), q, hexcor(0xffb340, 1.0));
+            if wacos {
+                br.SetColor(&tinta(&hexcor(if h > 0.5 { 0x252c31 } else { 0x171c20 }, 1.0)));
+                dc.FillRoundedRectangle(&comum::rr(q, 7.0, 7.0), br);
+                br.SetColor(&tinta(&hexcor(if h > 0.5 { 0x59636a } else { 0x30373d }, 1.0)));
+                dc.DrawRoundedRectangle(&comum::rr(rf(q.left + 0.5, q.top + 0.5, q.right - 0.5, q.bottom - 0.5), 7.0, 7.0), br, 0.8, None);
+                text(dc, br, &m.to_string(), &fonte_n(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER), q, acento_wacos());
+            } else {
+                br.SetColor(&tinta(&col(1.0, 0.62, 0.04, 0.16 + 0.14 * h)));
+                dc.FillRoundedRectangle(&comum::rr(q, 11.0, 11.0), br);
+                text(dc, br, &m.to_string(), &fonte_n(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER), q, hexcor(0xffb340, 1.0));
+            }
             add_hit(HitId::Quick, q, *m);
         }
     }
@@ -1907,27 +1967,32 @@ unsafe fn px_inicio(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Rect
 unsafe fn px_card_musica(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, k1: RectF) {
     let st = s();
     let f = fonts();
-    let tc = cor_da_capa_suave();
+    let wacos = painel_wacos_aberto();
+    let tc = if wacos { acento_wacos() } else { cor_da_capa_suave() };
     let has = st.m.has;
     add_hit(HitId::Painel, k1, 7);
     let q = hq(HitId::Painel, 7);
-    br.SetColor(&tinta(&if has { col(tc.r * 0.16 + 0.03, tc.g * 0.16 + 0.02, tc.b * 0.16 + 0.02, 1.0) } else { col(1.0, 1.0, 1.0, 0.045 + 0.02 * q) }));
-    dc.FillRoundedRectangle(&comum::rr(k1, 15.0, 15.0), br);
-    if has {
+    if wacos {
+        cartao(dc, br, k1, 9.0, q > 0.5);
+    } else {
+        br.SetColor(&tinta(&if has { col(tc.r * 0.16 + 0.03, tc.g * 0.16 + 0.02, tc.b * 0.16 + 0.02, 1.0) } else { col(1.0, 1.0, 1.0, 0.045 + 0.02 * q) }));
+        dc.FillRoundedRectangle(&comum::rr(k1, 15.0, 15.0), br);
+    }
+    if has && !wacos {
         dc.PushAxisAlignedClip(&k1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         mancha(dc, pt(k1.left + (k1.right - k1.left) * 0.2, k1.top + (k1.bottom - k1.top) * 0.1), (k1.right - k1.left) * 0.9, (k1.bottom - k1.top) * 0.85, col(tc.r, tc.g, tc.b, 0.45 + 0.1 * q));
         dc.PopAxisAlignedClip();
     }
     let capa = rf(k1.left + 12.0, k1.top + 12.0, k1.left + 58.0, k1.top + 58.0);
-    if has && st.art.is_some() {
+    if has && st.art.is_some() && !wacos {
         mancha(dc, pt((capa.left + capa.right) / 2.0, capa.bottom), 30.0, 12.0, col(tc.r, tc.g, tc.b, 0.5));
     }
     draw_art(dc, br, capa, 9.0);
     let tx = capa.right + 10.0;
     if has {
-        text(dc, br, &format!("{} {}", tr("Tocando no"), nome_do_app_tocando()).to_uppercase(), &f.small, rf(tx, capa.top - 1.0, k1.right - 10.0, capa.top + 13.0), clarear(tc, 0.65));
+        text(dc, br, &format!("{} {}", tr("Tocando no"), nome_do_app_tocando()).to_uppercase(), &f.small, rf(tx, capa.top - 1.0, k1.right - 10.0, capa.top + 13.0), if wacos { tc } else { clarear(tc, 0.65) });
         text(dc, br, &st.m.title.clone(), &f.title, rf(tx, capa.top + 14.0, k1.right - 10.0, capa.top + 31.0), WHITE);
-        text(dc, br, &st.m.artist.clone(), &f.small, rf(tx, capa.top + 31.0, k1.right - 10.0, capa.top + 45.0), clarear(tc, 0.7));
+        text(dc, br, &st.m.artist.clone(), &f.small, rf(tx, capa.top + 31.0, k1.right - 10.0, capa.top + 45.0), if wacos { hexcor(0xa6afb5, 1.0) } else { clarear(tc, 0.7) });
     } else {
         text(dc, br, &tr("Nada tocando"), &f.title, rf(tx, capa.top + 14.0, k1.right - 10.0, capa.top + 31.0), GRAY);
     }
@@ -1940,15 +2005,15 @@ unsafe fn px_card_musica(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, k1:
         let v = if vivo { bandas[(i * 2 + 2).min(crate::espectro::N - 1)] } else if st.m.playing { st.bars[i % 4] * (0.6 + 0.4 * (t * 3.0 + i as f32).sin()) } else { 0.12 };
         let h = 4.0 + v.clamp(0.0, 1.0) * ((k1.bottom - capa.bottom) - 22.0).clamp(8.0, 30.0);
         let bx = k1.left + 12.0 + i as f32 * 6.5;
-        br.SetColor(&tinta(&if i % 2 == 0 { clarear(tc, 0.35) } else { clarear(tc, 0.5) }));
+        br.SetColor(&tinta(&if wacos { if has { tc } else { hexcor(0x59636a, 1.0) } } else if i % 2 == 0 { clarear(tc, 0.35) } else { clarear(tc, 0.5) }));
         dc.FillRoundedRectangle(&comum::rr(rf(bx, bb - h, bx + 3.8, bb), 1.9, 1.9), br);
     }
     let pc_ = pt(k1.right - 12.0 - pr, bb - pr);
     let hp = hq(HitId::Play, 0);
     let rr = pr * if apertado(HitId::Play, 0) { 0.9 } else { 1.0 + 0.08 * hp };
-    br.SetColor(&tinta(&if has { WHITE } else { col(1.0, 1.0, 1.0, 0.25) }));
+    br.SetColor(&tinta(&if wacos { if has { acento_wacos() } else { hexcor(0x30373d, 1.0) } } else if has { WHITE } else { col(1.0, 1.0, 1.0, 0.25) }));
     dc.FillEllipse(&ell(pc_, rr, rr), br);
-    let escuro = col(tc.r * 0.15, tc.g * 0.1, tc.b * 0.1, 1.0);
+    let escuro = if wacos { if has { hexcor(0x111417, 1.0) } else { hexcor(0xa6afb5, 1.0) } } else { col(tc.r * 0.15, tc.g * 0.1, tc.b * 0.1, 1.0) };
     sym(dc, br, if st.m.playing { "pause.fill" } else { "play.fill" }, around(pc_.x + if st.m.playing { 0.0 } else { 1.0 }, pc_.y, 10.0, 12.0), escuro);
     if has {
         add_hit(HitId::Play, around(pc_.x, pc_.y, pr * 2.0, pr * 2.0), 0);
@@ -2257,8 +2322,13 @@ unsafe fn px_trilho(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
     let y0 = top + 4.0;
     let trilho = rf(x - 4.0, y0 - 4.0, x + total + 4.0, y0 + h + 4.0);
     let vis_t = visual_ilha();
+    let wacos = painel_wacos_aberto();
     let rt_ = (h + 8.0) / 2.0;
     match vis_t {
+        0 if wacos => {
+            br.SetColor(&tinta(&hexcor(0x30373d, 1.0)));
+            dc.FillRectangle(&rf(b.left + 14.0, y0 + h + 7.0, b.right - 14.0, y0 + h + 8.0), br);
+        }
         1 => {
             br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.045)));
             dc.FillRoundedRectangle(&comum::rr(trilho, rt_, rt_), br);
@@ -2287,6 +2357,12 @@ unsafe fn px_trilho(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
         let cor = hexcor(SECAO_COR[i].0, 1.0);
         if on {
             match vis_t {
+                0 if wacos => {
+                    br.SetColor(&tinta(&hexcor(0x20262b, 1.0)));
+                    dc.FillRoundedRectangle(&comum::rr(r, 5.0, 5.0), br);
+                    br.SetColor(&tinta(&acento_wacos()));
+                    dc.FillRectangle(&rf(r.left + 1.0, r.top + 5.0, r.left + 3.0, r.bottom - 5.0), br);
+                }
                 1 => {
                     br.SetColor(&tinta(&alfa(cor, 0.24)));
                     dc.FillRoundedRectangle(&comum::rr(r, h / 2.0, h / 2.0), br);
@@ -2308,11 +2384,16 @@ unsafe fn px_trilho(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
                 }
             }
         } else if q > 0.01 {
-            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08 * q.min(1.2))));
-            dc.FillEllipse(&ell(pt(r.left + h / 2.0, y0 + h / 2.0), h / 2.0 * (0.8 + 0.2 * q.min(1.2)), h / 2.0 * (0.8 + 0.2 * q.min(1.2))), br);
+            if wacos {
+                br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.07 * q.min(1.0))));
+                dc.FillRoundedRectangle(&comum::rr(r, 5.0, 5.0), br);
+            } else {
+                br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08 * q.min(1.2))));
+                dc.FillEllipse(&ell(pt(r.left + h / 2.0, y0 + h / 2.0), h / 2.0 * (0.8 + 0.2 * q.min(1.2)), h / 2.0 * (0.8 + 0.2 * q.min(1.2))), br);
+            }
         }
         let k = if apertado(HitId::Painel, i as i32) { 0.82 } else { 1.0 + 0.16 * q };
-        sym(dc, br, SECOES[i].1, around(r.left + h / 2.0, y0 + h / 2.0, 14.0 * k, 14.0 * k), if on && vis_t == 1 { clarear(cor, 0.3) } else if on || q > 0.3 { WHITE } else { GRAY });
+        sym(dc, br, SECOES[i].1, around(r.left + h / 2.0, y0 + h / 2.0, 14.0 * k, 14.0 * k), if on && wacos { acento_wacos() } else if on && vis_t == 1 { clarear(cor, 0.3) } else if on || q > 0.3 { WHITE } else { GRAY });
         if w > h + 6.0 {
             dc.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             text(dc, br, &tr(SECOES[i].0), &fl, rf(r.left + h - 3.0, y0, r.left + h + 300.0, y0 + h), WHITE);
@@ -2502,6 +2583,15 @@ fn px_cc_clique(id: HitId, q: Ponto) {
 }
 /// um módulo de vidro do Tahoe: claro e translúcido, com o brilho em cima e a borda fina mais clara no alto
 unsafe fn vidro_mod(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, rad: f32, quente: f32) {
+    if painel_wacos_aberto() {
+        let rr = rad.min(9.0);
+        let foco = quente > 0.5;
+        br.SetColor(&tinta(&hexcor(if foco { 0x20262b } else { 0x171c20 }, 1.0)));
+        dc.FillRoundedRectangle(&comum::rr(r, rr, rr), br);
+        br.SetColor(&tinta(&hexcor(if foco { 0x59636a } else { 0x30373d }, 1.0)));
+        dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), rr, rr), br, 0.8, None);
+        return;
+    }
     br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.085 + 0.035 * quente.clamp(0.0, 1.0))));
     dc.FillRoundedRectangle(&comum::rr(r, rad, rad), br);
     if let Some(g) = degrade(dc, pt(0.0, r.top), pt(0.0, r.top + (r.bottom - r.top) * 0.6), &[(0.0, col(1.0, 1.0, 1.0, 0.10)), (1.0, col(1.0, 1.0, 1.0, 0.0))]) {
@@ -2517,6 +2607,19 @@ unsafe fn cc_redondo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Pont
     let k = if apertado(id, 0) { 0.86 } else { 1.0 + 0.08 * q };
     let on = mola(chave(id, 1000), if liga == 1 { 1.0 } else { 0.0 }).clamp(0.0, 1.0);
     let r = 19.0 * k;
+    if painel_wacos_aberto() {
+        br.SetColor(&tinta(&hexcor(0x171c20, 1.0)));
+        dc.FillEllipse(&ell(c, r, r), br);
+        if liga >= 0 && on > 0.02 {
+            br.SetColor(&tinta(&alfa(acento_wacos(), on)));
+            dc.FillEllipse(&ell(c, r, r), br);
+        }
+        br.SetColor(&tinta(&hexcor(if q > 0.5 { 0x59636a } else { 0x30373d }, 1.0)));
+        dc.DrawEllipse(&ell(c, r - 0.5, r - 0.5), br, 0.8, None);
+        let ic = if liga < 0 { hexcor(0x59636a, 1.0) } else if on > 0.5 { hexcor(0x111417, 1.0) } else { hexcor(0xa6afb5, 1.0) };
+        sym(dc, br, simb, around(c.x, c.y, 17.0 * k, 17.0 * k), ic);
+        return;
+    }
     if on > 0.02 {
         mancha(dc, c, r * 1.7, r * 1.7, alfa(cor_on, 0.38 * on));
     }
@@ -2535,17 +2638,17 @@ unsafe fn cc_faixa(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, tile: Rec
     text(dc, br, titulo, &f.title, rf(tile.left + 16.0, tile.top + 10.0, tile.right - 60.0, tile.top + 28.0), WHITE);
     let cy = tile.top + 46.0;
     let ic = around(tile.left + 24.0, cy, 15.0, 15.0);
-    sym(dc, br, simb, ic, if ativo { WHITE } else { GRAY2 });
+    sym(dc, br, simb, ic, if painel_wacos_aberto() { if ativo { acento_wacos() } else { hexcor(0x9aa3a9, 1.0) } } else if ativo { WHITE } else { GRAY2 });
     let b = rf(tile.left + 42.0, cy - 2.0, tile.right - 18.0, cy + 2.0);
     px().cc_barra[k] = xf_rect(b);
     let vv = mola_k(K_VOL + 10 + k as u64, v, 0.26, 0.8, 0.002, None).clamp(0.0, 1.0);
     let esp = 2.0 + 2.5 * q.clamp(0.0, 1.0);
     let b = rf(b.left, cy - esp, b.right, cy + esp);
-    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if ativo { 0.22 } else { 0.08 })));
+    br.SetColor(&tinta(&if painel_wacos_aberto() { hexcor(0x30373d, 1.0) } else { col(1.0, 1.0, 1.0, if ativo { 0.22 } else { 0.08 }) }));
     dc.FillRoundedRectangle(&comum::rr(b, esp, esp), br);
     if ativo {
         let kx = b.left + (b.right - b.left) * vv;
-        br.SetColor(&tinta(&WHITE));
+        br.SetColor(&tinta(&if painel_wacos_aberto() { acento_wacos() } else { WHITE }));
         dc.FillRoundedRectangle(&comum::rr(rf(b.left, b.top, kx.max(b.left + 2.0 * esp), b.bottom), esp, esp), br);
         if s().press_hit == id || q > 0.5 {
             dc.FillEllipse(&ell(pt(kx, cy), 7.0, 7.0), br);
@@ -2571,7 +2674,7 @@ unsafe fn px_controle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Re
         crate::central::ilha_atualiza(s().wnd.0 as isize, WM_IL_CC);
     }
     let e = crate::central::ilha_estado();
-    let azul = hexcor(0x0a84ff, 1.0);
+    let azul = if painel_wacos_aberto() { acento_wacos() } else { hexcor(0x0a84ff, 1.0) };
     let gap = 12.0;
     let cw = (ca.right - ca.left - 3.0 * gap) / 4.0;
     let rh = ((ca.bottom - ca.top - 3.0 * gap) / 4.0).min(74.0);

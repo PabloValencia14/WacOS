@@ -8,7 +8,7 @@ const SUB_TEMAS: usize = 11;
 /// a descrição curta de cada tema
 fn tema_desc(i: usize) -> String {
     tr(match i {
-        0 => "Liso, cinza e discreto, como os apps da Apple",
+        0 => "Fundo fosco, contornos precisos e acento lima; sem brilho",
         1 => "Manchas de cor, degradês e o brilho da Siri",
         2 => "Preto puro, só contornos e ícones vazados",
         3 => "Azul-marinho, ícones redondos e destaque cheio",
@@ -48,6 +48,16 @@ unsafe fn tema_mini_(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: Rect
     let sel = rf(tr_.left + 2.0, tr_.top + 2.0, tr_.left + 0.45 * (tr_.right - tr_.left), tr_.bottom - 2.0);
     let rr7 = |x: RectF| comum::rr(x, (x.bottom - x.top) / 2.0, (x.bottom - x.top) / 2.0);
     match v {
+        0 => {
+            br.SetColor(&tinta(&hexcor(0x151a1e, 1.0)));
+            dc.FillRoundedRectangle(&rr7(tr_), br);
+            br.SetColor(&tinta(&hexcor(0x30373d, 1.0)));
+            dc.DrawRoundedRectangle(&rr7(tr_), br, 0.8, None);
+            br.SetColor(&tinta(&hexcor(0x20262b, 1.0)));
+            dc.FillRoundedRectangle(&rr7(sel), br);
+            br.SetColor(&tinta(&acento_wacos()));
+            dc.FillRectangle(&rf(sel.left + 2.0, sel.bottom - 2.0, sel.right - 2.0, sel.bottom), br);
+        }
         1 => {
             br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.05)));
             dc.FillRoundedRectangle(&rr7(tr_), br);
@@ -85,6 +95,14 @@ unsafe fn tema_mini_(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: Rect
         let meio = col((a.r + b.r) / 2.0, (a.g + b.g) / 2.0, (a.b + b.b) / 2.0, 1.0);
         let ic = rf(c.left + 6.0, c.top + 6.0, c.left + 18.0, c.top + 18.0);
         match v {
+            0 => {
+                br.SetColor(&tinta(&hexcor(0x171c20, 1.0)));
+                dc.FillRoundedRectangle(&comum::rr(c, 6.0, 6.0), br);
+                br.SetColor(&tinta(&hexcor(0x30373d, 1.0)));
+                dc.DrawRoundedRectangle(&comum::rr(c, 6.0, 6.0), br, 0.8, None);
+                br.SetColor(&tinta(&acento_wacos()));
+                dc.FillRoundedRectangle(&comum::rr(ic, 3.0, 3.0), br);
+            }
             1 => {
                 br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.05)));
                 dc.FillRoundedRectangle(&comum::rr(c, 8.0, 8.0), br);
@@ -122,6 +140,14 @@ unsafe fn tema_mini_(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: Rect
     // o campo
     let f = rf(r.left + 8.0, r.bottom - 22.0, r.right - 8.0, r.bottom - 8.0);
     match v {
+        0 => {
+            br.SetColor(&tinta(&hexcor(0x171c20, 1.0)));
+            dc.FillRoundedRectangle(&rr7(f), br);
+            br.SetColor(&tinta(&hexcor(0x30373d, 1.0)));
+            dc.DrawRoundedRectangle(&rr7(f), br, 0.8, None);
+            br.SetColor(&tinta(&acento_wacos()));
+            dc.FillRectangle(&rf(f.left + 6.0, f.top + 5.0, f.left + 7.5, f.bottom - 5.0), br);
+        }
         1 => {
             br.SetColor(&tinta(&col(0.07, 0.07, 0.094, 1.0)));
             dc.FillRoundedRectangle(&rr7(f), br);

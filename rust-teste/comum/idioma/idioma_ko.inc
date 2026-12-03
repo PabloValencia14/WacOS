@@ -156,7 +156,7 @@
 { L"O visual do painel da Ilha. Troca na hora.", L"아일랜드 패널의 모양. 바로 바뀝니다." },
 { L"Premium", L"프리미엄" },
 { L"Meia-noite", L"미드나이트" },
-{ L"Liso, cinza e discreto, como os apps da Apple", L"Apple 앱처럼 평평하고 차분한 회색" },
+{ L"Fundo fosco, contornos precisos e acento lima; sem brilho", L"무광 표면, 정밀한 윤곽, 라임색 포인트 하나. 광택 효과 없음" },
 { L"Manchas de cor, degradês e o brilho da Siri", L"색 번짐, 그라데이션, Siri 빛" },
 { L"Preto puro, só contornos e ícones vazados", L"순수한 검정, 윤곽선과 속이 빈 아이콘" },
 { L"Azul-marinho, ícones redondos e destaque cheio", L"네이비, 둥근 아이콘, 꽉 찬 강조색" },

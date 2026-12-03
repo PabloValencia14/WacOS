@@ -156,7 +156,7 @@
 { L"O visual do painel da Ilha. Troca na hora.", L"L'aspetto del pannello dell'Isola. Cambia subito." },
 { L"Premium", L"Premium" },
 { L"Meia-noite", L"Mezzanotte" },
-{ L"Liso, cinza e discreto, como os apps da Apple", L"Pulito, grigio e discreto, come le app Apple" },
+{ L"Fundo fosco, contornos precisos e acento lima; sem brilho", L"Superfici opache, contorni precisi e un accento lime. Senza bagliori" },
 { L"Manchas de cor, degradês e o brilho da Siri", L"Macchie di colore, sfumature e il bagliore di Siri" },
 { L"Preto puro, só contornos e ícones vazados", L"Nero puro, solo contorni e icone vuote" },
 { L"Azul-marinho, ícones redondos e destaque cheio", L"Blu navy, icone rotonde e accento pieno" },

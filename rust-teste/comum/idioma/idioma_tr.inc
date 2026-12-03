@@ -156,7 +156,7 @@
 { L"O visual do painel da Ilha. Troca na hora.", L"Ada panelinin görünümü. Hemen değişir." },
 { L"Premium", L"Premium" },
 { L"Meia-noite", L"Gece yarısı" },
-{ L"Liso, cinza e discreto, como os apps da Apple", L"Apple uygulamaları gibi düz, gri ve sade" },
+{ L"Fundo fosco, contornos precisos e acento lima; sem brilho", L"Mat yüzeyler, net kenarlar ve tek bir limon yeşili vurgu. Parlama yok" },
 { L"Manchas de cor, degradês e o brilho da Siri", L"Renk lekeleri, geçişler ve Siri ışıltısı" },
 { L"Preto puro, só contornos e ícones vazados", L"Saf siyah, yalnızca çizgiler ve boş simgeler" },
 { L"Azul-marinho, ícones redondos e destaque cheio", L"Lacivert, yuvarlak simgeler ve dolu vurgu" },
