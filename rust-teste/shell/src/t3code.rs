@@ -1,0 +1,1075 @@
+//! Leitor local do estado do T3 Code (`%USERPROFILE%\.t3\userdata\statev2.sqlite` e `server-runtime.json`).
+//! Carrega `winsqlite3.dll` dinamicamente (sem novas dependências no Cargo), confere se o servidor está vivo,
+//! vigia alterações na pasta via `ReadDirectoryChangesW` (com debounce de ~200 ms e fallback de 3 s ativo / 15 s ocioso)
+//! e publica snapshots e eventos incrementais para a Ilha Dinâmica (`ShellIlha`).
+#![allow(dead_code)]
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{c_void, CString};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use comum::windows::core::*;
+use comum::windows::Win32::Foundation::*;
+use comum::windows::Win32::Storage::FileSystem::*;
+use comum::windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+use comum::windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use comum::windows::Win32::System::Threading::{
+    CreateEventW, GetExitCodeProcess, OpenProcess, ResetEvent, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use comum::windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetAncestor, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    ShowWindowAsync, GA_ROOT, SW_RESTORE,
+};
+use comum::{pc, wz};
+
+use crate::{apps, log, shell};
+
+const SQLITE_OK: i32 = 0;
+const SQLITE_ROW: i32 = 100;
+const SQLITE_DONE: i32 = 101;
+const SQLITE_OPEN_READONLY: i32 = 0x0000_0001;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveThread {
+    pub thread_id: String,
+    pub title: String,
+    pub project_name: String,
+    pub run_status: String,
+    pub subagent_count: usize,
+    pub pending_requests: usize,
+    pub pending_kind: String,
+    pub model: String,
+    pub is_delegated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    Completed,
+    Failed,
+    Approval,
+    UserInput,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct T3Notice {
+    pub kind: NoticeKind,
+    pub title: String,
+    pub sub: String,
+    pub thread_id: String,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub server_alive: bool,
+    pub active_runs: usize,
+    pub running_subagents: usize,
+    pub pending_requests: usize,
+    pub threads: Vec<ActiveThread>,
+}
+
+struct Shared {
+    snapshot: Snapshot,
+    notices: VecDeque<T3Notice>,
+}
+
+static STATE: OnceLock<Mutex<Shared>> = OnceLock::new();
+static STARTED: AtomicBool = AtomicBool::new(false);
+static TARGET_WND: AtomicIsize = AtomicIsize::new(0);
+static TARGET_MSG: AtomicIsize = AtomicIsize::new(0);
+
+fn shared() -> &'static Mutex<Shared> {
+    STATE.get_or_init(|| {
+        Mutex::new(Shared {
+            snapshot: Snapshot::default(),
+            notices: VecDeque::new(),
+        })
+    })
+}
+
+pub fn snapshot() -> Snapshot {
+    shared().lock().unwrap().snapshot.clone()
+}
+
+pub fn pop_notice() -> Option<T3Notice> {
+    shared().lock().unwrap().notices.pop_front()
+}
+
+pub fn start(hwnd: HWND, wm_msg: u32) {
+    TARGET_WND.store(hwnd.0 as isize, Ordering::Relaxed);
+    TARGET_MSG.store(wm_msg as isize, Ordering::Relaxed);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("t3code-watch".into())
+        .spawn(watcher_loop)
+        .ok();
+}
+
+fn post_update() {
+    let h = TARGET_WND.load(Ordering::Relaxed);
+    let m = TARGET_MSG.load(Ordering::Relaxed) as u32;
+    if h != 0 && m != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut c_void), m, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+// ================= winsqlite3.dll dinâmica
+
+type FnOpenV2 = unsafe extern "C" fn(*const u8, *mut *mut c_void, i32, *const u8) -> i32;
+type FnCloseV2 = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnBusyTimeout = unsafe extern "C" fn(*mut c_void, i32) -> i32;
+type FnPrepareV2 = unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut *mut c_void, *mut *const u8) -> i32;
+type FnStep = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnFinalize = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnBindInt64 = unsafe extern "C" fn(*mut c_void, i32, i64) -> i32;
+type FnColText = unsafe extern "C" fn(*mut c_void, i32) -> *const u8;
+type FnColBytes = unsafe extern "C" fn(*mut c_void, i32) -> i32;
+type FnColInt64 = unsafe extern "C" fn(*mut c_void, i32) -> i64;
+
+struct SqliteApi {
+    _lib: usize,
+    open_v2: FnOpenV2,
+    close_v2: FnCloseV2,
+    busy_timeout: FnBusyTimeout,
+    prepare_v2: FnPrepareV2,
+    step: FnStep,
+    finalize: FnFinalize,
+    bind_int64: FnBindInt64,
+    col_text: FnColText,
+    col_bytes: FnColBytes,
+    col_int64: FnColInt64,
+}
+
+static SQLITE: OnceLock<Option<SqliteApi>> = OnceLock::new();
+
+fn sqlite_api() -> Option<&'static SqliteApi> {
+    SQLITE
+        .get_or_init(|| unsafe {
+            let lib = LoadLibraryW(w!("winsqlite3.dll"))
+                .or_else(|_| LoadLibraryW(w!("C:\\Windows\\System32\\winsqlite3.dll")))
+                .ok()?;
+            let open_v2: FnOpenV2 = std::mem::transmute(GetProcAddress(lib, s!("sqlite3_open_v2"))?);
+            let close_v2: FnCloseV2 = std::mem::transmute(
+                GetProcAddress(lib, s!("sqlite3_close_v2"))
+                    .or_else(|| GetProcAddress(lib, s!("sqlite3_close")))?,
+            );
+            let busy_timeout: FnBusyTimeout =
+                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_busy_timeout"))?);
+            let prepare_v2: FnPrepareV2 =
+                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_prepare_v2"))?);
+            let step: FnStep = std::mem::transmute(GetProcAddress(lib, s!("sqlite3_step"))?);
+            let finalize: FnFinalize =
+                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_finalize"))?);
+            let bind_int64: FnBindInt64 =
+                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_bind_int64"))?);
+            let col_text: FnColText =
+                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_column_text"))?);
+            let col_bytes: FnColBytes =
+                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_column_bytes"))?);
+            let col_int64: FnColInt64 =
+                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_column_int64"))?);
+            Some(SqliteApi {
+                _lib: lib.0 as usize,
+                open_v2,
+                close_v2,
+                busy_timeout,
+                prepare_v2,
+                step,
+                finalize,
+                bind_int64,
+                col_text,
+                col_bytes,
+                col_int64,
+            })
+        })
+        .as_ref()
+}
+
+struct Db<'a> {
+    api: &'a SqliteApi,
+    raw: *mut c_void,
+}
+
+impl<'a> Db<'a> {
+    fn open_ro(api: &'a SqliteApi, path: &Path) -> Option<Self> {
+        let s = path.to_str()?;
+        let c = CString::new(s).ok()?;
+        let mut raw = std::ptr::null_mut();
+        let rc = unsafe { (api.open_v2)(c.as_ptr() as *const u8, &mut raw, SQLITE_OPEN_READONLY, std::ptr::null()) };
+        if rc != SQLITE_OK || raw.is_null() {
+            if !raw.is_null() {
+                unsafe { (api.close_v2)(raw) };
+            }
+            return None;
+        }
+        unsafe {
+            (api.busy_timeout)(raw, 200);
+        }
+        Some(Db { api, raw })
+    }
+
+    fn prepare(&self, sql: &str) -> Option<Stmt<'a>> {
+        let mut raw = std::ptr::null_mut();
+        let bytes = sql.as_bytes();
+        let rc = unsafe {
+            (self.api.prepare_v2)(
+                self.raw,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                &mut raw,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != SQLITE_OK || raw.is_null() {
+            return None;
+        }
+        Some(Stmt { api: self.api, raw })
+    }
+}
+
+impl Drop for Db<'_> {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                (self.api.close_v2)(self.raw);
+            }
+        }
+    }
+}
+
+struct Stmt<'a> {
+    api: &'a SqliteApi,
+    raw: *mut c_void,
+}
+
+impl Stmt<'_> {
+    fn bind_i64(&self, idx: i32, v: i64) -> bool {
+        unsafe { (self.api.bind_int64)(self.raw, idx, v) == SQLITE_OK }
+    }
+
+    fn step_row(&self) -> bool {
+        unsafe { (self.api.step)(self.raw) == SQLITE_ROW }
+    }
+
+    fn col_i64(&self, col: i32) -> i64 {
+        unsafe { (self.api.col_int64)(self.raw, col) }
+    }
+
+    fn col_str(&self, col: i32) -> String {
+        unsafe {
+            let p = (self.api.col_text)(self.raw, col);
+            let n = (self.api.col_bytes)(self.raw, col);
+            if p.is_null() || n <= 0 {
+                return String::new();
+            }
+            let slice = std::slice::from_raw_parts(p, n as usize);
+            String::from_utf8_lossy(slice).into_owned()
+        }
+    }
+}
+
+impl Drop for Stmt<'_> {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                (self.api.finalize)(self.raw);
+            }
+        }
+    }
+}
+
+// ================= JSON mínimo para server-runtime.json e payload_json
+
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && b[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+fn parse_json_str(b: &[u8], i: &mut usize) -> Option<String> {
+    skip_ws(b, i);
+    if *b.get(*i)? != b'"' {
+        return None;
+    }
+    *i += 1;
+    let mut out = Vec::new();
+    while *i < b.len() {
+        let c = b[*i];
+        if c == b'"' {
+            *i += 1;
+            return Some(String::from_utf8_lossy(&out).into_owned());
+        }
+        if c == b'\\' {
+            *i += 1;
+            let esc = *b.get(*i)?;
+            match esc {
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'"' | b'\\' | b'/' => out.push(esc),
+                b'u' => {
+                    let h = std::str::from_utf8(b.get(*i + 1..*i + 5)?).ok()?;
+                    let mut cp = u32::from_str_radix(h, 16).ok()?;
+                    *i += 4;
+                    if (0xD800..0xDC00).contains(&cp)
+                        && b.get(*i + 1) == Some(&b'\\')
+                        && b.get(*i + 2) == Some(&b'u')
+                    {
+                        if let Some(lo) = b
+                            .get(*i + 3..*i + 7)
+                            .and_then(|s| std::str::from_utf8(s).ok())
+                            .and_then(|s| u32::from_str_radix(s, 16).ok())
+                        {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3FF);
+                            *i += 6;
+                        }
+                    }
+                    let mut tmp = [0u8; 4];
+                    out.extend_from_slice(
+                        char::from_u32(cp)
+                            .unwrap_or('?')
+                            .encode_utf8(&mut tmp)
+                            .as_bytes(),
+                    );
+                }
+                x => out.push(x),
+            }
+            *i += 1;
+        } else {
+            out.push(c);
+            *i += 1;
+        }
+    }
+    None
+}
+
+fn skip_json_val(b: &[u8], i: &mut usize) -> Option<()> {
+    skip_ws(b, i);
+    match *b.get(*i)? {
+        b'"' => {
+            parse_json_str(b, i)?;
+        }
+        b'{' => {
+            *i += 1;
+            skip_ws(b, i);
+            if b.get(*i) == Some(&b'}') {
+                *i += 1;
+                return Some(());
+            }
+            loop {
+                parse_json_str(b, i)?;
+                skip_ws(b, i);
+                if *b.get(*i)? != b':' {
+                    return None;
+                }
+                *i += 1;
+                skip_json_val(b, i)?;
+                skip_ws(b, i);
+                match *b.get(*i)? {
+                    b',' => *i += 1,
+                    b'}' => {
+                        *i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *i += 1;
+            skip_ws(b, i);
+            if b.get(*i) == Some(&b']') {
+                *i += 1;
+                return Some(());
+            }
+            loop {
+                skip_json_val(b, i)?;
+                skip_ws(b, i);
+                match *b.get(*i)? {
+                    b',' => *i += 1,
+                    b']' => {
+                        *i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => {
+            while *i < b.len() && !matches!(b[*i], b',' | b'}' | b']') && !b[*i].is_ascii_whitespace() {
+                *i += 1;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Extrai campos escalares de primeiro nível (ou aninhado `modelSelection.model`) de um objeto JSON.
+fn json_object_field(json: &str, target_key: &str) -> Option<String> {
+    let b = json.as_bytes();
+    let mut i = 0;
+    skip_ws(b, &mut i);
+    if *b.get(i)? != b'{' {
+        return None;
+    }
+    i += 1;
+    loop {
+        skip_ws(b, &mut i);
+        if *b.get(i)? == b'}' {
+            return None;
+        }
+        let k = parse_json_str(b, &mut i)?;
+        skip_ws(b, &mut i);
+        if *b.get(i)? != b':' {
+            return None;
+        }
+        i += 1;
+        skip_ws(b, &mut i);
+        if k == target_key {
+            if b.get(i) == Some(&b'"') {
+                return parse_json_str(b, &mut i);
+            }
+            let ini = i;
+            skip_json_val(b, &mut i)?;
+            return Some(json[ini..i].trim().to_string());
+        }
+        skip_json_val(b, &mut i)?;
+        skip_ws(b, &mut i);
+        match *b.get(i)? {
+            b',' => i += 1,
+            b'}' => return None,
+            _ => return None,
+        }
+    }
+}
+
+fn json_model_from_run(payload: &str) -> String {
+    if let Some(ms) = json_object_field(payload, "modelSelection") {
+        if let Some(m) = json_object_field(&ms, "model") {
+            return m;
+        }
+    }
+    String::new()
+}
+
+// ================= caminhos e vida do servidor T3 Code
+
+fn userdata_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let d = std::env::var_os("HOMEDRIVE")?;
+            let p = std::env::var_os("HOMEPATH")?;
+            let mut pb = PathBuf::from(d);
+            pb.push(p);
+            Some(pb)
+        })?;
+    Some(home.join(".t3").join("userdata"))
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(hp) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(hp, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(hp);
+        ok
+    }
+}
+
+fn server_runtime_pid(dir: &Path) -> Option<u32> {
+    let txt = std::fs::read_to_string(dir.join("server-runtime.json")).ok()?;
+    json_object_field(&txt, "pid")?.parse::<u32>().ok()
+}
+
+fn check_server_alive(dir: &Path) -> bool {
+    match server_runtime_pid(dir) {
+        Some(pid) => is_pid_alive(pid),
+        None => false,
+    }
+}
+
+// ================= leitura do SQLite e eventos incrementais
+
+struct PollState {
+    last_seq: i64,
+    seen_notices: VecDeque<String>,
+    seen_set: HashSet<String>,
+}
+
+impl PollState {
+    fn new() -> Self {
+        Self {
+            last_seq: -1,
+            seen_notices: VecDeque::new(),
+            seen_set: HashSet::new(),
+        }
+    }
+
+    fn mark_notice(&mut self, key: String) -> bool {
+        if self.seen_set.contains(&key) {
+            return false;
+        }
+        if self.seen_notices.len() >= 128 {
+            if let Some(old) = self.seen_notices.pop_front() {
+                self.seen_set.remove(&old);
+            }
+        }
+        self.seen_set.insert(key.clone());
+        self.seen_notices.push_back(key);
+        true
+    }
+}
+
+fn format_thread_sub(project: &str, title: &str) -> String {
+    match (project.trim().is_empty(), title.trim().is_empty()) {
+        (false, false) => format!("{} · {}", project.trim(), title.trim()),
+        (true, false) => title.trim().to_string(),
+        (false, true) => project.trim().to_string(),
+        (true, true) => "T3 Code".to_string(),
+    }
+}
+
+fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
+    let server_alive = check_server_alive(dir);
+    let db_path = dir.join("statev2.sqlite");
+    if !server_alive || !db_path.exists() {
+        return (
+            Snapshot {
+                server_alive,
+                ..Default::default()
+            },
+            Vec::new(),
+        );
+    }
+    let Some(api) = sqlite_api() else {
+        return (
+            Snapshot {
+                server_alive,
+                ..Default::default()
+            },
+            Vec::new(),
+        );
+    };
+    let Some(db) = Db::open_ro(api, &db_path) else {
+        return (
+            Snapshot {
+                server_alive,
+                ..Default::default()
+            },
+            Vec::new(),
+        );
+    };
+
+    let mut threads_map: HashMap<String, ActiveThread> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let ensure_thread = |map: &mut HashMap<String, ActiveThread>,
+                         ord: &mut Vec<String>,
+                         tid: &str,
+                         title: &str,
+                         project: &str| {
+        if !map.contains_key(tid) {
+            ord.push(tid.to_string());
+            map.insert(
+                tid.to_string(),
+                ActiveThread {
+                    thread_id: tid.to_string(),
+                    title: if title.is_empty() { "T3 Code".to_string() } else { title.to_string() },
+                    project_name: project.to_string(),
+                    run_status: String::new(),
+                    subagent_count: 0,
+                    pending_requests: 0,
+                    pending_kind: String::new(),
+                    model: String::new(),
+                    is_delegated: tid.starts_with("thread:delegated-task:"),
+                },
+            );
+        } else if let Some(t) = map.get_mut(tid) {
+            if t.title == "T3 Code" && !title.is_empty() {
+                t.title = title.to_string();
+            }
+            if t.project_name.is_empty() && !project.is_empty() {
+                t.project_name = project.to_string();
+            }
+        }
+    };
+
+    // 1. Execuções ativas
+    let mut active_runs = 0usize;
+    if let Some(st) = db.prepare(
+        "SELECT r.thread_id, r.status, COALESCE(t.title, ''), COALESCE(p.title, ''), r.payload_json \
+         FROM orchestration_v2_projection_runs r \
+         LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id \
+         LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+         WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting') \
+           AND t.deleted_at IS NULL \
+         ORDER BY r.requested_at DESC",
+    ) {
+        while st.step_row() {
+            let tid = st.col_str(0);
+            let status = st.col_str(1);
+            let title = st.col_str(2);
+            let project = st.col_str(3);
+            let payload = st.col_str(4);
+            if tid.is_empty() {
+                continue;
+            }
+            active_runs += 1;
+            ensure_thread(&mut threads_map, &mut order, &tid, &title, &project);
+            if let Some(t) = threads_map.get_mut(&tid) {
+                if t.run_status.is_empty() {
+                    t.run_status = status;
+                }
+                if t.model.is_empty() {
+                    t.model = json_model_from_run(&payload);
+                }
+            }
+        }
+    }
+
+    // 2. Subagentes em execução
+    let mut running_subagents = 0usize;
+    if let Some(st) = db.prepare(
+        "SELECT s.thread_id, COALESCE(t.title, ''), COALESCE(p.title, '') \
+         FROM orchestration_v2_projection_subagents s \
+         LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = s.thread_id \
+         LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+         WHERE s.status = 'running' AND t.deleted_at IS NULL",
+    ) {
+        while st.step_row() {
+            let tid = st.col_str(0);
+            let title = st.col_str(1);
+            let project = st.col_str(2);
+            if tid.is_empty() {
+                continue;
+            }
+            running_subagents += 1;
+            ensure_thread(&mut threads_map, &mut order, &tid, &title, &project);
+            if let Some(t) = threads_map.get_mut(&tid) {
+                t.subagent_count += 1;
+            }
+        }
+    }
+
+    // 3. Aprovações / perguntas pendentes
+    let mut pending_requests = 0usize;
+    if let Some(st) = db.prepare(
+        "SELECT q.thread_id, q.kind, COALESCE(t.title, ''), COALESCE(p.title, '') \
+         FROM orchestration_v2_projection_runtime_requests q \
+         LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = q.thread_id \
+         LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+         WHERE q.status = 'pending' AND t.deleted_at IS NULL \
+         ORDER BY q.created_at DESC",
+    ) {
+        while st.step_row() {
+            let tid = st.col_str(0);
+            let kind = st.col_str(1);
+            let title = st.col_str(2);
+            let project = st.col_str(3);
+            if tid.is_empty() {
+                continue;
+            }
+            pending_requests += 1;
+            ensure_thread(&mut threads_map, &mut order, &tid, &title, &project);
+            if let Some(t) = threads_map.get_mut(&tid) {
+                t.pending_requests += 1;
+                if t.pending_kind.is_empty() {
+                    t.pending_kind = kind;
+                }
+            }
+        }
+    }
+
+    let mut threads: Vec<ActiveThread> = order
+        .into_iter()
+        .filter_map(|id| threads_map.remove(&id))
+        .collect();
+    threads.sort_by_key(|t| {
+        (
+            if t.pending_requests > 0 { 0 } else { 1 },
+            if t.is_delegated { 1 } else { 0 },
+            std::cmp::Reverse(t.subagent_count),
+        )
+    });
+
+    // 4. Eventos incrementais v2 (notificações de conclusão, falha ou aprovação/entrada)
+    let mut notices = Vec::new();
+    let max_seq = db
+        .prepare("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events WHERE application_event_version = 2")
+        .and_then(|st| if st.step_row() { Some(st.col_i64(0)) } else { None })
+        .unwrap_or(0);
+
+    if ps.last_seq < 0 {
+        // Primeira leitura: posiciona no último evento sem disparar histórico antigo
+        ps.last_seq = max_seq;
+    } else if max_seq > ps.last_seq {
+        if let Some(st) = db.prepare(
+            "SELECT e.sequence, e.event_type, e.stream_id, e.payload_json, \
+                    COALESCE(t.title, ''), COALESCE(p.title, '') \
+             FROM orchestration_events e \
+             LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = e.stream_id \
+             LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+             WHERE e.sequence > ?1 AND e.sequence <= ?2 \
+               AND e.application_event_version = 2 \
+               AND e.event_type IN ('run.updated', 'runtime-request.updated') \
+             ORDER BY e.sequence ASC",
+        ) {
+            let _ = st.bind_i64(1, ps.last_seq);
+            let _ = st.bind_i64(2, max_seq);
+            while st.step_row() {
+                let et = st.col_str(1);
+                let tid = st.col_str(2);
+                let payload = st.col_str(3);
+                let title = st.col_str(4);
+                let project = st.col_str(5);
+                let sub = format_thread_sub(&project, &title);
+                let obj_id = json_object_field(&payload, "id").unwrap_or_else(|| tid.clone());
+                let status = json_object_field(&payload, "status").unwrap_or_default();
+
+                if et == "run.updated" {
+                    // Evita inundar com conclusão de subagentes delegados (falhas ainda avisam)
+                    let delegated = tid.starts_with("thread:delegated-task:");
+                    if status == "completed" && !delegated {
+                        if ps.mark_notice(format!("{obj_id}:completed")) {
+                            notices.push(T3Notice {
+                                kind: NoticeKind::Completed,
+                                title: comum::tr_pick("T3 Code · Concluído", "T3 Code · Run completed"),
+                                sub,
+                                thread_id: tid,
+                            });
+                        }
+                    } else if status == "failed" {
+                        if ps.mark_notice(format!("{obj_id}:failed")) {
+                            notices.push(T3Notice {
+                                kind: NoticeKind::Failed,
+                                title: comum::tr_pick("T3 Code · Falhou", "T3 Code · Run failed"),
+                                sub,
+                                thread_id: tid,
+                            });
+                        }
+                    }
+                } else if et == "runtime-request.updated" && status == "pending" {
+                    let kind = json_object_field(&payload, "kind").unwrap_or_default();
+                    let nk = if kind == "user_input" {
+                        NoticeKind::UserInput
+                    } else {
+                        NoticeKind::Approval
+                    };
+                    if ps.mark_notice(format!("{obj_id}:pending")) {
+                        notices.push(T3Notice {
+                            kind: nk,
+                            title: if nk == NoticeKind::UserInput {
+                                comum::tr_pick("T3 Code · Pergunta", "T3 Code · Input needed")
+                            } else {
+                                comum::tr_pick("T3 Code · Aprovação", "T3 Code · Approval needed")
+                            },
+                            sub,
+                            thread_id: tid,
+                        });
+                    }
+                }
+            }
+        }
+        ps.last_seq = max_seq;
+    }
+
+    (
+        Snapshot {
+            server_alive,
+            active_runs,
+            running_subagents,
+            pending_requests,
+            threads,
+        },
+        notices,
+    )
+}
+
+// ================= vigia de pasta (ReadDirectoryChangesW + fallback 3s/15s)
+
+struct DirWatch {
+    dir: HANDLE,
+    ev: HANDLE,
+    ov: Box<OVERLAPPED>,
+    buf: Vec<u8>,
+}
+
+impl DirWatch {
+    fn open(path: &Path) -> Option<Self> {
+        let p = path.to_str()?;
+        unsafe {
+            let dir = CreateFileW(
+                pc(&wz(p)),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                None,
+            )
+            .ok()?;
+            let Ok(ev) = CreateEventW(None, true, false, None) else {
+                let _ = CloseHandle(dir);
+                return None;
+            };
+            let mut w = Self {
+                dir,
+                ev,
+                ov: Box::default(),
+                buf: vec![0u8; 32 * 1024],
+            };
+            if !w.arm() {
+                return None;
+            }
+            Some(w)
+        }
+    }
+
+    fn arm(&mut self) -> bool {
+        unsafe {
+            let _ = ResetEvent(self.ev);
+            *self.ov = OVERLAPPED {
+                hEvent: self.ev,
+                ..Default::default()
+            };
+            ReadDirectoryChangesW(
+                self.dir,
+                self.buf.as_mut_ptr() as *mut c_void,
+                self.buf.len() as u32,
+                false,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+                None,
+                Some(&mut *self.ov),
+                None,
+            )
+            .is_ok()
+        }
+    }
+
+    /// Lê os eventos recebidos e diz se algum arquivo relevante do T3 Code mudou.
+    fn drain_relevant(&mut self) -> bool {
+        let mut got = 0u32;
+        if unsafe { GetOverlappedResult(self.dir, &*self.ov, &mut got, false) }.is_err() || got == 0 {
+            return true;
+        }
+        let mut relevant = false;
+        let mut off = 0usize;
+        unsafe {
+            loop {
+                let fi = &*(self.buf.as_ptr().add(off) as *const FILE_NOTIFY_INFORMATION);
+                if matches!(
+                    fi.Action,
+                    FILE_ACTION_ADDED | FILE_ACTION_MODIFIED | FILE_ACTION_RENAMED_NEW_NAME
+                ) {
+                    let nlen = fi.FileNameLength as usize / 2;
+                    let name = String::from_utf16_lossy(std::slice::from_raw_parts(fi.FileName.as_ptr(), nlen))
+                        .to_lowercase();
+                    if matches!(
+                        name.as_str(),
+                        "statev2.sqlite" | "statev2.sqlite-wal" | "statev2.sqlite-shm" | "server-runtime.json"
+                    ) {
+                        relevant = true;
+                    }
+                }
+                if fi.NextEntryOffset == 0 {
+                    break;
+                }
+                off += fi.NextEntryOffset as usize;
+            }
+        }
+        relevant
+    }
+}
+
+impl Drop for DirWatch {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CancelIo(self.dir);
+            let _ = CloseHandle(self.dir);
+            let _ = CloseHandle(self.ev);
+        }
+    }
+}
+
+fn apply_poll_result(snap: Snapshot, notices: Vec<T3Notice>) -> bool {
+    let active = snap.server_alive
+        && (snap.active_runs > 0 || snap.running_subagents > 0 || snap.pending_requests > 0);
+    let changed = {
+        let mut g = shared().lock().unwrap();
+        let snap_changed = g.snapshot != snap;
+        if snap_changed {
+            g.snapshot = snap;
+        }
+        let had_new = !notices.is_empty();
+        for n in notices {
+            if g.notices.len() >= 16 {
+                g.notices.pop_front();
+            }
+            g.notices.push_back(n);
+        }
+        snap_changed || had_new
+    };
+    if changed {
+        post_update();
+    }
+    active
+}
+
+fn watcher_loop() {
+    let Some(dir) = userdata_dir() else {
+        return;
+    };
+    let mut ps = PollState::new();
+    let mut watch: Option<DirWatch> = None;
+    let mut active = false;
+
+    loop {
+        if !dir.exists() {
+            watch = None;
+            active = apply_poll_result(Snapshot::default(), Vec::new());
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            continue;
+        }
+        if watch.is_none() {
+            watch = DirWatch::open(&dir);
+            let (snap, notices) = poll_once(&dir, &mut ps);
+            active = apply_poll_result(snap, notices);
+        }
+
+        let timeout_ms = if active { 3000 } else { 15000 };
+        if let Some(w) = watch.as_mut() {
+            let r = unsafe { WaitForSingleObject(w.ev, timeout_ms) };
+            if r == WAIT_OBJECT_0 {
+                let mut relevant = w.drain_relevant();
+                if !w.arm() {
+                    watch = None;
+                }
+                // Debounce de ~200 ms para agrupar rajadas no WAL sem travar streaming contínuo
+                if relevant {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    if let Some(w2) = watch.as_mut() {
+                        if unsafe { WaitForSingleObject(w2.ev, 0) } == WAIT_OBJECT_0 {
+                            relevant |= w2.drain_relevant();
+                            if !w2.arm() {
+                                watch = None;
+                            }
+                        }
+                    }
+                }
+                if relevant {
+                    let (snap, notices) = poll_once(&dir, &mut ps);
+                    active = apply_poll_result(snap, notices);
+                }
+            } else {
+                // Poll de reserva (3 s ativo / 15 s ocioso)
+                let (snap, notices) = poll_once(&dir, &mut ps);
+                active = apply_poll_result(snap, notices);
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+            let (snap, notices) = poll_once(&dir, &mut ps);
+            active = apply_poll_result(snap, notices);
+        }
+    }
+}
+
+// ================= trazer o T3 Code para a frente (ou abrir)
+
+fn is_t3_name(s: &str) -> bool {
+    let low = s.to_lowercase();
+    low.contains("t3 code") || low.contains("t3code")
+}
+
+fn find_t3_window() -> Option<HWND> {
+    struct Ctx {
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        if !IsWindowVisible(h).as_bool() || GetAncestor(h, GA_ROOT) != h || shell::nossa(h) {
+            return BOOL(1);
+        }
+        let title = shell::window_text(h);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let exe = if pid != 0 { apps::exe_of_pid(pid) } else { String::new() };
+        if is_t3_name(&title) || is_t3_name(&exe) {
+            let ctx = &mut *(lp.0 as *mut Ctx);
+            ctx.found = Some(h);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx { found: None };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.found
+}
+
+fn find_t3_exe() -> Option<String> {
+    let la = std::env::var_os("LOCALAPPDATA")?;
+    let programs = PathBuf::from(la).join("Programs");
+    let entries = std::fs::read_dir(&programs).ok()?;
+    let mut candidates = Vec::new();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if !name.contains("t3") || !e.path().is_dir() {
+            continue;
+        }
+        if let Ok(files) = std::fs::read_dir(e.path()) {
+            for f in files.flatten() {
+                let p = f.path();
+                let fn_low = f.file_name().to_string_lossy().to_lowercase();
+                if fn_low.ends_with(".exe") && !fn_low.contains("uninstall") && is_t3_name(&fn_low) {
+                    candidates.push(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+pub fn focus_app() {
+    if shell::foto() {
+        return;
+    }
+    if let Some(a) = apps::list().iter_mut().find(|a| {
+        !a.wins.is_empty()
+            && (is_t3_name(&a.name) || is_t3_name(&a.exe) || is_t3_name(&a.launch) || is_t3_name(&a.id))
+    }) {
+        apps::activate(a);
+        return;
+    }
+    if let Some(h) = find_t3_window() {
+        unsafe {
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindowAsync(h, SW_RESTORE);
+            }
+            shell::traz_pra_frente(h);
+            let _ = SetForegroundWindow(h);
+        }
+        return;
+    }
+    if let Some(a) = apps::list()
+        .iter_mut()
+        .find(|a| is_t3_name(&a.name) || is_t3_name(&a.exe) || is_t3_name(&a.launch))
+    {
+        apps::activate(a);
+        return;
+    }
+    if let Some(exe) = find_t3_exe() {
+        log!("t3code: abrindo {exe}");
+        shell::abrir_simples(&exe, "");
+    }
+}
