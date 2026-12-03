@@ -21,9 +21,10 @@ use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
-use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
+use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
 use comum::windows::Win32::Graphics::Imaging::*;
 use comum::windows::Win32::System::Com::*;
+use comum::windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegGetValueW, RRF_RT_REG_DWORD};
 use comum::windows::Win32::System::SystemInformation::*;
 use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -122,12 +123,13 @@ struct LogoPx {
 }
 struct Dados {
     data: Vec<Note>,
+    avisos: Vec<Note>,
     logos: BTreeMap<String, LogoPx>,
     to_remove: Vec<u32>,
     access: i32,
     wake: bool,
 }
-static DADOS: Mutex<Dados> = Mutex::new(Dados { data: Vec::new(), logos: BTreeMap::new(), to_remove: Vec::new(), access: -1, wake: false });
+static DADOS: Mutex<Dados> = Mutex::new(Dados { data: Vec::new(), avisos: Vec::new(), logos: BTreeMap::new(), to_remove: Vec::new(), access: -1, wake: false });
 static CV: Condvar = Condvar::new();
 static RAPIDO_ATE: AtomicU32 = AtomicU32::new(0);
 static WND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -212,10 +214,17 @@ fn worker() {
     // notificações já lidas, por id: só as novas são lidas (ler o XML de todas a cada segundo era o grosso do gasto)
     let mut parsed: HashMap<u32, Note> = HashMap::new();
     loop {
-        let rm = std::mem::take(&mut DADOS.lock().unwrap().to_remove);
+        let rm = {
+            let mut d = DADOS.lock().unwrap();
+            let all_rm = std::mem::take(&mut d.to_remove);
+            d.avisos.retain(|a| !all_rm.contains(&a.id));
+            all_rm
+        };
         if let Some(l) = &l {
             for id in rm {
-                let _ = l.RemoveNotification(id);
+                if id < AVISO_ID {
+                    let _ = l.RemoveNotification(id);
+                }
             }
         }
         let mut access = 0;
@@ -235,10 +244,13 @@ fn worker() {
                     let mut still = HashMap::new();
                     for n in list {
                         let nid = n.Id().unwrap_or(0);
+                        let ctime = n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0);
                         if let Some(x) = parsed.remove(&nid) {
-                            notes.push(x.clone());
-                            still.insert(nid, x);
-                            continue;
+                            if x.time == ctime {
+                                notes.push(x.clone());
+                                still.insert(nid, x);
+                                continue;
+                            }
                         }
                         let x = parse(&n);
                         let known = DADOS.lock().unwrap().logos.contains_key(&x.aumid);
@@ -260,28 +272,35 @@ fn worker() {
                     parsed = still;
                 }
             }
-            let fresh = notes.iter().filter(|n| !first && !seen.contains(&n.id)).max_by_key(|n| n.time).map(|n| n.id);
+            let mut fresh_notes: Vec<(i64, u32)> = notes.iter().filter(|n| !first && !seen.contains(&n.id)).map(|n| (n.time, n.id)).collect();
+            fresh_notes.sort_by_key(|&(t, _)| t);
             seen = notes.iter().map(|n| n.id).collect();
             first = false;
-            if let Some(fid) = fresh {
+            if !fresh_notes.is_empty() {
                 {
                     let mut d = DADOS.lock().unwrap();
-                    d.data = notes.clone();
+                    let mut combined = notes.clone();
+                    combined.extend(d.avisos.clone());
+                    d.data = combined;
                     d.access = access;
                     for (a, p) in &logos {
                         d.logos.insert(a.clone(), p.clone());
                     }
                 }
-                wnd_post(WM_NC_NEW, fid as isize);
+                for (_, fid) in fresh_notes {
+                    wnd_post(WM_NC_NEW, fid as isize);
+                }
             }
         }
-        let sig = format!("{access}:{}", notes.iter().map(|n| n.id.to_string()).collect::<Vec<_>>().join(","));
+        let sig = format!("{access}:{}:{}", notes.iter().map(|n| n.id.to_string()).collect::<Vec<_>>().join(","), DADOS.lock().unwrap().avisos.len());
         let changed = sig != last_sig || !logos.is_empty();
         last_sig = sig;
         if changed {
             {
                 let mut d = DADOS.lock().unwrap();
-                d.data = notes;
+                let mut combined = notes;
+                combined.extend(d.avisos.clone());
+                d.data = combined;
                 d.access = access;
                 d.logos.extend(logos);
             }
@@ -449,6 +468,7 @@ struct N {
     hover: String,
     hover_part: String,
     expanded_at: u32,
+    expanded_group: String,
     fundo_claro: bool,
     host_panel: GlassHost,
     host_banner: GlassHost,
@@ -513,6 +533,7 @@ fn n() -> &'static mut N {
         hover: String::new(),
         hover_part: String::new(),
         expanded_at: 0,
+        expanded_group: String::new(),
         fundo_claro: false,
         host_panel: GlassHost::default(),
         host_banner: GlassHost::default(),
@@ -1577,7 +1598,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, _k: f32, vh: f32) {
                     }
                     border(dc, &br, &p, r, card_r());
                 }
-                hit(rf(r.left, cut, r.right, r.bottom), e.act, e.group, 0, -1, format!("n:{top_id}"));
+                hit(rf(r.left, cut, r.right, r.bottom), e.act, e.group, 0, -1, format!("u:{top_id}:{}", e.layer));
             }
             Kind::Header => {
                 thread_local!(static BIG: IDWriteTextFormat = fmt(17.0, DWRITE_FONT_WEIGHT_BOLD, Some("SF Pro Display"), false));
@@ -1687,12 +1708,39 @@ unsafe fn continue_layer(dc: &ID2D1DeviceContext, clip: bool, fade: bool) {
     }
 }
 // ================= abrir e fechar
+fn windows_toasts_enabled() -> bool {
+    unsafe {
+        let mut val = 1u32;
+        let mut sz = 4u32;
+        let sub = w!("Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications");
+        let name = w!("ToastEnabled");
+        let r = RegGetValueW(HKEY_CURRENT_USER, sub, name, RRF_RT_REG_DWORD, None, Some(&mut val as *mut _ as *mut c_void), Some(&mut sz));
+        if r.is_ok() {
+            val != 0
+        } else {
+            true
+        }
+    }
+}
+fn active_monitor() -> HMONITOR {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            return MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        }
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            return MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        }
+        MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+    }
+}
 fn place() {
     let st = n();
     let k = sc();
     unsafe {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut mi);
+        let _ = GetMonitorInfoW(active_monitor(), &mut mi);
         let tp = mi.rcMonitor.top + menubar::top_inset();
         let (w_, h) = ((COL_W * k).round() as i32, 100.max(mi.rcWork.bottom - tp));
         let x = mi.rcMonitor.right - w_;
@@ -1902,24 +1950,24 @@ fn exe_do_item(parsing: &str) -> String {
     }
     String::new()
 }
-fn open_app(nt: &Note) {
+fn open_app(nt: &Note) -> bool {
     if nt.aumid == "WacOS.Atualizacao" {
         shell::open_settings("atualizacao");
-        return;
+        return true;
     }
     let id = format!("aumid:{}", nt.aumid);
     if let Some(a) = apps::list().iter_mut().find(|a| !a.wins.is_empty() && (a.id.eq_ignore_ascii_case(&id) || a.name.eq_ignore_ascii_case(&nt.app))) {
         apps::activate(a);
-        return;
+        return true;
     }
     if let Some(a) = apps::list().iter_mut().find(|a| a.name.eq_ignore_ascii_case(&nt.app)) {
         apps::launch(a, "");
-        return;
+        return true;
     }
     let alvo = app_do_aviso(nt);
     if alvo.is_empty() {
         log!("notificação: app de {} ({}) não achado na pasta Aplicativos; nada aberto", nt.app, nt.aumid);
-        return;
+        return false;
     }
     if alvo != nt.aumid {
         log!("notificação: {} -> app {alvo}", nt.aumid);
@@ -1927,13 +1975,14 @@ fn open_app(nt: &Note) {
         let id = format!("aumid:{alvo}");
         if let Some(a) = apps::list().iter_mut().find(|a| !a.wins.is_empty() && (a.id.eq_ignore_ascii_case(&id) || (!exe.is_empty() && a.exe.eq_ignore_ascii_case(&exe)))) {
             apps::activate(a); // o app já está aberto: traz as janelas
-            return;
+            return true;
         }
     }
     let t = format!("shell:AppsFolder\\{alvo}");
     if !apps::activate_packaged(&t, "") {
         shell::abrir(Some("open"), &t, "", "", SW_SHOWNORMAL);
     }
+    true
 }
 fn clear_group(gi: i32) {
     let st = n();
@@ -2033,7 +2082,12 @@ fn widgets_menu(r: RectF, widget: i32) {
     animate();
 }
 fn hit_at(p: Ponto) -> Option<Hit> {
-    n().hits.iter().rev().find(|h| p.x >= h.r.left && p.x < h.r.right && p.y >= h.r.top && p.y < h.r.bottom).cloned()
+    let inside = |h: &&Hit| p.x >= h.r.left && p.x < h.r.right && p.y >= h.r.top && p.y < h.r.bottom;
+    let hits = &n().hits;
+    if let Some(h) = hits.iter().rev().find(|h| (h.key == "x" || h.key == "opt") && inside(h)) {
+        return Some(h.clone());
+    }
+    hits.iter().rev().find(inside).cloned()
 }
 fn click(p: Ponto) {
     let st = n();
@@ -2066,16 +2120,21 @@ fn click(p: Ponto) {
             if let Some(g) = st.groups.get(hit.group as usize) {
                 st.expanded.insert(g.aumid.clone());
                 st.expanded_at = unsafe { GetTickCount() };
+                st.expanded_group = g.aumid.clone();
                 log!("notificações: abriu a pilha de {} ({} notificações)", g.app, g.notes.len());
             }
         }
         Act::Card => {
-            // segundo clique de um clique duplo na pilha: só abre o grupo
-            if unsafe { GetTickCount() }.wrapping_sub(st.expanded_at) >= 500 {
-                if let Some(nt) = st.groups.get(hit.group as usize).and_then(|g| g.notes.get(hit.note as usize)).cloned() {
-                    remove_ids(&[nt.id]);
+            // segundo clique de um clique duplo na pilha: só abre o grupo recém-expandido
+            if let Some(g) = st.groups.get(hit.group as usize) {
+                if g.aumid == st.expanded_group && unsafe { GetTickCount() }.wrapping_sub(st.expanded_at) < 500 {
+                    return;
+                }
+                if let Some(nt) = g.notes.get(hit.note as usize).cloned() {
                     close("clique no cartão: abre o app");
-                    open_app(&nt);
+                    if open_app(&nt) {
+                        remove_ids(&[nt.id]);
+                    }
                     return;
                 }
             }
@@ -2333,7 +2392,7 @@ fn banner_place() {
     let k = ui::scale(st.bwnd);
     unsafe {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut mi);
+        let _ = GetMonitorInfoW(active_monitor(), &mut mi);
         let tp = mi.rcMonitor.top + menubar::top_inset();
         let (w_, h) = ((COL_W * k).round() as i32, (banner_h() * k).round() as i32);
         let x = mi.rcMonitor.right - w_;
@@ -2567,8 +2626,16 @@ fn checar_avisos() {
     for (k, nt) in due {
         st.avisados.insert(k);
         log!("aviso: {} — {}", nt.app, nt.title);
+        {
+            let mut d = DADOS.lock().unwrap();
+            d.avisos.push(nt.clone());
+            d.data.push(nt.clone());
+        }
+        wnd_post(WM_NC_DATA, 0);
         banner_show_note(nt);
-        shell::sound("notificacao");
+        if windows_toasts_enabled() && !crate::principal::nao_incomodar(Default::default()) {
+            shell::sound("notificacao");
+        }
     }
 }
 fn local_tm(secs: i64) -> SYSTEMTIME {
@@ -2577,9 +2644,9 @@ fn local_tm(secs: i64) -> SYSTEMTIME {
 }
 fn banner_show_note(nt: Note) {
     let st = n();
-    // jogo ou vídeo em tela cheia: sem banner (a notificação fica na Central)
-    if crate::principal::nao_incomodar(Default::default()) {
-        log!("notificação: banner calado (app em tela cheia)");
+    // Foco / Não Perturbe ou jogo/vídeo em tela cheia: sem banner (a notificação fica na Central)
+    if !windows_toasts_enabled() || crate::principal::nao_incomodar(Default::default()) {
+        log!("notificação: banner calado (foco ou tela cheia)");
         return;
     }
     // Ilha Dinâmica ligada: a notificação aparece nela, no lugar do banner do canto
@@ -2724,7 +2791,7 @@ unsafe extern "system" fn banner_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                 }
                 let r = ban_rect(i);
                 let (dx, dy) = (p.x - (r.left + 4.0), p.y - (r.top + 4.0));
-                let x = i as i32 == st.bhover && dx * dx + dy * dy <= 144.0;
+                let x = dx * dx + dy * dy <= 144.0;
                 if x || (p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom) {
                     hv = i as i32;
                     on_x = x;
@@ -2742,11 +2809,13 @@ unsafe extern "system" fn banner_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                 let nt = st.bans[hv as usize].n.clone();
                 banner_out(hv as usize);
                 if nt.id >= AVISO_ID {
+                    remove_ids(&[nt.id]);
                     shell::abrir(Some("open"), &nt.aumid, "", "", SW_SHOWNORMAL);
                     return LRESULT(0);
                 }
-                remove_ids(&[nt.id]);
-                open_app(&nt);
+                if open_app(&nt) {
+                    remove_ids(&[nt.id]);
+                }
                 return LRESULT(0);
             }
             let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
