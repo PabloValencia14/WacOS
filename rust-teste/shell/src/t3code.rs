@@ -1487,13 +1487,12 @@ fn runtime_endpoint() -> (String, u16) {
     (host, port)
 }
 
-fn dispatch_command(body: String) {
+fn dispatch_command(rpc_envelope: String) {
     use std::io::Write;
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
     std::thread::spawn(move || {
         let (host, port) = runtime_endpoint();
-        let url = format!("http://{host}:{port}/api/orchestration/dispatch");
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
         let t3_cmd = home
             .as_ref()
@@ -1515,45 +1514,50 @@ fn dispatch_command(body: String) {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
-        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-        let mut cmd = std::process::Command::new(format!("{sys}\\System32\\curl.exe"));
-        cmd.args(["-s", "-X", "POST", "-H", "Content-Type: application/json; charset=utf-8"]);
-        let auth_hdr;
-        if !token.is_empty() {
-            auth_hdr = format!("Authorization: Bearer {token}");
-            cmd.args(["-H", &auth_hdr]);
+        if token.is_empty() {
+            return;
         }
-        cmd.args(["--data-binary", "@-", &url])
+        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let ticket_url = format!("http://{host}:{port}/api/auth/websocket-ticket/rpc");
+        let auth_hdr = format!("Authorization: Bearer {token}");
+        let ticket_raw = std::process::Command::new(format!("{sys}\\System32\\curl.exe"))
+            .args(["-s", "-X", "POST", "-H", &auth_hdr, &ticket_url])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let Some(ticket) = json_object_field(&ticket_raw, "ticket") else {
+            return;
+        };
+        let ws_url = format!("ws://{host}:{port}/ws?orchestrationProtocol=2&wsTicket={ticket}");
+        let ps = format!(
+            "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; $msg=[Console]::In.ReadToEnd(); $ws=New-Object System.Net.WebSockets.ClientWebSocket; $ct=[System.Threading.CancellationToken]::None; $ws.ConnectAsync([Uri]'{ws_url}',$ct).GetAwaiter().GetResult(); $b=[System.Text.Encoding]::UTF8.GetBytes($msg); $ws.SendAsync((New-Object System.ArraySegment[byte](,$b)),[System.Net.WebSockets.WebSocketMessageType]::Text,$true,$ct).GetAwaiter().GetResult(); $rb=New-Object byte[] 4096; $null=$ws.ReceiveAsync((New-Object System.ArraySegment[byte](,$rb)),$ct).GetAwaiter().GetResult(); $ws.Dispose()"
+        );
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", &ps])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(0x0800_0000);
         if let Ok(mut child) = cmd.spawn() {
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(body.as_bytes());
+                let _ = stdin.write_all(rpc_envelope.as_bytes());
             }
             let _ = child.wait();
         }
     });
 }
 
-fn now_iso_utc() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("2026-12-03T{:02}:{:02}:{:02}.000Z", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
-}
-
 pub fn respond_approval(thread_id: &str, request_id: &str, decision: &str) {
     let cmd_id = format!("wacos-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let body = format!(
-        "{{\"type\":\"thread.approval.respond\",\"commandId\":\"{}\",\"threadId\":\"{}\",\"requestId\":\"{}\",\"decision\":\"{}\",\"createdAt\":\"{}\"}}",
+        "{{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"orchestration.dispatchCommand\",\"payload\":{{\"type\":\"runtime-request.respond\",\"commandId\":\"{}\",\"threadId\":\"{}\",\"requestId\":\"{}\",\"decision\":\"{}\"}},\"headers\":[]}}",
         json_escape(&cmd_id),
         json_escape(thread_id),
         json_escape(request_id),
-        json_escape(decision),
-        now_iso_utc()
+        json_escape(decision)
     );
     dispatch_command(body);
 }
@@ -1561,13 +1565,12 @@ pub fn respond_approval(thread_id: &str, request_id: &str, decision: &str) {
 pub fn respond_user_input(thread_id: &str, request_id: &str, question_id: &str, answer: &str) {
     let cmd_id = format!("wacos-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let body = format!(
-        "{{\"type\":\"thread.user-input.respond\",\"commandId\":\"{}\",\"threadId\":\"{}\",\"requestId\":\"{}\",\"answers\":{{\"{}\":\"{}\"}},\"createdAt\":\"{}\"}}",
+        "{{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"orchestration.dispatchCommand\",\"payload\":{{\"type\":\"runtime-request.respond\",\"commandId\":\"{}\",\"threadId\":\"{}\",\"requestId\":\"{}\",\"answers\":{{\"{}\":\"{}\"}}}},\"headers\":[]}}",
         json_escape(&cmd_id),
         json_escape(thread_id),
         json_escape(request_id),
         json_escape(question_id),
-        json_escape(answer),
-        now_iso_utc()
+        json_escape(answer)
     );
     dispatch_command(body);
 }
