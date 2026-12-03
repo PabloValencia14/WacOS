@@ -1,5 +1,8 @@
 // Traduções que entraram no main depois do ponto do porte (4d4a898..88055ba), lidas pelo build.rs junto com src/comum
 { L"Tamanho ao abrir", L"Tamaño al abrir" },
+{ L"Local da bateria", L"Ubicación de la batería" },
+{ L"No notch", L"En el notch" },
+{ L"Na barra de menus", L"En la barra de menús" },
 { L"Médio (painel compacto)", L"Mediano (panel compacto)" },
 { L"Grande (painel com barra lateral)", L"Grande (panel con barra lateral)" },
 { L"Design do painel", L"Diseño del panel" },
