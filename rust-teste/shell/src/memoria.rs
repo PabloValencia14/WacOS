@@ -1,11 +1,12 @@
 //! memoria.cpp: memória como no macOS. Três partes:
 //! 1. Pressão de memória (comum::pressao, a mesma conta do Monitor de Atividade). A cada 2 s o Shell mede; quando sobe
-//!    para amarelo solta o que dá para refazer depois (cache da GPU do Shell, páginas paradas do próprio Shell, da Captura
-//!    de Tela residente, do Finder reserva e dos apps em soneca). No vermelho abre "Forçar Encerrar" no modo de memória, no
-//!    máximo uma vez a cada 10 minutos; quem encerra é sempre o usuário.
-//! 2. App Nap (Soneca de Apps): um programa com janelas, mas nenhuma à vista há 30 s, entra no modo eficiência do Windows
-//!    (EcoQoS). Volta ao normal na hora em que alguma janela dele aparece. Ficam de fora: o que toca ou grava som, o Shell,
-//!    o Explorador, programas elevados e a lista app_nap_excluir do ajustes.txt. O estado de antes é guardado e devolvido.
+//!    para amarelo ou vermelho compacta ajudantes ocultos do Shell. Os apps em soneca ficam sob gestão do Windows, que
+//!    pode recuperar páginas de baixa prioridade quando necessário. No vermelho abre "Forçar Encerrar" no modo de
+//!    memória, no máximo uma vez a cada 10 minutos; quem encerra é sempre o usuário.
+//! 2. App Nap (Soneca de Apps): um programa sem janela à vista há 30 s entra no modo de eficiência do Windows
+//!    (EcoQoS, timers e prioridades mais baixas). Ao voltar para a frente, todo o grupo do processo é restaurado de
+//!    imediato. A memória residente fica sob gestão do Windows: não forçamos o descarte do working set dos apps.
+//!    Ficam de fora o que toca ou grava som, o Shell, o Explorador, programas elevados e app_nap_excluir.
 //! 3. Páginas paradas dos ajudantes do Shell: a cada 5 minutos vão para a memória comprimida.
 #![allow(dead_code)]
 
@@ -34,16 +35,12 @@ use crate::{log, shell, ui};
 
 const T_MEM: usize = 0x4D454D;
 const NAP_AFTER: u32 = 30000; // escondido há 30 s
-const TRIM_AFTER_NAP: u32 = 15000; // compacta working set 15 s após entrar em soneca
-const RETRIM_PRESSURE_MS: u32 = 120000; // sob pressão alta/crítica, recompacta a cada 2 min
 const HELPERS_EVERY: u32 = 300000; // ajudantes: a cada 5 min
 
 #[derive(Default)]
 struct Nap {
     exe: String,
     hidden_since: u32, // 0 = à vista
-    napped_at: u32,
-    trimmed_at: u32,
     retry_at: u32,     // a soneca falhou: só tenta de novo depois disso
     napped: bool,
     wake_pending: bool,
@@ -256,8 +253,6 @@ fn set_throttle(pid: u32, on: bool, n: &mut Nap) -> bool {
 fn restore_nap(pid: u32, n: &mut Nap, why: &str) -> bool {
     if set_throttle(pid, false, n) {
         n.napped = false;
-        n.napped_at = 0;
-        n.trimmed_at = 0;
         n.wake_pending = false;
         log!("memoria: {} acordou ({why})", n.exe);
         true
@@ -475,8 +470,6 @@ fn nap_tick(now: u32) {
     let Some(scan) = st.window_scan.as_ref() else { return };
     let (any, visible, fg_pid, proc_exes) = (scan.any.clone(), scan.visible.clone(), scan.foreground, scan.proc_exes.clone());
     let (audio, audio_ready) = (st.audio.clone(), st.audio_ready);
-    let level = st.level;
-
     // processos que sumiram (ou ficaram sem janela: Discord e Spotify fechados para a bandeja continuam rodando); em
     // soneca, acordam antes de sair da lista (sem isso o modo de eficiência ficava ligado para sempre)
     st.procs.retain(|pid, n| {
@@ -519,19 +512,9 @@ fn nap_tick(now: u32) {
         if !n.napped && now.wrapping_sub(n.hidden_since) >= NAP_AFTER && (n.retry_at == 0 || now.wrapping_sub(n.retry_at) as i32 >= 0) {
             if set_throttle(pid, true, n) {
                 n.napped = true;
-                n.napped_at = now.max(1);
-                n.trimmed_at = 0;
                 log!("memoria: soneca para {} ({pid})", n.exe);
             } else {
                 n.retry_at = now.wrapping_add(600000); // não deu (elevado ou já em eficiência): tenta de novo em 10 min
-            }
-        }
-        if n.napped {
-            let should_trim = (n.trimmed_at == 0 && (now.wrapping_sub(n.napped_at) >= TRIM_AFTER_NAP || level >= 1))
-                || (level >= 1 && now.wrapping_sub(n.trimmed_at) >= RETRIM_PRESSURE_MS);
-            if should_trim {
-                trim(pid);
-                n.trimmed_at = now.max(1);
             }
         }
     }
@@ -600,13 +583,10 @@ fn purge(why: &str) {
     // a placa da interface (Dock, barra) e a do vidro real ficam: descartá-las fazia o próximo desenho esperar o driver
     // porte do fe4fdb7: o conjunto de trabalho do PRÓPRIO Shell não é mais esvaziado. Com a memória oscilando (Ableton
     // com 15 GB), cada subida de pressão mandava as páginas do Shell para o disco e a interface parava ~2 s no BitBlt do
-    // papel de parede da mesa (27/11/2026)
-    let napped: Vec<u32> = s().procs.iter().filter(|(_, p)| p.napped).map(|(k, _)| *k).collect();
-    for &pid in &napped {
-        trim(pid);
-    }
+    // papel de parede da mesa (27/11/2026). Apps em soneca usam prioridade de memória baixa; o Windows recupera páginas
+    // sob pressão sem esvaziar à força o working set inteiro e provocar uma retomada fria.
     trim_helpers(); // ajudantes do Shell escondidos
-    log!("memoria: liberada ({why}; {} apps em soneca compactados)", napped.len());
+    log!("memoria: liberada ({why}; ajudantes ocultos do Shell compactados)");
 }
 fn helpers_tick(now: u32) {
     let st = s();
