@@ -37,11 +37,13 @@ pub struct ActiveThread {
     pub title: String,
     pub project_name: String,
     pub run_status: String,
+    pub activity: String,
     pub subagent_count: usize,
     pub pending_requests: usize,
     pub pending_kind: String,
     pub model: String,
     pub is_delegated: bool,
+    pub is_recent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -587,11 +589,13 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
                     title: if title.is_empty() { "T3 Code".to_string() } else { title.to_string() },
                     project_name: project.to_string(),
                     run_status: String::new(),
+                    activity: String::new(),
                     subagent_count: 0,
                     pending_requests: 0,
                     pending_kind: String::new(),
                     model: String::new(),
                     is_delegated: tid.starts_with("thread:delegated-task:"),
+                    is_recent: false,
                 },
             );
         } else if let Some(t) = map.get_mut(tid) {
@@ -690,6 +694,31 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
         }
     }
 
+    // 3b. Paso/herramienta viva por hilo (nodos activos)
+    if let Some(st) = db.prepare(
+        "SELECT thread_id, kind, status \
+         FROM orchestration_v2_projection_nodes \
+         WHERE status IN ('pending', 'starting', 'running', 'waiting') \
+         ORDER BY started_at DESC",
+    ) {
+        while st.step_row() {
+            let tid = st.col_str(0);
+            let kind = st.col_str(1);
+            if let Some(t) = threads_map.get_mut(&tid) {
+                if t.activity.is_empty() {
+                    t.activity = match kind.as_str() {
+                        "approval_request" => "Waiting for approval".into(),
+                        "user_input_request" => "Waiting for input".into(),
+                        "tool_call" => "Running tool…".into(),
+                        "subagent" => "Running subagent…".into(),
+                        "root_turn" => "Thinking…".into(),
+                        _ => String::new(),
+                    };
+                }
+            }
+        }
+    }
+
     let mut threads: Vec<ActiveThread> = order
         .into_iter()
         .filter_map(|id| threads_map.remove(&id))
@@ -701,6 +730,40 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
             std::cmp::Reverse(t.subagent_count),
         )
     });
+
+    // 3c. Hilos recientes (si hay menos de 4 activos, completa con los últimos hilos del usuario)
+    if threads.len() < 4 {
+        if let Some(st) = db.prepare(
+            "SELECT t.thread_id, COALESCE(t.title, ''), COALESCE(p.title, ''), COALESCE(t.payload_json, '') \
+             FROM orchestration_v2_projection_threads t \
+             LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL \
+             ORDER BY t.updated_at DESC LIMIT 6",
+        ) {
+            while st.step_row() && threads.len() < 4 {
+                let tid = st.col_str(0);
+                let title = st.col_str(1);
+                let project = st.col_str(2);
+                let payload = st.col_str(3);
+                if tid.is_empty() || threads.iter().any(|x| x.thread_id == tid) || json_object_field(&payload, "relationshipToParent").as_deref() == Some("subagent") {
+                    continue;
+                }
+                threads.push(ActiveThread {
+                    thread_id: tid,
+                    title: if title.is_empty() { "T3 Code".into() } else { title },
+                    project_name: if project.is_empty() { "T3 Code".into() } else { project },
+                    run_status: "idle".into(),
+                    activity: String::new(),
+                    subagent_count: 0,
+                    pending_requests: 0,
+                    pending_kind: String::new(),
+                    model: json_model_from_run(&payload),
+                    is_delegated: false,
+                    is_recent: true,
+                });
+            }
+        }
+    }
 
     // 4. Eventos incrementais v2 (notificações de conclusão, falha ou aprovação/entrada)
     let mut notices = Vec::new();
