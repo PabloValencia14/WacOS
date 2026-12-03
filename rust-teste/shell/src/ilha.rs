@@ -525,6 +525,9 @@ struct S {
     ola_tentativas: i32,
     t3: t3code::Snapshot,
     flow: flow::Snapshot,
+    flow_signal_energy: f64,
+    flow_signal_phase: f64,
+    flow_signal_last: f64,
     painel_estilo: String,
     /// modo foto: onde a janela estaria (px)
     foto: Option<(f32, f32)>,
@@ -625,6 +628,9 @@ fn s() -> &'static mut S {
         ola_tentativas: 0,
         t3: t3code::Snapshot::default(),
         flow: flow::Snapshot::default(),
+        flow_signal_energy: 0.0,
+        flow_signal_phase: 0.0,
+        flow_signal_last: 0.0,
         painel_estilo: "limpo".into(),
         foto: None,
     })
@@ -3486,6 +3492,65 @@ fn t3_status_label(t: &t3code::ActiveThread) -> (String, Cor) {
     };
     (lbl, col(0.35, 0.76, 1.0, 1.0))
 }
+// Port of Flow.Windows/VoiceSignal.cs: same envelope, two strands and palette.
+unsafe fn draw_flow_signal(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, left: f32, cy: f32, width: f32, live: &flow::LiveBubble) {
+    let st = s();
+    let now = anim::now();
+    let dt = if st.flow_signal_last == 0.0 { 0.001 } else { ((now - st.flow_signal_last) / 1000.0).clamp(0.001, 0.1) };
+    st.flow_signal_last = now;
+    let processing = live.state == flow::LiveState::Processing;
+    let clock_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let fresh = live.timestamp_ms != 0 && clock_ms.saturating_sub(live.timestamp_ms) < 240;
+    let target = if processing || !fresh { 0.0 } else { ((live.level_milli as f64 / 1000.0).sqrt() * 1.65).min(1.0) };
+    let tau = if target > st.flow_signal_energy { 0.045 } else { 0.18 };
+    st.flow_signal_energy += (target - st.flow_signal_energy) * (1.0 - (-dt / tau).exp());
+    let mut animation = BOOL(1);
+    let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut animation as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    let reduced = !animation.as_bool();
+    if !reduced { st.flow_signal_phase += dt * if processing { 2.1 } else { 3.3 + 4.5 * st.flow_signal_energy }; }
+    let energy = st.flow_signal_energy;
+    let phase = st.flow_signal_phase;
+    let spread = if processing { 1.0 + energy * 4.0 } else { 1.3 + energy * if reduced { 4.0 } else { 11.0 } };
+    let count = ((width as f64 / 5.1) as usize).max(10);
+    let rt = dc.cast::<ID2D1RenderTarget>().ok();
+    let halos: Vec<Option<ID2D1RadialGradientBrush>> = (0..16).map(|i| {
+        let t = i as f32 / 15.0;
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: hexcor(0xb9e957, (t * 100.0).floor() / 255.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: hexcor(0xb9e957, 0.0) }];
+        let rt = rt.as_ref()?;
+        let gs = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+        let prop = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: pt(0.0, 0.0), gradientOriginOffset: pt(0.0, 0.0), radiusX: 1.0, radiusY: 1.0 };
+        rt.CreateRadialGradientBrush(&prop, None, &gs).ok()
+    }).collect();
+    for i in 0..count {
+        let u = (i as f64 + 0.5) / count as f64;
+        let x = left + 3.0 + u as f32 * (width - 6.0);
+        let envelope = (std::f64::consts::PI * u).sin().powf(0.65);
+        let wave = u * std::f64::consts::TAU * 2.8 - phase;
+        let variation = 0.72 + 0.28 * (u * 12.0 + phase * 0.36).sin();
+        let travel = 0.5 + 0.5 * (u * std::f64::consts::TAU * 1.7 - phase * 1.25).cos();
+        for strand in 0..2 {
+            let angle = wave + strand as f64 * (std::f64::consts::PI + 0.28);
+            let depth = 0.5 + 0.5 * angle.cos();
+            let y = cy + (angle.sin() * spread * envelope * variation + if strand == 0 { -0.35 } else { 0.35 }) as f32;
+            let intensity = if processing { 0.19 + 0.58 * travel.powi(4) } else { (0.26 + 0.74 * depth) * (0.68 + 0.32 * travel) * (0.68 + 0.32 * energy) };
+            let shade = (intensity * 15.0).round().clamp(0.0, 15.0) as usize;
+            let t = shade as f32 / 15.0;
+            let mut size = (1.1 + depth * (0.75 + 1.25 * energy)) as f32;
+            if strand != 0 { size *= 0.73; }
+            if shade >= 6 {
+                if let Some(halo) = &halos[shade] {
+                    halo.SetCenter(pt(x, y));
+                    halo.SetRadiusX(size * 2.3);
+                    halo.SetRadiusY(size * 2.3);
+                    dc.FillEllipse(&ell(pt(x, y), size * 2.3, size * 2.3), halo);
+                }
+            }
+            let color = if strand == 0 { let base = hexcor(0xb9e957, 1.0); let k = t * t * 0.86; col(base.r + (1.0 - base.r) * k, base.g + (1.0 - base.g) * k, base.b + (1.0 - base.b) * k, 0.18 + t * 0.82) } else { hexcor(0x78d99d, 0.10 + t * 0.80) };
+            br.SetColor(&color);
+            dc.FillRoundedRectangle(&comum::rr(rf(x - size / 2.0, y - size / 2.0, x + size / 2.0, y + size / 2.0), 0.35, 0.35), br);
+        }
+    }
+}
 unsafe fn draw_flow_live(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let st = s();
     let f = fonts();
@@ -3496,23 +3561,25 @@ unsafe fn draw_flow_live(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: 
 
     let (dot_col, status_txt) = match live.state {
         flow::LiveState::Recording => (
-            hexcor(0xff7464, 1.0),
+            hexcor(0xf2f2f4, 1.0),
             if live.elapsed.is_empty() { "0:00".to_string() } else { live.elapsed.clone() },
         ),
         flow::LiveState::Processing => (
-            hexcor(0xf59e0b, 1.0),
+            hexcor(0xf0be59, 1.0),
             if live.elapsed.is_empty() { tr_pick("Transcrevendo", "Transcribing") } else { live.elapsed.clone() },
         ),
-        flow::LiveState::Success => (hexcor(0xb9e957, 1.0), "[OK]".to_string()),
+        flow::LiveState::Success => (hexcor(0x78d99d, 1.0), "[OK]".to_string()),
         flow::LiveState::Idle => (hexcor(0xb9e957, 1.0), String::new()),
     };
 
-    let pulse = t3_pulse();
+    let pulse = ((anim::now() / 800.0) % 2.0) as f32;
+    let pulse = if pulse <= 1.0 { pulse } else { 2.0 - pulse };
     let dot_pt = pt(l + 6.0, cy);
-    br.SetColor(&tinta(&col(dot_col.r, dot_col.g, dot_col.b, 0.30 * pulse)));
-    dc.FillEllipse(&ell(dot_pt, 7.5, 7.5), br);
+    let ring = 7.0 * (1.0 + 0.8 * pulse);
+    br.SetColor(&col(dot_col.r, dot_col.g, dot_col.b, 0.4 - 0.35 * pulse));
+    dc.FillRectangle(&rf(dot_pt.x - ring, cy - ring, dot_pt.x + ring, cy + ring), br);
     br.SetColor(&tinta(&dot_col));
-    dc.FillEllipse(&ell(dot_pt, 3.8, 3.8), br);
+    dc.FillRectangle(&rf(dot_pt.x - 4.0, cy - 4.0, dot_pt.x + 4.0, cy + 4.0), br);
 
     let ink = hexcor(0xf1f4e8, 1.0);
     let right_w = if live.state == flow::LiveState::Processing { 96.0 } else { 54.0 };
@@ -3521,36 +3588,10 @@ unsafe fn draw_flow_live(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: 
     let wave_l = l + 22.0;
     let wave_r = r - right_w - 10.0;
     let wave_w = (wave_r - wave_l).max(20.0);
-    let t = (anim::now() / 160.0) as f32;
     match live.state {
-        flow::LiveState::Recording => {
-            let n = 18usize;
-            let gap = 3.0;
-            let bw = ((wave_w - gap * (n as f32 - 1.0)) / n as f32).clamp(2.0, 4.0);
-            let total_w = n as f32 * bw + (n - 1) as f32 * gap;
-            let x0 = wave_l + (wave_w - total_w) / 2.0;
-            let lvl = (live.level_milli as f32 / 1000.0).clamp(0.05, 1.0);
-            let lime = hexcor(0xb9e957, 1.0);
-            br.SetColor(&tinta(&lime));
-            for i in 0..n {
-                let env = 0.55 + 0.45 * (t + i as f32 * 0.7).sin().abs();
-                let h = (4.0 + 18.0 * lvl * env).clamp(3.5, 22.0);
-                let bx = x0 + i as f32 * (bw + gap);
-                dc.FillRoundedRectangle(&comum::rr(rf(bx, cy - h / 2.0, bx + bw, cy + h / 2.0), bw / 2.0, bw / 2.0), br);
-            }
-        }
-        flow::LiveState::Processing => {
-            let n = 10usize;
-            let gap = 3.5;
-            let bw = 2.6;
-            let total_w = n as f32 * bw + (n - 1) as f32 * gap;
-            let x0 = wave_l + (wave_w - total_w) / 2.0;
-            br.SetColor(&tinta(&dot_col));
-            for i in 0..n {
-                let h = 4.0 + 8.0 * (0.5 + 0.5 * (t * 1.4 + i as f32 * 0.65).sin());
-                let bx = x0 + i as f32 * (bw + gap);
-                dc.FillRoundedRectangle(&comum::rr(rf(bx, cy - h / 2.0, bx + bw, cy + h / 2.0), bw / 2.0, bw / 2.0), br);
-            }
+        flow::LiveState::Recording | flow::LiveState::Processing => {
+            let width = (if live.state == flow::LiveState::Processing { 124.0_f32 } else { 224.0 }).min(wave_w);
+            draw_flow_signal(dc, br, wave_l + (wave_w - width) / 2.0, cy, width, live);
         }
         flow::LiveState::Success => {
             text(dc, br, &tr_pick("Ditado pronto", "Dictation ready"), &f.small, rf(wave_l, cy - 9.0, wave_r, cy + 9.0), hexcor(0xb9e957, 1.0));
@@ -7882,7 +7923,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             return LRESULT(0);
         }
         WM_IL_FLOW => {
-            st.flow = flow::snapshot();
+            let next_flow = flow::snapshot();
+            if next_flow.live.state == flow::LiveState::Recording && st.flow.live.state != flow::LiveState::Recording {
+                st.flow_signal_energy = 0.0;
+                st.flow_signal_phase = 0.0;
+                st.flow_signal_last = 0.0;
+            }
+            st.flow = next_flow;
             if let Some(n) = flow::pop_notice() {
                 if st.on && st.notes_on && !st.full && st.foto.is_none() {
                     show_peek(

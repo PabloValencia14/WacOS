@@ -59,6 +59,7 @@ pub struct LiveBubble {
     pub elapsed: String,
     pub preview: String,
     pub level_milli: u16,
+    pub timestamp_ms: u64,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -356,6 +357,7 @@ fn read_live_bubble(dir: &Path, running: bool) -> LiveBubble {
         elapsed,
         preview,
         level_milli: lvl,
+        timestamp_ms: json_num_field(&raw, "ts").max(0.0) as u64,
     }
 }
 
