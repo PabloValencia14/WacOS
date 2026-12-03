@@ -45,10 +45,6 @@ use crate::som;
 use crate::mesa;
 use crate::{anim, apps, central, liquid, log, menubar, shell, tray, ui};
 
-#[path = "t3code.rs"]
-mod t3code;
-#[path = "simpmusic.rs"]
-mod simpmusic;
 #[path = "flow.rs"]
 mod flow;
 
@@ -100,8 +96,6 @@ const TM_SAIDA: usize = 143;
 const TM_CONT: usize = 145;
 /// a escuta do nome conferida a cada 5 s: com a IA parada e o nome ligado, se a escuta morreu, liga de novo (issue #561)
 const TM_PALAVRA: usize = 146;
-const TM_T3: usize = 147;
-const WM_IL_T3: u32 = WM_APP + 79;
 const WM_IL_FLOW: u32 = WM_APP + 80;
 /// a pessoa falou por cima da resposta (voz::vigia_interrupcao): a Ilha já se calou e a gravação segue
 const WM_IL_INTERROMPE: u32 = WM_APP + 31;
@@ -189,9 +183,8 @@ const TAB_CLIP: usize = 2;
 const TAB_SHELF: usize = 3;
 const TAB_STATS: usize = 4;
 const TAB_IA: usize = 5; // só com a IA ligada (ilha_ia)
-const TAB_T3: usize = 6;
-const TAB_FLOW: usize = 7;
-const TAB_N: usize = 8;
+const TAB_FLOW: usize = 6;
+const TAB_N: usize = 7;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hud {
     Vol,
@@ -391,10 +384,6 @@ enum HitId {
     CcBrilho,
     CcVolume,
     CcMudo,
-    T3Wing,
-    T3Thread,
-    T3Focus,
-    SimpItem,
     FlowWing,
     FlowItem,
     FlowFocus,
@@ -521,7 +510,6 @@ struct S {
     flash_clip: i32,
     theme: Theme,
     ola_tentativas: i32,
-    t3: t3code::Snapshot,
     flow: flow::Snapshot,
     flow_signal_energy: f64,
     flow_signal_phase: f64,
@@ -623,7 +611,6 @@ fn s() -> &'static mut S {
         flash_clip: -1,
         theme: Theme::Sequoia,
         ola_tentativas: 0,
-        t3: t3code::Snapshot::default(),
         flow: flow::Snapshot::default(),
         flow_signal_energy: 0.0,
         flow_signal_phase: 0.0,
@@ -1630,18 +1617,6 @@ fn top_off() -> f32 {
     }
 }
 const K_TOPO: u64 = 0xA100_0000_0000_0040;
-fn t3_active() -> bool {
-    let t3 = &s().t3;
-    t3.server_alive && (t3.active_runs > 0 || t3.running_subagents > 0 || t3.pending_requests > 0)
-}
-fn t3_badge_count() -> usize {
-    let t3 = &s().t3;
-    if t3.pending_requests > 0 {
-        t3.pending_requests
-    } else {
-        t3.active_runs.max(t3.running_subagents).max(t3.threads.len())
-    }
-}
 fn want() -> Mode {
     let st = s();
     if ia().fase != IaFase::Nada && !st.full && !(ia().no_painel && st.open_on && st.on) {
@@ -1688,7 +1663,7 @@ fn ia_corpo() -> f32 {
 fn size_of(m: Mode) -> Size {
     let st = s();
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
-    let t3w = if t3_active() { 30.0 } else { 0.0 };
+    let t3w = 0.0f32;
     if m == Mode::Open && ia().grande {
         // o painel do assistente
         let (pw, ph) = (panel_w(), panel_h());
@@ -1805,18 +1780,6 @@ fn update_timers() {
             SetTimer(st.wnd, TM_IA, if crate::leve::economia() { 66 } else { 33 }, None);
         } else {
             let _ = KillTimer(st.wnd, TM_IA);
-        }
-        let t3_anim = st.shown
-            && !anim::reduce_motion()
-            && !crate::leve::tela_apagada()
-            && t3_active()
-            && (matches!(st.mode, Mode::Idle | Mode::Media | Mode::Timer)
-                || (st.mode == Mode::Open
-                    && (st.tab == TAB_T3 || (a.grande && st.tab == TAB_IA && a.sub == SUB_INICIO))));
-        if t3_anim {
-            SetTimer(st.wnd, TM_T3, if crate::leve::economia() { 100 } else { 50 }, None);
-        } else {
-            let _ = KillTimer(st.wnd, TM_T3);
         }
     }
 }
@@ -2889,8 +2852,31 @@ unsafe fn glyph(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, g: u16, tf: 
     br.SetColor(&tinta(&c));
     dc.DrawText(&[g], tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 }
+unsafe fn draw_flow_logo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF) {
+    const BARS: [(f32, f32, f32); 5] = [
+        (24.0, 64.0, 136.0),
+        (70.0, 124.0, 76.0),
+        (116.0, 88.0, 112.0),
+        (162.0, 124.0, 76.0),
+        (208.0, 64.0, 136.0),
+    ];
+    let s = (r.right - r.left).min(r.bottom - r.top);
+    let ox = (r.left + r.right - s) / 2.0;
+    let oy = (r.top + r.bottom - s) / 2.0;
+    let sc = s / 256.0;
+    let w = (24.0 * sc).max(1.2);
+    let rx = w / 2.0;
+    for (x, y, h) in BARS {
+        let rr = rf(ox + x * sc, oy + y * sc, ox + x * sc + w, oy + (y + h) * sc);
+        dc.FillRoundedRectangle(&comum::rr(rr, rx, rx), br);
+    }
+}
 unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, r: RectF, c: Cor) {
     br.SetColor(&tinta(&c));
+    if name == "flow.logo" {
+        draw_flow_logo(dc, br, r);
+        return;
+    }
     simbolo::draw(&dc.cast().unwrap(), name, r, &br.cast().unwrap());
 }
 fn around(cx: f32, cy: f32, w: f32, h: f32) -> RectF {
@@ -2922,7 +2908,7 @@ fn add_hit(id: HitId, r: RectF, arg: i32) {
 }
 fn hover(id: HitId, arg: i32) -> bool {
     let st = s();
-    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo | HitId::T3Thread))
+    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo))
 }
 fn layer_op(dc: &ID2D1DeviceContext, op: f32, mask: Option<ID2D1Geometry>, opb: Option<ID2D1Brush>, bounds: RectF) {
     let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, geometricMask: std::mem::ManuallyDrop::new(mask), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: op, opacityBrush: std::mem::ManuallyDrop::new(opb), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
@@ -3065,7 +3051,7 @@ unsafe fn draw_progress(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, tr: 
         dc.FillRoundedRectangle(&comum::rr(rf(fill.left, fill.top, fill.right, (fill.top + fill.bottom) / 2.0), r / 2.0, r / 2.0), br);
     }
 }
-const TAB_GLYPH: [u16; TAB_N] = [0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE99A, 0xE945, 0xE720];
+const TAB_GLYPH: [u16; TAB_N] = [0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE99A, 0xE720];
 /// b = o corpo (no notch, sem as orelhas); o cabeçalho fica na faixa da barra de menus
 unsafe fn draw_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     draw_header_com(dc, br, b, true);
@@ -3081,9 +3067,6 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
             break;
         }
         if i == TAB_IA && !ia().on {
-            continue;
-        }
-        if i == TAB_T3 && !st.t3.server_alive && st.t3.threads.is_empty() && st.tab != TAB_T3 {
             continue;
         }
         if i == TAB_FLOW && !st.flow.available && !st.flow.running && st.tab != TAB_FLOW {
@@ -3113,16 +3096,14 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
             chip(dc, br, r, chip_r(18.0), if on { 1.0 } else { 0.0 });
         }
         // os símbolos SF das abas (01/12/2026: no lugar dos glifos da fonte do Windows); o glifo fica de reserva
-        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "bolt.fill", "mic.fill"];
+        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "flow.logo"];
         let icon_color = if on && wacos { acento_wacos() } else if on { WHITE } else { GRAY };
         br.SetColor(&tinta(&icon_color));
-        if !simbolo::draw(&dc.cast().unwrap(), TAB_SYM[i], around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 11.0), &br.cast().unwrap()) {
+        let sym_r = around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 11.0);
+        if TAB_SYM[i] == "flow.logo" {
+            draw_flow_logo(dc, br, sym_r);
+        } else if !simbolo::draw(&dc.cast().unwrap(), TAB_SYM[i], sym_r, &br.cast().unwrap()) {
             glyph(dc, br, *g, &f.icon_s, r, icon_color);
-        }
-        if i == TAB_T3 && t3_active() {
-            let dc_dot = if st.t3.pending_requests > 0 { ORANGE } else { col(0.32, 0.74, 1.0, 1.0) };
-            br.SetColor(&tinta(&dc_dot));
-            dc.FillEllipse(&ell(pt(r.right - 4.0, r.top + 3.5), 2.3, 2.3), br);
         }
         if i == TAB_FLOW && st.flow.recording {
             br.SetColor(&tinta(&hexcor(0xff7464, 1.0)));
@@ -3488,34 +3469,6 @@ fn t3_pulse() -> f32 {
         0.55 + 0.45 * ((anim::now() / 1000.0) as f32 * 4.2).sin()
     }
 }
-fn t3_status_label(t: &t3code::ActiveThread) -> (String, Cor) {
-    if t.is_recent {
-        return (tr_pick("Recente", "Recent"), GRAY);
-    }
-    if t.pending_requests > 0 {
-        let lbl = if t.pending_kind == "user_input" {
-            tr_pick("Pergunta", "Input")
-        } else {
-            tr_pick("Aprovação", "Approval")
-        };
-        return (lbl, ORANGE);
-    }
-    if t.subagent_count > 0 {
-        let lbl = if t.subagent_count == 1 {
-            tr_pick("1 subagente", "1 subagent")
-        } else {
-            format!("{} {}", t.subagent_count, tr_pick("subagentes", "subagents"))
-        };
-        return (lbl, col(0.35, 0.76, 1.0, 1.0));
-    }
-    let lbl = match t.run_status.as_str() {
-        "queued" => tr_pick("Na fila", "Queued"),
-        "preparing" | "starting" => tr_pick("Iniciando", "Starting"),
-        "waiting" => tr_pick("Aguardando", "Waiting"),
-        _ => tr_pick("Rodando", "Running"),
-    };
-    (lbl, col(0.35, 0.76, 1.0, 1.0))
-}
 // Port of Flow.Windows/VoiceSignal.cs: same envelope, two strands and palette.
 unsafe fn draw_flow_signal(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, left: f32, cy: f32, width: f32, live: &flow::LiveBubble) {
     let st = s();
@@ -3706,7 +3659,7 @@ unsafe fn draw_flow_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c
     let (l, r) = (ca.left, ca.right);
     let hdr = rf(l, ca.top, r, ca.top + 46.0);
     cartao(dc, br, hdr, 14.0, false);
-    quadradinho(dc, br, rf(hdr.left + 10.0, hdr.top + 9.0, hdr.left + 38.0, hdr.top + 37.0), SECAO_COR[19], "mic.fill");
+    quadradinho(dc, br, rf(hdr.left + 10.0, hdr.top + 9.0, hdr.left + 38.0, hdr.top + 37.0), SECAO_COR[18], "flow.logo");
     text(dc, br, "Flow", &fonte_painel(16.0, DWRITE_FONT_WEIGHT_BOLD), rf(hdr.left + 48.0, hdr.top + 5.0, hdr.right - 130.0, hdr.top + 25.0), WHITE);
     let sub = if st.flow.recording {
         tr_pick("Gravando ditado agora…", "Recording dictation now…")
@@ -3754,236 +3707,6 @@ unsafe fn draw_flow_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c
         add_hit(HitId::FlowItem, card, i as i32);
         y += row_h + 6.0;
     }
-}
-unsafe fn draw_t3_wing(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, closed_box: RectF, right_x: f32, cy: f32) {
-    if !t3_active() {
-        return;
-    }
-    let st = s();
-    let f = fonts();
-    let amber = st.t3.pending_requests > 0;
-    let c = if amber { ORANGE } else { col(0.32, 0.74, 1.0, 1.0) };
-    let w = 26.0f32;
-    let rr_ = rf(right_x - w, cy - 7.5, right_x, cy + 7.5);
-    br.SetColor(&tinta(&col(c.r, c.g, c.b, if amber { 0.24 } else { 0.18 })));
-    dc.FillRoundedRectangle(&comum::rr(rr_, 7.5, 7.5), br);
-    if amber {
-        br.SetColor(&tinta(&col(c.r, c.g, c.b, 0.55)));
-        dc.DrawRoundedRectangle(&comum::rr(rr_, 7.5, 7.5), br, 0.8, None);
-    }
-    let pulse = t3_pulse();
-    let dot = pt(rr_.left + 7.0, cy);
-    br.SetColor(&tinta(&col(c.r, c.g, c.b, 0.30 * pulse)));
-    dc.FillEllipse(&ell(dot, 4.0 * (0.9 + 0.15 * pulse), 4.0 * (0.9 + 0.15 * pulse)), br);
-    br.SetColor(&tinta(&c));
-    dc.FillEllipse(&ell(dot, 2.2, 2.2), br);
-    let cnt = t3_badge_count().min(99).to_string();
-    text(dc, br, &cnt, &f.small_c, rf(rr_.left + 10.0, rr_.top, rr_.right - 2.0, rr_.bottom), if amber { ORANGE } else { WHITE });
-    add_hit(HitId::T3Wing, rf(rr_.left - 2.0, closed_box.top, rr_.right + 2.0, closed_box.bottom), 0);
-}
-unsafe fn draw_t3(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, y0: f32) {
-    let st = s();
-    let f = fonts();
-    let (l, r) = (b.left + 12.0, b.right - 12.0);
-    let cyan = col(0.35, 0.76, 1.0, 1.0);
-    let amber = st.t3.pending_requests > 0;
-    let dot_c = if amber { ORANGE } else if t3_active() { cyan } else if st.t3.server_alive { GREEN } else { GRAY2 };
-    let pulse = if t3_active() { t3_pulse() } else { 1.0 };
-    let dc_pt = pt(l + 6.0, y0 + 9.0);
-    if t3_active() {
-        br.SetColor(&tinta(&col(dot_c.r, dot_c.g, dot_c.b, 0.30 * pulse)));
-        dc.FillEllipse(&ell(dc_pt, 5.5, 5.5), br);
-    }
-    br.SetColor(&tinta(&dot_c));
-    dc.FillEllipse(&ell(dc_pt, 3.0, 3.0), br);
-    let hdr_sub = if st.t3.pending_requests > 0 {
-        format!("T3 Code · {} {}", st.t3.pending_requests, tr_pick("pendente", "pending"))
-    } else if t3_active() {
-        format!("T3 Code · {} {}", t3_badge_count(), tr_pick("em curso", "active"))
-    } else if st.t3.server_alive {
-        format!("T3 Code · {}", tr_pick("Ocioso", "Idle"))
-    } else {
-        format!("T3 Code · {}", tr_pick("Inativo", "Offline"))
-    };
-    let open_btn = rf(r - 56.0, y0, r, y0 + 18.0);
-    text(dc, br, &hdr_sub, &f.small, rf(l + 15.0, y0, open_btn.left - 6.0, y0 + 18.0), WHITE);
-    chip(dc, br, open_btn, chip_r(18.0), if hover(HitId::T3Focus, -1) { 1.0 } else { 0.0 });
-    text(dc, br, &tr_pick("Abrir", "Open"), &f.small_c, open_btn, WHITE);
-    add_hit(HitId::T3Focus, open_btn, -1);
-
-    if st.t3.threads.is_empty() {
-        sym(dc, br, "bolt.fill", around((l + r) / 2.0, y0 + 48.0, 18.0, 20.0), GRAY2);
-        text(
-            dc,
-            br,
-            &tr_pick(
-                if st.t3.server_alive { "Nenhuma tarefa ativa no T3 Code" } else { "T3 Code não está em execução" },
-                if st.t3.server_alive { "No active T3 Code runs" } else { "T3 Code is not running" },
-            ),
-            &f.small_c,
-            rf(l, y0 + 62.0, r, y0 + 80.0),
-            GRAY,
-        );
-        return;
-    }
-
-    let mut y = y0 + 23.0;
-    for (i, th) in st.t3.threads.iter().take(3).enumerate() {
-        let rr_ = rf(l, y, r, y + 22.0);
-        if hover(HitId::T3Thread, i as i32) {
-            chip(dc, br, rr_, chip_r(22.0) * 0.8, 1.0);
-        }
-        let (badge, bc) = t3_status_label(th);
-        br.SetColor(&tinta(&bc));
-        dc.FillEllipse(&ell(pt(rr_.left + 8.0, (rr_.top + rr_.bottom) / 2.0), 2.8, 2.8), br);
-        let label = if !th.project_name.is_empty() && !th.title.is_empty() && th.title != "T3 Code" {
-            format!("{} · {}", th.project_name, th.title)
-        } else {
-            th.title.clone()
-        };
-        let br_rect = rf(rr_.right - 74.0, rr_.top + 2.0, rr_.right - 2.0, rr_.bottom - 2.0);
-        text(dc, br, &label, &f.sub, rf(rr_.left + 16.0, rr_.top, br_rect.left - 6.0, rr_.bottom), WHITE);
-        br.SetColor(&tinta(&col(bc.r, bc.g, bc.b, 0.16)));
-        dc.FillRoundedRectangle(&comum::rr(br_rect, 6.0, 6.0), br);
-        text(dc, br, &badge, &f.small_c, br_rect, bc);
-        add_hit(HitId::T3Thread, rr_, i as i32);
-        y += 24.0;
-    }
-}
-unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
-    let st = s();
-    let f = fonts();
-    let (l, r) = (ca.left, ca.right);
-    let hdr = rf(l, ca.top, r, ca.top + 46.0);
-    cartao(dc, br, hdr, 14.0, false);
-    quadradinho(dc, br, rf(hdr.left + 10.0, hdr.top + 9.0, hdr.left + 38.0, hdr.top + 37.0), SECAO_COR[18], "bolt.fill");
-    text(dc, br, "T3 Code", &fonte_painel(16.0, DWRITE_FONT_WEIGHT_BOLD), rf(hdr.left + 48.0, hdr.top + 5.0, hdr.right - 130.0, hdr.top + 25.0), WHITE);
-    let sub = if !st.t3.server_alive {
-        tr_pick("Servidor do T3 Code offline", "T3 Code server offline")
-    } else if !t3_active() {
-        tr_pick("Conectado · nenhuma execução ativa", "Connected · no active runs")
-    } else {
-        format!(
-            "{} {} · {} {} · {} {}",
-            st.t3.active_runs,
-            tr_pick("execuções", "runs"),
-            st.t3.running_subagents,
-            tr_pick("subagentes", "subagents"),
-            st.t3.pending_requests,
-            tr_pick("pendentes", "pending")
-        )
-    };
-    text(dc, br, &sub, &f.small, rf(hdr.left + 48.0, hdr.top + 24.0, hdr.right - 130.0, hdr.top + 40.0), if st.t3.pending_requests > 0 { ORANGE } else { GRAY });
-    let btn = rf(hdr.right - 122.0, hdr.top + 10.0, hdr.right - 10.0, hdr.top + 36.0);
-    chip(dc, br, btn, 13.0, if hover(HitId::T3Focus, -1) { 1.0 } else { 0.0 });
-    text(dc, br, &tr_pick("Abrir T3 Code", "Open T3 Code"), &f.small_c, btn, WHITE);
-    add_hit(HitId::T3Focus, btn, -1);
-
-    let mut y = hdr.bottom + 10.0;
-    if st.t3.threads.is_empty() {
-        let box_ = rf(l, y, r, ca.bottom);
-        cartao(dc, br, box_, 14.0, false);
-        sym(dc, br, "bolt.fill", around((l + r) / 2.0, (y + ca.bottom) / 2.0 - 16.0, 26.0, 28.0), GRAY2);
-        text(
-            dc,
-            br,
-            &tr_pick(
-                if st.t3.server_alive { "Nenhuma conversa ativa no momento" } else { "Inicie o T3 Code para acompanhar as execuções aqui" },
-                if st.t3.server_alive { "No active threads right now" } else { "Launch T3 Code to monitor live runs here" },
-            ),
-            &f.sub_c,
-            rf(l + 20.0, (y + ca.bottom) / 2.0 + 4.0, r - 20.0, (y + ca.bottom) / 2.0 + 24.0),
-            GRAY,
-        );
-        return;
-    }
-
-    let row_h = 46.0;
-    for (i, th) in st.t3.threads.iter().enumerate() {
-        if y + row_h > ca.bottom {
-            break;
-        }
-        let card = rf(l, y, r, y + row_h);
-        let q = hover(HitId::T3Thread, i as i32);
-        cartao(dc, br, card, 12.0, q);
-        let (badge, bc) = t3_status_label(th);
-        let dot = pt(card.left + 16.0, (card.top + card.bottom) / 2.0);
-        if !th.is_recent {
-            br.SetColor(&tinta(&col(bc.r, bc.g, bc.b, 0.25 * t3_pulse())));
-            dc.FillEllipse(&ell(dot, 6.5, 6.5), br);
-        }
-        br.SetColor(&tinta(&bc));
-        dc.FillEllipse(&ell(dot, 3.4, 3.4), br);
-
-        let pill = rf(card.right - 118.0, card.top + 11.0, card.right - 12.0, card.bottom - 11.0);
-        br.SetColor(&tinta(&col(bc.r, bc.g, bc.b, 0.18)));
-        dc.FillRoundedRectangle(&comum::rr(pill, 12.0, 12.0), br);
-        text(dc, br, &badge, &f.small_c, pill, bc);
-
-        text(dc, br, &th.title, &f.title, rf(card.left + 30.0, card.top + 6.0, pill.left - 10.0, card.top + 24.0), WHITE);
-        let mut parts = Vec::new();
-        if !th.project_name.is_empty() {
-            parts.push(th.project_name.clone());
-        }
-        if !th.activity.is_empty() {
-            parts.push(th.activity.clone());
-        } else if !th.model.is_empty() {
-            parts.push(th.model.clone());
-        }
-        let meta = if parts.is_empty() { "T3 Code".to_string() } else { parts.join(" · ") };
-        text(dc, br, &meta, &f.small, rf(card.left + 30.0, card.top + 24.0, pill.left - 10.0, card.bottom - 4.0), GRAY);
-        add_hit(HitId::T3Thread, card, i as i32);
-        y += row_h + 7.0;
-    }
-}
-unsafe fn draw_t3_inicio_card(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
-    if !t3_active() {
-        return;
-    }
-    let st = s();
-    let f = fonts();
-    let card = rf(ca.right - 246.0, ca.top + 2.0, ca.right, ca.top + 72.0);
-    let q = hover(HitId::T3Thread, 0);
-    let amber = st.t3.pending_requests > 0;
-    let c = if amber { ORANGE } else { col(0.35, 0.76, 1.0, 1.0) };
-    br.SetColor(&tinta(&col(0.08, 0.09, 0.12, if q { 0.98 } else { 0.94 })));
-    dc.FillRoundedRectangle(&comum::rr(card, 13.0, 13.0), br);
-    br.SetColor(&tinta(&col(c.r, c.g, c.b, if amber || q { 0.55 } else { 0.25 })));
-    dc.DrawRoundedRectangle(&comum::rr(card, 13.0, 13.0), br, 1.0, None);
-
-    let dot = pt(card.left + 14.0, card.top + 16.0);
-    br.SetColor(&tinta(&col(c.r, c.g, c.b, 0.28 * t3_pulse())));
-    dc.FillEllipse(&ell(dot, 5.5, 5.5), br);
-    br.SetColor(&tinta(&c));
-    dc.FillEllipse(&ell(dot, 2.8, 2.8), br);
-
-    let badge = if amber {
-        format!("{} {}", st.t3.pending_requests, tr_pick("pendente", "pending"))
-    } else {
-        format!("{} {}", t3_badge_count(), tr_pick("em curso", "active"))
-    };
-    let br_rect = rf(card.right - 78.0, card.top + 8.0, card.right - 8.0, card.top + 24.0);
-    text(dc, br, "T3 Code", &f.title, rf(card.left + 24.0, card.top + 7.0, br_rect.left - 4.0, card.top + 25.0), WHITE);
-    br.SetColor(&tinta(&col(c.r, c.g, c.b, 0.18)));
-    dc.FillRoundedRectangle(&comum::rr(br_rect, 8.0, 8.0), br);
-    text(dc, br, &badge, &f.small_c, br_rect, c);
-
-    if let Some(th) = st.t3.threads.first() {
-        let line1 = if !th.project_name.is_empty() && th.title != "T3 Code" {
-            format!("{} · {}", th.project_name, th.title)
-        } else {
-            th.title.clone()
-        };
-        text(dc, br, &line1, &f.sub, rf(card.left + 12.0, card.top + 29.0, card.right - 10.0, card.top + 46.0), WHITE);
-        let (sl, sc_) = t3_status_label(th);
-        let extra = if st.t3.threads.len() > 1 {
-            format!("{sl} · +{} {}", st.t3.threads.len() - 1, tr_pick("mais", "more"))
-        } else {
-            sl
-        };
-        text(dc, br, &extra, &f.small, rf(card.left + 12.0, card.top + 47.0, card.right - 10.0, card.bottom - 5.0), sc_);
-    }
-    add_hit(HitId::T3Thread, card, 0);
 }
 unsafe fn draw_stats(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, y0: f32) {
     let st = s();
@@ -5784,7 +5507,7 @@ fn app_vol_do_ponto(p: Ponto) {
 // ---- o visual premium do painel (aprovado pelo usuário em 01/12/2026, artboards "Início" e "Música"): ícones em
 // quadradinhos com degradê, manchas de cor no fundo, o campo com a borda da Siri, cartões e a música tingida pela capa
 /// as cores dos quadradinhos de cada seção (de cima para baixo), na ordem de SECOES
-const SECAO_COR: [(u32, u32); 20] = [
+const SECAO_COR: [(u32, u32); 19] = [
     (0xff9f5a, 0xff6a3d),
     (0x5aa9ff, 0x2f6bff),
     (0xff7ab8, 0xe0438f),
@@ -5803,7 +5526,6 @@ const SECAO_COR: [(u32, u32); 20] = [
     (0xb18cff, 0x7a4dff),
     (0x5aa9ff, 0x2f6bff),
     (0x8e8e9a, 0x5b5b66),
-    (0x38bdf8, 0x2563eb),
     (0xb9e957, 0x2a7348),
 ];
 const fn hexcor(h: u32, a: f32) -> Cor {
@@ -6074,23 +5796,6 @@ fn nome_do_app_tocando() -> String {
 // ---- a Música do painel: a capa grande com uma sombra colorida e borrada, a etiqueta "TOCANDO NO ...", o título em
 // extra-negrito, a linha do tempo com a bolinha brilhante, o play num círculo branco grande com sombra colorida, o volume
 // do próprio app à direita e o visualizador embaixo
-fn simpmusic_aumid() -> Option<&'static str> {
-    static SM: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    SM.get_or_init(|| {
-        if let Some(a) = apps::list().iter().find(|a| a.id.to_lowercase().contains("simpmusic") || a.name.eq_ignore_ascii_case("SimpMusic")) {
-            let raw = a.id.strip_prefix("aumid:").unwrap_or(&a.id);
-            return Some(raw.to_string());
-        }
-        if let Ok(loc) = std::env::var("LOCALAPPDATA") {
-            let pkg = std::path::PathBuf::from(loc).join("Packages").join("Simpmusic_ejp2bhxmz1qq6");
-            if pkg.exists() {
-                return Some("Simpmusic_ejp2bhxmz1qq6!Simpmusic".to_string());
-            }
-        }
-        None
-    })
-    .as_deref()
-}
 unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
     let st = s();
     let f = fonts();
@@ -6131,11 +5836,6 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     text(dc, br, &if has { st.m.title.clone() } else { tr("Nada tocando") }, &fonte_painel(22.0, DWRITE_FONT_WEIGHT_EXTRA_BOLD), rf(x, tp + 32.0, r, tp + 62.0), WHITE);
     if has {
         text(dc, br, &st.m.artist.clone(), &fonte_painel(12.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, tp + 63.0, r, tp + 81.0), claro);
-    } else if simpmusic_aumid().is_some() {
-        let btn = rf(x, tp + 72.0, (x + 138.0).min(r), tp + 98.0);
-        chip(dc, br, btn, 13.0, if hover(HitId::Art, 1) { 1.0 } else { 0.0 });
-        text(dc, br, &tr_pick("Abrir SimpMusic", "Open SimpMusic"), &f.small_c, btn, WHITE);
-        add_hit(HitId::Art, btn, 1);
     }
     // a linha do tempo com a bolinha brilhante
     let len = if st.m.len > 1.0 { st.m.len } else { crate::letra::duracao() };
@@ -6271,32 +5971,6 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l, vt, r, vt + 18.0), col(1.0, 1.0, 1.0, 0.86));
         vt += 20.0;
     }
-    let simp = simpmusic::items();
-    if !simp.is_empty() && ca.bottom - vt >= 52.0 {
-        text(dc, br, "SimpMusic", &f.small, rf(l + 2.0, vt, r, vt + 14.0), GRAY);
-        let row_t = vt + 16.0;
-        let row_b = (row_t + 38.0).min(ca.bottom);
-        let cols = if compact_h { 3 } else { 4 };
-        let show_n = simp.len().min(cols);
-        let gap = 8.0;
-        let cw = ((r - l) - gap * (show_n as f32 - 1.0)) / show_n as f32;
-        for (i, it) in simp.iter().take(show_n).enumerate() {
-            let cx0 = l + i as f32 * (cw + gap);
-            let card = rf(cx0, row_t, cx0 + cw, row_b);
-            let q = hover(HitId::SimpItem, i as i32);
-            cartao(dc, br, card, 10.0, q);
-            let s_ = match it.kind {
-                simpmusic::SimpKind::Album => "square.stack.fill",
-                simpmusic::SimpKind::Playlist => "music.note.list",
-                simpmusic::SimpKind::Song => "music.note",
-            };
-            sym(dc, br, s_, rf(card.left + 8.0, card.top + 11.0, card.left + 22.0, card.top + 25.0), if wacos { acento_wacos() } else { WHITE });
-            text(dc, br, &it.title, &f.small, rf(card.left + 26.0, card.top + 4.0, card.right - 8.0, card.top + 20.0), WHITE);
-            text(dc, br, &it.subtitle, &f.small, rf(card.left + 26.0, card.top + 19.0, card.right - 8.0, card.bottom - 3.0), GRAY);
-            add_hit(HitId::SimpItem, card, i as i32);
-        }
-        vt = row_b + 6.0;
-    }
     if ca.bottom - vt >= 18.0 {
         draw_visualizer(dc, br, rf(l, vt, r, ca.bottom));
     }
@@ -6307,7 +5981,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
 // ---- o painel (ilha_tamanho=grande, pedido de 01/12/2026: "a ilha se expanda igual à do vídeo"): a ilha aberta vira o
 // app do assistente, com a barra lateral (mascote, nome, estado, nível e as seções) e a seção escolhida à direita. Cada
 // seção é uma aba ou lista que já existe, desenhada maior (hitxf leva os cliques junto com a escala).
-const SECOES: [(&str, &str, usize, usize); 20] = [
+const SECOES: [(&str, &str, usize, usize); 19] = [
     ("Início", "sparkles", TAB_IA, SUB_INICIO),
     ("Conversa", "captions.bubble.fill", TAB_IA, 0),
     ("Memória", "pin.fill", TAB_IA, SUB_MEMORIA),
@@ -6326,17 +6000,12 @@ const SECOES: [(&str, &str, usize, usize); 20] = [
     ("Temas", "circle.lefthalf.filled", TAB_IA, SUB_TEMAS),
     ("Guia", "info.circle.fill", TAB_IA, SUB_GUIA),
     ("Ajustes da Ilha", "gearshape.fill", TAB_IA, SUB_AJUSTES),
-    ("T3 Code", "bolt.fill", TAB_T3, 0),
-    ("Flow", "mic.fill", TAB_FLOW, 0),
+    ("Flow", "flow.logo", TAB_FLOW, 0),
 ];
 fn secao_visivel(i: usize) -> bool {
     let (_, _, tab, sub) = SECOES[i];
     if px_pagina_oculta(i) {
         return false; // escondida nos Ajustes da Ilha
-    }
-    if tab == TAB_T3 {
-        let st = s();
-        return st.t3.server_alive || !st.t3.threads.is_empty() || st.tab == TAB_T3;
     }
     if tab == TAB_FLOW {
         let st = s();
@@ -7013,13 +6682,9 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
         TAB_CLIP => px_copiados(dc, br, ca),
         TAB_SHELF => aba(draw_shelf, BODY_H),
         TAB_STATS => px_pc(dc, br, ca),
-        TAB_T3 => draw_t3_grande(dc, br, ca),
         TAB_FLOW => draw_flow_grande(dc, br, ca),
         TAB_IA => match a.sub {
-            SUB_INICIO => {
-                px_inicio(dc, br, ca);
-                draw_t3_inicio_card(dc, br, ca);
-            }
+            SUB_INICIO => px_inicio(dc, br, ca),
             SUB_MEMORIA => px_memoria(dc, br, ca),
             SUB_PERSONALIZAR => draw_personalizar(dc, br, ca),
             SUB_CONTROLE => px_controle(dc, br, ca),
@@ -7083,8 +6748,6 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             }
             if st.flow.recording {
                 draw_flow_wing(dc, br, closed_box, wing_r, cy);
-            } else {
-                draw_t3_wing(dc, br, closed_box, wing_r, cy);
             }
             draw_priv_dot(dc, br, closed_box)
         }
@@ -7118,7 +6781,6 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                     sym(dc, br, "timer", rf(rx + 3.0, cy - 5.0, rx + 13.0, cy + 5.0), ORANGE);
                 }
             }
-            draw_t3_wing(dc, br, closed_box, if st.t_run { wing_r - 50.0 } else { wing_r - 22.0 }, cy);
             if st.t_run {
                 text(dc, br, &clock(timer_left() / 1000.0), &f.wing_r, rf(wing_r - 60.0, cy - 8.0, wing_r, cy + 8.0), if st.t_paused { GRAY } else { ORANGE });
             } else {
@@ -7202,7 +6864,11 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             dc.FillEllipse(&ell(pt((ic.left + ic.right) / 2.0, icy), 16.0, 16.0), br);
             // as espiadas em símbolos SF (download, timer, T3 Code); o resto continua no glifo
             let ic_center = around((ic.left + ic.right) / 2.0, icy, 15.0, 15.0);
-            let drew_sym = if !st.peek.sym.is_empty() {
+            let drew_sym = if st.peek.sym == "flow.logo" {
+                br.SetColor(&tinta(&pc_));
+                draw_flow_logo(dc, br, ic_center);
+                true
+            } else if !st.peek.sym.is_empty() {
                 br.SetColor(&tinta(&pc_));
                 simbolo::draw(&dc.cast().unwrap(), st.peek.sym, ic_center, &br.cast().unwrap())
             } else {
@@ -7252,7 +6918,6 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 TAB_TIMER => draw_timer(dc, br, b, y0),
                 TAB_CLIP => draw_clip(dc, br, b, y0),
                 TAB_SHELF => draw_shelf(dc, br, b, y0),
-                TAB_T3 => draw_t3(dc, br, b, y0),
                 TAB_FLOW => draw_flow(dc, br, b, y0),
                 TAB_IA => draw_assist(dc, br, b, y0),
                 _ => draw_stats(dc, br, b, y0),
@@ -7662,8 +7327,6 @@ fn click_hit(h: Hit, p: Ponto) {
             close();
             if st.m.has {
                 activate(&st.m.aumid.clone());
-            } else if let Some(sm) = simpmusic_aumid() {
-                activate(sm);
             }
         }
         HitId::Preset => px_timer_inicia(h.arg.max(0) as u32 * 60),
@@ -7838,15 +7501,6 @@ fn click_hit(h: Hit, p: Ponto) {
         }
         HitId::IaItem if st.tab == TAB_IA && ia().sub == SUB_MEMORIA => px_mem_clica(h.arg),
         HitId::IaItem => ia_item(h.arg.max(0) as usize, false),
-        HitId::T3Thread | HitId::T3Focus => {
-            close();
-            t3code::focus_app();
-        }
-        HitId::SimpItem => {
-            if let Some(it) = simpmusic::items().get(h.arg.max(0) as usize) {
-                simpmusic::play_item(it);
-            }
-        }
         HitId::FlowWing => {
             set_tab(TAB_FLOW);
             st.open_on = true;
@@ -7873,11 +7527,6 @@ fn click_hit(h: Hit, p: Ponto) {
                     );
                 }
             }
-        }
-        HitId::T3Wing => {
-            set_tab(TAB_T3);
-            st.open_on = true;
-            update();
         }
         _ => {}
     }
@@ -8016,7 +7665,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                             title: format!("Flow · {} {}", n.word_count, tr_pick("palavras", "words")),
                             sub: n.text,
                             glyph: 0xE720,
-                            sym: "mic.fill".into(),
+                            sym: "flow.logo".into(),
                             color: hexcor(0xb9e957, 1.0),
                             click: Some(Box::new(|| flow::focus_app())),
                             ola: false,
@@ -8026,50 +7675,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
             }
             update();
-            return LRESULT(0);
-        }
-        WM_IL_T3 => {
-            st.t3 = t3code::snapshot();
-            let mut chosen: Option<t3code::T3Notice> = None;
-            while let Some(n) = t3code::pop_notice() {
-                let prio = |k: t3code::NoticeKind| match k {
-                    t3code::NoticeKind::Approval | t3code::NoticeKind::UserInput => 3,
-                    t3code::NoticeKind::Failed => 2,
-                    t3code::NoticeKind::Completed => 1,
-                };
-                if chosen.as_ref().is_none_or(|c| prio(n.kind) >= prio(c.kind)) {
-                    chosen = Some(n);
-                }
-            }
-            if let Some(n) = chosen {
-                if st.on && st.notes_on && !st.full && st.foto.is_none() {
-                    let (sym_name, glyph, color, ms) = match n.kind {
-                        t3code::NoticeKind::Completed => ("checkmark", 0xE73E, GREEN, 4500),
-                        t3code::NoticeKind::Failed => ("bolt.fill", 0xE783, RED, 5500),
-                        t3code::NoticeKind::Approval => ("bell.badge.fill", 0xE7BA, ORANGE, 6500),
-                        t3code::NoticeKind::UserInput => ("captions.bubble.fill", 0xE8F2, ORANGE, 6500),
-                    };
-                    if matches!(n.kind, t3code::NoticeKind::Approval | t3code::NoticeKind::UserInput) {
-                        px_toca("Pop");
-                    }
-                    show_peek(
-                        Peek {
-                            title: n.title,
-                            sub: n.sub,
-                            glyph,
-                            sym: sym_name,
-                            color,
-                            click: Some(Box::new(|| t3code::focus_app())),
-                            ola: false,
-                        },
-                        ms,
-                    );
-                }
-            }
-            update();
-            if !st.running {
-                paint();
-            }
             return LRESULT(0);
         }
         WM_IL_CAPS => {
@@ -8570,11 +8175,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         paint();
                     }
                 }
-                TM_T3 => {
-                    if st.shown && !st.running {
-                        paint();
-                    }
-                }
                 _ => {}
             }
             return LRESULT(0);
@@ -8795,9 +8395,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
             } else if st.mode != Mode::Open {
                 let _ = KillTimer(h, TM_HOVER);
-                if hit_at(p).is_some_and(|x| x.id == HitId::T3Wing) {
-                    st.tab = TAB_T3;
-                }
                 st.open_on = true;
                 update();
             }
@@ -9102,7 +8699,6 @@ pub fn reload() {
             // microfone/câmera, downloads e a área de transferência: só depois de ligar a ilha
             start_privacy();
             std::thread::spawn(downloads_thread);
-            t3code::start(st.wnd, WM_IL_T3);
             flow::start(st.wnd, WM_IL_FLOW);
             if st.clips.is_empty() {
                 load_clips();
