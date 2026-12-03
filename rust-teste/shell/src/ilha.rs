@@ -3877,100 +3877,351 @@ unsafe fn draw_flow_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c
         y += row_h + 6.0;
     }
 }
+const ANTIGRAVITY_SVG: &str = "M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z";
+const CODEX_SVG: &str = "M239.184 106.203a64.716 64.716 0 0 0-5.576-53.103C219.452 28.459 191 15.784 163.213 21.74A65.586 65.586 0 0 0 52.096 45.22a64.716 64.716 0 0 0-43.23 31.36c-14.31 24.602-11.061 55.634 8.033 76.74a64.665 64.665 0 0 0 5.525 53.102c14.174 24.65 42.644 37.324 70.446 31.36a64.72 64.72 0 0 0 48.754 21.744c28.481.025 53.714-18.361 62.414-45.481a64.767 64.767 0 0 0 43.229-31.36c14.137-24.558 10.875-55.423-8.083-76.483Zm-97.56 136.338a48.397 48.397 0 0 1-31.105-11.255l1.535-.87 51.67-29.825a8.595 8.595 0 0 0 4.247-7.367v-72.85l21.845 12.636c.218.111.37.32.409.563v60.367c-.056 26.818-21.783 48.545-48.601 48.601Zm-104.466-44.61a48.345 48.345 0 0 1-5.781-32.589l1.534.921 51.722 29.826a8.339 8.339 0 0 0 8.441 0l63.181-36.425v25.221a.87.87 0 0 1-.358.665l-52.335 30.184c-23.257 13.398-52.97 5.431-66.404-17.803ZM23.549 85.38a48.499 48.499 0 0 1 25.58-21.333v61.39a8.288 8.288 0 0 0 4.195 7.316l62.874 36.272-21.845 12.636a.819.819 0 0 1-.767 0L41.353 151.53c-23.211-13.454-31.171-43.144-17.804-66.405v.256Zm179.466 41.695-63.08-36.63L161.73 77.86a.819.819 0 0 1 .768 0l52.233 30.184a48.6 48.6 0 0 1-7.316 87.635v-61.391a8.544 8.544 0 0 0-4.4-7.213Zm21.742-32.69-1.535-.922-51.619-30.081a8.39 8.39 0 0 0-8.492 0L99.98 99.808V74.587a.716.716 0 0 1 .307-.665l52.233-30.133a48.652 48.652 0 0 1 72.236 50.391v.205ZM88.061 139.097l-21.845-12.585a.87.87 0 0 1-.41-.614V65.685a48.652 48.652 0 0 1 79.757-37.346l-1.535.87-51.67 29.825a8.595 8.595 0 0 0-4.246 7.367l-.051 72.697Zm11.868-25.58 28.138-16.217 28.188 16.218v32.434l-28.086 16.218-28.188-16.218-.052-32.434Z";
+const CLAUDE_SVG: &str = "m50.228 170.321 50.357-28.257.843-2.463-.843-1.361h-2.462l-8.426-.518-28.775-.778-24.952-1.037-24.175-1.296-6.092-1.297L0 125.796l.583-3.759 5.12-3.434 7.324.648 16.202 1.101 24.304 1.685 17.629 1.037 26.118 2.722h4.148l.583-1.685-1.426-1.037-1.101-1.037-25.147-17.045-27.22-18.017-14.258-10.37-7.713-5.25-3.888-4.925-1.685-10.758 7-7.713 9.397.649 2.398.648 9.527 7.323 20.35 15.75L94.817 91.9l3.889 3.24 1.555-1.102.195-.777-1.75-2.917-14.453-26.118-15.425-26.572-6.87-11.018-1.814-6.61c-.648-2.723-1.102-4.991-1.102-7.778l7.972-10.823L71.42 0 82.05 1.426l4.472 3.888 6.61 15.101 10.694 23.786 16.591 32.34 4.861 9.592 2.592 8.879.973 2.722h1.685v-1.556l1.36-18.211 2.528-22.36 2.463-28.776.843-8.1 4.018-9.722 7.971-5.25 6.222 2.981 5.12 7.324-.713 4.73-3.046 19.768-5.962 30.98-3.889 20.739h2.268l2.593-2.593 10.499-13.934 17.628-22.036 7.778-8.749 9.073-9.657 5.833-4.601h11.018l8.1 12.055-3.628 12.443-11.342 14.388-9.398 12.184-13.48 18.147-8.426 14.518.778 1.166 2.01-.194 30.46-6.481 16.462-2.982 19.637-3.37 8.88 4.148.971 4.213-3.5 8.62-20.998 5.184-24.628 4.926-36.682 8.685-.454.324.519.648 16.526 1.555 7.065.389h17.304l32.21 2.398 8.426 5.574 5.055 6.805-.843 5.184-12.962 6.611-17.498-4.148-40.83-9.721-14-3.5h-1.944v1.167l11.666 11.406 21.387 19.314 26.767 24.887 1.36 6.157-3.434 4.86-3.63-.518-23.526-17.693-9.073-7.972-20.545-17.304h-1.36v1.814l4.73 6.935 25.017 37.59 1.296 11.536-1.814 3.76-6.481 2.268-7.13-1.297-14.647-20.544-15.1-23.138-12.185-20.739-1.49.843-7.194 77.448-3.37 3.953-7.778 2.981-6.48-4.925-3.436-7.972 3.435-15.749 4.148-20.544 3.37-16.333 3.046-20.285 1.815-6.74-.13-.454-1.49.194-15.295 20.999-23.267 31.433-18.406 19.702-4.407 1.75-7.648-3.954.713-7.064 4.277-6.286 25.47-32.405 15.36-20.092 9.917-11.6-.065-1.686h-.583L44.07 198.125l-12.055 1.555-5.185-4.86.648-7.972 2.463-2.593 20.35-13.999-.064.065Z";
+const CURSOR_SVG: &str = "M457.43,125.94L244.42,2.96c-6.84-3.95-15.28-3.95-22.12,0L9.3,125.94c-5.75,3.32-9.3,9.46-9.3,16.11v247.99c0,6.65,3.55,12.79,9.3,16.11l213.01,122.98c6.84,3.95,15.28,3.95,22.12,0l213.01-122.98c5.75-3.32,9.3-9.46,9.3-16.11v-247.99c0-6.65-3.55-12.79-9.3-16.11h-.01ZM444.05,151.99l-205.63,356.16c-1.39,2.4-5.06,1.42-5.06-1.36v-233.21c0-4.66-2.49-8.97-6.53-11.31L24.87,145.67c-2.4-1.39-1.42-5.06,1.36-5.06h411.26c5.84,0,9.49,6.33,6.57,11.39h-.01Z";
+const OPENCODE_FRAME_SVG: &str = "M24 8H8V32H24V8ZM32 40H0V0H32V40Z";
+const OPENCODE_INNER_SVG: &str = "M24 32H8V16H24V32Z";
+const GROK_SVG: &str = "M9.26905 15.284L17.2479 9.36086C17.6391 9.07047 18.1981 9.18374 18.3845 9.63478C19.3655 12.0135 18.9272 14.8721 16.9755 16.8349C15.0238 18.7976 12.3082 19.228 9.8261 18.2477L7.1146 19.5102C11.0037 22.1834 15.7263 21.5223 18.6774 18.5525C21.0182 16.1985 21.7432 12.9897 21.0653 10.0961L21.0714 10.1023C20.0884 5.85143 21.3131 4.15233 23.8218 0.677913C23.8812 0.595532 23.9406 0.513151 24 0.428711L20.6987 3.74866V3.73836L9.267 15.2861Z M7.62249 16.7237C4.83113 14.0422 5.3124 9.89222 7.69417 7.49905C9.45541 5.72786 12.341 5.00497 14.86 6.06768L17.5653 4.81138C17.0779 4.45714 16.4533 4.07613 15.7365 3.80839C12.4966 2.46764 8.6178 3.13492 5.98413 5.78141C3.45081 8.32904 2.65415 12.2463 4.02219 15.5889C5.04412 18.0871 3.36889 19.8541 1.68137 21.6377C1.08337 22.2699 0.483318 22.9022 0 23.5716L7.62045 16.7257Z";
+
+struct SvgScanner<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+impl<'a> SvgScanner<'a> {
+    fn new(s: &'a str) -> Self { Self { b: s.as_bytes(), i: 0 } }
+    fn skip_sep(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b',' | b' ' | b'\t' | b'\r' | b'\n') {
+            self.i += 1;
+        }
+    }
+    fn peek_cmd(&self) -> Option<u8> {
+        self.b.get(self.i).copied().filter(|c| b"MmLlHhVvCcSsQqTtAaZz".contains(c))
+    }
+    fn flag(&mut self) -> Option<bool> {
+        self.skip_sep();
+        match self.b.get(self.i).copied()? {
+            b'0' => { self.i += 1; Some(false) }
+            b'1' => { self.i += 1; Some(true) }
+            _ => None,
+        }
+    }
+    fn num(&mut self) -> Option<f32> {
+        self.skip_sep();
+        let mut start = self.i;
+        if matches!(self.b.get(self.i), Some(b'+' | b'-')) { self.i += 1; }
+        let mut saw_digit = false;
+        let mut saw_dot = false;
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if c.is_ascii_digit() {
+                saw_digit = true;
+                self.i += 1;
+            } else if c == b'.' && !saw_dot {
+                saw_dot = true;
+                self.i += 1;
+            } else if (c == b'e' || c == b'E') && saw_digit {
+                self.i += 1;
+                if matches!(self.b.get(self.i), Some(b'+' | b'-')) { self.i += 1; }
+            } else {
+                break;
+            }
+        }
+        if !saw_digit {
+            self.i = start;
+            return None;
+        }
+        if self.b[start] == b'+' { start += 1; }
+        std::str::from_utf8(&self.b[start..self.i]).ok()?.parse::<f32>().ok()
+    }
+}
+
+unsafe fn svg_append_arc(
+    sk: &ID2D1GeometrySink,
+    start: D2D_POINT_2F,
+    end: D2D_POINT_2F,
+    rx_in: f32,
+    ry_in: f32,
+    rot_deg: f32,
+    large_arc: bool,
+    sweep: bool,
+) {
+    if (start.x - end.x).abs() < 1e-6 && (start.y - end.y).abs() < 1e-6 { return; }
+    let mut rx = rx_in.abs() as f64;
+    let mut ry = ry_in.abs() as f64;
+    if rx == 0.0 || ry == 0.0 {
+        sk.AddLine(end);
+        return;
+    }
+    let phi = (rot_deg as f64) * std::f64::consts::PI / 180.0;
+    let (cos_phi, sin_phi) = (phi.cos(), phi.sin());
+    let dx2 = ((start.x - end.x) as f64) * 0.5;
+    let dy2 = ((start.y - end.y) as f64) * 0.5;
+    let x1p = cos_phi * dx2 + sin_phi * dy2;
+    let y1p = -sin_phi * dx2 + cos_phi * dy2;
+    let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if lambda > 1.0 {
+        let s = lambda.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+    let sign = if large_arc == sweep { -1.0 } else { 1.0 };
+    let num = (rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p).max(0.0);
+    let den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+    let coef = if den == 0.0 { 0.0 } else { sign * (num / den).sqrt() };
+    let cxp = coef * (rx * y1p / ry);
+    let cyp = coef * -(ry * x1p / rx);
+    let cx = cos_phi * cxp - sin_phi * cyp + ((start.x + end.x) as f64) * 0.5;
+    let cy = sin_phi * cxp + cos_phi * cyp + ((start.y + end.y) as f64) * 0.5;
+    let angle = |ux: f64, uy: f64, vx: f64, vy: f64| -> f64 {
+        let dot = ux * vx + uy * vy;
+        let len = (ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt();
+        if len == 0.0 { return 0.0; }
+        let mut v = (dot / len).clamp(-1.0, 1.0).acos();
+        if ux * vy - uy * vx < 0.0 { v = -v; }
+        v
+    };
+    let start_angle = angle(1.0, 0.0, (x1p - cxp) / rx, (y1p - cyp) / ry);
+    let mut delta_angle = angle((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry);
+    if !sweep && delta_angle > 0.0 { delta_angle -= 2.0 * std::f64::consts::PI; }
+    if sweep && delta_angle < 0.0 { delta_angle += 2.0 * std::f64::consts::PI; }
+    let segs = ((delta_angle.abs() / std::f64::consts::FRAC_PI_2).ceil() as usize).max(1);
+    let delta = delta_angle / (segs as f64);
+    let t = (4.0 / 3.0) * (delta * 0.25).tan();
+    let mut theta = start_angle;
+    for _ in 0..segs {
+        let (c1, s1) = (theta.cos(), theta.sin());
+        let theta2 = theta + delta;
+        let (c2, s2) = (theta2.cos(), theta2.sin());
+        let p1x = cx + rx * c1 * cos_phi - ry * s1 * sin_phi;
+        let p1y = cy + rx * c1 * sin_phi + ry * s1 * cos_phi;
+        let p2x = cx + rx * c2 * cos_phi - ry * s2 * sin_phi;
+        let p2y = cy + rx * c2 * sin_phi + ry * s2 * cos_phi;
+        let d1x = -rx * s1 * cos_phi - ry * c1 * sin_phi;
+        let d1y = -rx * s1 * sin_phi + ry * c1 * cos_phi;
+        let d2x = -rx * s2 * cos_phi - ry * c2 * sin_phi;
+        let d2y = -rx * s2 * sin_phi + ry * c2 * cos_phi;
+        sk.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: pt((p1x + t * d1x) as f32, (p1y + t * d1y) as f32),
+            point2: pt((p2x - t * d2x) as f32, (p2y - t * d2y) as f32),
+            point3: pt(p2x as f32, p2y as f32),
+        });
+        theta = theta2;
+    }
+}
+
+unsafe fn svg_path_geometry(d: &str, even_odd: bool) -> Option<ID2D1PathGeometry> {
+    let g = ui::d2d().CreatePathGeometry().ok()?;
+    let sk = g.Open().ok()?;
+    if even_odd { sk.SetFillMode(D2D1_FILL_MODE_ALTERNATE); }
+    let mut sc = SvgScanner::new(d);
+    let mut cur = pt(0.0, 0.0);
+    let mut sub_start = cur;
+    let mut last_c: Option<D2D_POINT_2F> = None;
+    let mut last_q: Option<D2D_POINT_2F> = None;
+    let mut cmd: Option<u8> = None;
+    let mut in_fig = false;
+    loop {
+        sc.skip_sep();
+        if sc.i >= sc.b.len() { break; }
+        if let Some(c) = sc.peek_cmd() {
+            cmd = Some(c);
+            sc.i += 1;
+        } else if cmd.is_none() {
+            break;
+        } else if cmd == Some(b'M') {
+            cmd = Some(b'L');
+        } else if cmd == Some(b'm') {
+            cmd = Some(b'l');
+        }
+        let c = cmd?;
+        let rel = c.is_ascii_lowercase();
+        let abs = |x: f32, y: f32, cur: D2D_POINT_2F| -> D2D_POINT_2F {
+            if rel { pt(cur.x + x, cur.y + y) } else { pt(x, y) }
+        };
+        match c.to_ascii_uppercase() {
+            b'M' => {
+                let (Some(x), Some(y)) = (sc.num(), sc.num()) else { break };
+                if in_fig { sk.EndFigure(D2D1_FIGURE_END_CLOSED); }
+                cur = abs(x, y, cur);
+                sub_start = cur;
+                sk.BeginFigure(cur, D2D1_FIGURE_BEGIN_FILLED);
+                in_fig = true;
+                last_c = None;
+                last_q = None;
+            }
+            b'L' => {
+                let (Some(x), Some(y)) = (sc.num(), sc.num()) else { break };
+                if !in_fig { sk.BeginFigure(cur, D2D1_FIGURE_BEGIN_FILLED); in_fig = true; }
+                cur = abs(x, y, cur);
+                sk.AddLine(cur);
+                last_c = None;
+                last_q = None;
+            }
+            b'H' => {
+                let Some(x) = sc.num() else { break };
+                if !in_fig { sk.BeginFigure(cur, D2D1_FIGURE_BEGIN_FILLED); in_fig = true; }
+                cur = pt(if rel { cur.x + x } else { x }, cur.y);
+                sk.AddLine(cur);
+                last_c = None;
+                last_q = None;
+            }
+            b'V' => {
+                let Some(y) = sc.num() else { break };
+                if !in_fig { sk.BeginFigure(cur, D2D1_FIGURE_BEGIN_FILLED); in_fig = true; }
+                cur = pt(cur.x, if rel { cur.y + y } else { y });
+                sk.AddLine(cur);
+                last_c = None;
+                last_q = None;
+            }
+            b'C' => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) =
+                    (sc.num(), sc.num(), sc.num(), sc.num(), sc.num(), sc.num()) else { break };
+                if !in_fig { sk.BeginFigure(cur, D2D1_FIGURE_BEGIN_FILLED); in_fig = true; }
+                let c1 = abs(x1, y1, cur);
+                let c2 = abs(x2, y2, cur);
+                cur = abs(x, y, cur);
+                sk.AddBezier(&D2D1_BEZIER_SEGMENT { point1: c1, point2: c2, point3: cur });
+                last_c = Some(c2);
+                last_q = None;
+            }
+            b'S' => {
+                let (Some(x2), Some(y2), Some(x), Some(y)) = (sc.num(), sc.num(), sc.num(), sc.num()) else { break };
+                if !in_fig { sk.BeginFigure(cur, D2D1_FIGURE_BEGIN_FILLED); in_fig = true; }
+                let c1 = last_c.map(|p| pt(2.0 * cur.x - p.x, 2.0 * cur.y - p.y)).unwrap_or(cur);
+                let c2 = abs(x2, y2, cur);
+                cur = abs(x, y, cur);
+                sk.AddBezier(&D2D1_BEZIER_SEGMENT { point1: c1, point2: c2, point3: cur });
+                last_c = Some(c2);
+                last_q = None;
+            }
+            b'Q' => {
+                let (Some(x1), Some(y1), Some(x), Some(y)) = (sc.num(), sc.num(), sc.num(), sc.num()) else { break };
+                if !in_fig { sk.BeginFigure(cur, D2D1_FIGURE_BEGIN_FILLED); in_fig = true; }
+                let c1 = abs(x1, y1, cur);
+                cur = abs(x, y, cur);
+                sk.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: c1, point2: cur });
+                last_q = Some(c1);
+                last_c = None;
+            }
+            b'T' => {
+                let (Some(x), Some(y)) = (sc.num(), sc.num()) else { break };
+                if !in_fig { sk.BeginFigure(cur, D2D1_FIGURE_BEGIN_FILLED); in_fig = true; }
+                let c1 = last_q.map(|p| pt(2.0 * cur.x - p.x, 2.0 * cur.y - p.y)).unwrap_or(cur);
+                cur = abs(x, y, cur);
+                sk.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: c1, point2: cur });
+                last_q = Some(c1);
+                last_c = None;
+            }
+            b'A' => {
+                let (Some(rx), Some(ry), Some(rot), Some(la), Some(sw), Some(x), Some(y)) =
+                    (sc.num(), sc.num(), sc.num(), sc.flag(), sc.flag(), sc.num(), sc.num()) else { break };
+                if !in_fig { sk.BeginFigure(cur, D2D1_FIGURE_BEGIN_FILLED); in_fig = true; }
+                let end = abs(x, y, cur);
+                svg_append_arc(&sk, cur, end, rx, ry, rot, la, sw);
+                cur = end;
+                last_c = None;
+                last_q = None;
+            }
+            b'Z' => {
+                if in_fig {
+                    sk.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    in_fig = false;
+                }
+                cur = sub_start;
+                last_c = None;
+                last_q = None;
+            }
+            _ => break,
+        }
+    }
+    if in_fig { sk.EndFigure(D2D1_FIGURE_END_CLOSED); }
+    sk.Close().ok()?;
+    Some(g)
+}
+
+unsafe fn draw_svg_logo(
+    dc: &ID2D1DeviceContext,
+    br: &ID2D1SolidColorBrush,
+    key: &'static str,
+    d: &str,
+    vb_w: f32,
+    vb_h: f32,
+    even_odd: bool,
+    r: RectF,
+    c: Cor,
+) -> bool {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE: RefCell<HashMap<&'static str, ID2D1PathGeometry>> = RefCell::new(HashMap::new());
+    }
+    let geom = CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(g) = map.get(key) {
+            return Some(g.clone());
+        }
+        let g = svg_path_geometry(d, even_odd)?;
+        map.insert(key, g.clone());
+        Some(g)
+    });
+    let Some(g) = geom else { return false };
+    let w = (r.right - r.left).max(1.0);
+    let h = (r.bottom - r.top).max(1.0);
+    let scale = (w / vb_w).min(h / vb_h);
+    let dx = r.left + (w - vb_w * scale) * 0.5;
+    let dy = r.top + (h - vb_h * scale) * 0.5;
+    let xf = comum::windows::Foundation::Numerics::Matrix3x2 {
+        M11: scale,
+        M12: 0.0,
+        M21: 0.0,
+        M22: scale,
+        M31: dx,
+        M32: dy,
+    };
+    let mut old = comum::windows::Foundation::Numerics::Matrix3x2::default();
+    dc.GetTransform(&mut old);
+    dc.SetTransform(&mat::mul(&xf, &old));
+    br.SetColor(&tinta(&c));
+    dc.FillGeometry(&g, br, None);
+    dc.SetTransform(&old);
+    true
+}
+
 unsafe fn draw_provider_logo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, provider: &str, model: &str) {
     let p = provider.to_ascii_lowercase();
     let m = model.to_ascii_lowercase();
-    let cx = (r.left + r.right) / 2.0;
-    let cy = (r.top + r.bottom) / 2.0;
-    let s = (r.right - r.left).min(r.bottom - r.top);
-    let rad = s * 0.44;
     if p.contains("antigravity") || (!p.contains("codex") && !p.contains("claude") && !p.contains("opencode") && !p.contains("cursor") && !p.contains("grok") && m.contains("gemini")) {
-        // Logo de Antigravity: delta / A estilizada ascendente con puente curvo
-        if let Ok(g) = ui::d2d().CreatePathGeometry() {
-            if let Ok(sk) = g.Open() {
-                let top = pt(cx, cy - rad * 0.96);
-                let bl = pt(cx - rad * 0.86, cy + rad * 0.88);
-                let br_pt = pt(cx + rad * 0.86, cy + rad * 0.88);
-                let arch_l = pt(cx - rad * 0.36, cy + rad * 0.24);
-                let arch_m = pt(cx, cy - rad * 0.08);
-                let arch_r = pt(cx + rad * 0.36, cy + rad * 0.24);
-                sk.BeginFigure(bl, D2D1_FIGURE_BEGIN_FILLED);
-                sk.AddLine(top);
-                sk.AddLine(br_pt);
-                sk.AddLine(arch_r);
-                sk.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: arch_m, point2: arch_l });
-                sk.EndFigure(D2D1_FIGURE_END_CLOSED);
-                if sk.Close().is_ok() {
-                    br.SetColor(&tinta(&WHITE));
-                    dc.FillGeometry(&g, br, None);
-                    return;
-                }
-            }
+        if draw_svg_logo(dc, br, "antigravity", ANTIGRAVITY_SVG, 24.0, 24.0, true, r, WHITE) {
+            return;
         }
     }
     if p.contains("codex") || p.contains("openai") || m.starts_with("gpt") {
-        // Logo de Codex/OpenAI: 6 pétalos hexagonales
-        br.SetColor(&tinta(&WHITE));
-        let sw = (rad * 0.24).max(1.1);
-        for i in 0..6 {
-            let a0 = (i as f32) * std::f32::consts::FRAC_PI_3;
-            let a1 = a0 + std::f32::consts::FRAC_PI_3 * 0.72;
-            let x0 = cx + rad * 0.42 * a0.cos() + rad * 0.55 * (a0 + 0.5).cos();
-            let y0 = cy + rad * 0.42 * a0.sin() + rad * 0.55 * (a0 + 0.5).sin();
-            let x1 = cx + rad * 0.42 * a1.cos() + rad * 0.55 * (a1 - 0.5).cos();
-            let y1 = cy + rad * 0.42 * a1.sin() + rad * 0.55 * (a1 - 0.5).sin();
-            dc.DrawLine(pt(x0, y0), pt(x1, y1), br, sw, None);
+        if draw_svg_logo(dc, br, "codex", CODEX_SVG, 256.0, 260.0, false, r, WHITE) {
+            return;
         }
-        dc.DrawEllipse(&ell(pt(cx, cy), rad * 0.36, rad * 0.36), br, sw * 0.85, None);
-        return;
     }
     if p.contains("claude") || p.contains("anthropic") || m.contains("claude") {
-        // Logo de Claude (#D97757): estrella radial
-        br.SetColor(&tinta(&hexcor(0xd97757, 1.0)));
-        let sw = (rad * 0.24).max(1.1);
-        for i in 0..8 {
-            let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-            dc.DrawLine(
-                pt(cx + rad * 0.18 * a.cos(), cy + rad * 0.18 * a.sin()),
-                pt(cx + rad * 0.95 * a.cos(), cy + rad * 0.95 * a.sin()),
-                br,
-                sw,
-                None,
-            );
+        if draw_svg_logo(dc, br, "claude", CLAUDE_SVG, 256.0, 257.0, false, r, hexcor(0xd97757, 1.0)) {
+            return;
         }
-        return;
     }
     if p.contains("opencode") {
-        // Logo de OpenCode: marco exterior #F1ECEC + bloque interior #4B4646
-        let outer = rf(cx - rad * 0.78, cy - rad * 0.94, cx + rad * 0.78, cy + rad * 0.94);
-        let inner = rf(cx - rad * 0.38, cy - rad * 0.30, cx + rad * 0.38, cy + rad * 0.52);
-        br.SetColor(&tinta(&hexcor(0x4b4646, 1.0)));
-        dc.FillRectangle(&inner, br);
-        br.SetColor(&tinta(&hexcor(0xf1ecec, 1.0)));
-        dc.DrawRectangle(&outer, br, (rad * 0.28).max(1.2), None);
-        return;
+        let ok1 = draw_svg_logo(dc, br, "opencode_inner", OPENCODE_INNER_SVG, 32.0, 40.0, false, r, hexcor(0x4b4646, 1.0));
+        let ok2 = draw_svg_logo(dc, br, "opencode_frame", OPENCODE_FRAME_SVG, 32.0, 40.0, false, r, hexcor(0xf1ecec, 1.0));
+        if ok1 && ok2 {
+            return;
+        }
     }
     if p.contains("cursor") {
-        // Logo de Cursor: cubo isométrico claro (#EDECEC)
-        br.SetColor(&tinta(&hexcor(0xedecec, 1.0)));
-        let sw = (rad * 0.22).max(1.0);
-        let top = pt(cx, cy - rad * 0.9);
-        let r_pt = pt(cx + rad * 0.8, cy - rad * 0.4);
-        let br_pt = pt(cx + rad * 0.8, cy + rad * 0.45);
-        let bot = pt(cx, cy + rad * 0.9);
-        let bl_pt = pt(cx - rad * 0.8, cy + rad * 0.45);
-        let l_pt = pt(cx - rad * 0.8, cy - rad * 0.4);
-        for (a, b) in [(top, r_pt), (r_pt, br_pt), (br_pt, bot), (bot, bl_pt), (bl_pt, l_pt), (l_pt, top), (pt(cx, cy), top), (pt(cx, cy), br_pt), (pt(cx, cy), bl_pt)] {
-            dc.DrawLine(a, b, br, sw, None);
+        if draw_svg_logo(dc, br, "cursor", CURSOR_SVG, 466.73, 532.09, false, r, hexcor(0xedecec, 1.0)) {
+            return;
         }
-        return;
     }
     if p.contains("grok") || p.contains("xai") {
-        br.SetColor(&tinta(&hexcor(0xf5f5f5, 1.0)));
-        let sw = (rad * 0.26).max(1.1);
-        dc.DrawEllipse(&ell(pt(cx, cy), rad * 0.82, rad * 0.82), br, sw, None);
-        dc.DrawLine(pt(cx - rad * 0.65, cy + rad * 0.65), pt(cx + rad * 0.78, cy - rad * 0.78), br, sw, None);
-        return;
+        if draw_svg_logo(dc, br, "grok", GROK_SVG, 24.0, 24.0, false, r, hexcor(0xf5f5f5, 1.0)) {
+            return;
+        }
     }
     sym(dc, br, "sparkles", r, col(1.0, 1.0, 1.0, 0.90));
 }
