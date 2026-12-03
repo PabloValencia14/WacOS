@@ -3384,6 +3384,9 @@ fn t3_pulse() -> f32 {
     }
 }
 fn t3_status_label(t: &t3code::ActiveThread) -> (String, Cor) {
+    if t.is_recent {
+        return (tr_pick("Recente", "Recent"), GRAY);
+    }
     if t.pending_requests > 0 {
         let lbl = if t.pending_kind == "user_input" {
             tr_pick("Pergunta", "Input")
@@ -3561,8 +3564,10 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
         cartao(dc, br, card, 12.0, q);
         let (badge, bc) = t3_status_label(th);
         let dot = pt(card.left + 16.0, (card.top + card.bottom) / 2.0);
-        br.SetColor(&tinta(&col(bc.r, bc.g, bc.b, 0.25 * t3_pulse())));
-        dc.FillEllipse(&ell(dot, 6.5, 6.5), br);
+        if !th.is_recent {
+            br.SetColor(&tinta(&col(bc.r, bc.g, bc.b, 0.25 * t3_pulse())));
+            dc.FillEllipse(&ell(dot, 6.5, 6.5), br);
+        }
         br.SetColor(&tinta(&bc));
         dc.FillEllipse(&ell(dot, 3.4, 3.4), br);
 
@@ -3572,12 +3577,16 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
         text(dc, br, &badge, &f.small_c, pill, bc);
 
         text(dc, br, &th.title, &f.title, rf(card.left + 30.0, card.top + 6.0, pill.left - 10.0, card.top + 24.0), WHITE);
-        let meta = match (th.project_name.is_empty(), th.model.is_empty()) {
-            (false, false) => format!("{} · {}", th.project_name, th.model),
-            (false, true) => th.project_name.clone(),
-            (true, false) => th.model.clone(),
-            (true, true) => "T3 Code".to_string(),
-        };
+        let mut parts = Vec::new();
+        if !th.project_name.is_empty() {
+            parts.push(th.project_name.clone());
+        }
+        if !th.activity.is_empty() {
+            parts.push(th.activity.clone());
+        } else if !th.model.is_empty() {
+            parts.push(th.model.clone());
+        }
+        let meta = if parts.is_empty() { "T3 Code".to_string() } else { parts.join(" · ") };
         text(dc, br, &meta, &f.small, rf(card.left + 30.0, card.top + 24.0, pill.left - 10.0, card.bottom - 4.0), GRAY);
         add_hit(HitId::T3Thread, card, i as i32);
         y += row_h + 7.0;
@@ -5304,7 +5313,12 @@ fn sessoes_do_app(aumid: &str, mut f: impl FnMut(&ISimpleAudioVolume, &str)) -> 
                     let _ = CloseHandle(ph);
                 }
             }
-            if nome.chars().count() >= 3 && alvo.contains(&nome.to_lowercase()) {
+            let pkg_match = c2.GetSessionIdentifier().ok().map(|sid| {
+                let s_low = sid.to_string().unwrap_or_default().to_lowercase();
+                let pkg = alvo.split('!').next().unwrap_or(&alvo);
+                !pkg.is_empty() && s_low.contains(pkg)
+            }).unwrap_or(false);
+            if (nome.chars().count() >= 3 && alvo.contains(&nome.to_lowercase())) || pkg_match {
                 if let Ok(sv) = c.cast::<ISimpleAudioVolume>() {
                     f(&sv, &nome);
                     achou += 1;
@@ -5666,8 +5680,9 @@ unsafe fn draw_visualizer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r:
 fn nome_do_app_tocando() -> String {
     // os conhecidos pelo nome de sempre (o AUMID do Chrome é "Chrome.UserData.Profile1", o do Edge "MSEdge"...)
     let aumid = s().m.aumid.to_lowercase();
-    const CONHECIDOS: [(&str, &str); 12] = [
+    const CONHECIDOS: [(&str, &str); 13] = [
         ("spotify", "Spotify"),
+        ("simpmusic", "SimpMusic"),
         ("msedge", "Edge"),
         ("chrome", "Chrome"),
         ("firefox", "Firefox"),
@@ -5700,6 +5715,23 @@ fn nome_do_app_tocando() -> String {
 // ---- a Música do painel: a capa grande com uma sombra colorida e borrada, a etiqueta "TOCANDO NO ...", o título em
 // extra-negrito, a linha do tempo com a bolinha brilhante, o play num círculo branco grande com sombra colorida, o volume
 // do próprio app à direita e o visualizador embaixo
+fn simpmusic_aumid() -> Option<&'static str> {
+    static SM: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SM.get_or_init(|| {
+        if let Some(a) = apps::list().iter().find(|a| a.id.to_lowercase().contains("simpmusic") || a.name.eq_ignore_ascii_case("SimpMusic")) {
+            let raw = a.id.strip_prefix("aumid:").unwrap_or(&a.id);
+            return Some(raw.to_string());
+        }
+        if let Ok(loc) = std::env::var("LOCALAPPDATA") {
+            let pkg = std::path::PathBuf::from(loc).join("Packages").join("Simpmusic_ejp2bhxmz1qq6");
+            if pkg.exists() {
+                return Some("Simpmusic_ejp2bhxmz1qq6!Simpmusic".to_string());
+            }
+        }
+        None
+    })
+    .as_deref()
+}
 unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
     let st = s();
     let f = fonts();
@@ -5732,6 +5764,11 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     text(dc, br, &if has { st.m.title.clone() } else { tr("Nada tocando") }, &fonte_painel(22.0, DWRITE_FONT_WEIGHT_EXTRA_BOLD), rf(x, tp + 32.0, r, tp + 62.0), WHITE);
     if has {
         text(dc, br, &st.m.artist.clone(), &fonte_painel(12.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, tp + 63.0, r, tp + 81.0), claro);
+    } else if simpmusic_aumid().is_some() {
+        let btn = rf(x, tp + 72.0, (x + 138.0).min(r), tp + 98.0);
+        chip(dc, br, btn, 13.0, if hover(HitId::Art, 1) { 1.0 } else { 0.0 });
+        text(dc, br, &tr_pick("Abrir SimpMusic", "Open SimpMusic"), &f.small_c, btn, WHITE);
+        add_hit(HitId::Art, btn, 1);
     }
     // a linha do tempo com a bolinha brilhante
     let len = if st.m.len > 1.0 { st.m.len } else { crate::letra::duracao() };
@@ -5883,10 +5920,7 @@ fn secao_visivel(i: usize) -> bool {
     if tab != TAB_IA {
         return true;
     }
-    if sub == SUB_AJUSTES {
-        return true;
-    }
-    if sub == SUB_CONTROLE || sub == SUB_VOZES || sub == SUB_TEMAS || sub == SUB_GUIA {
+    if sub == SUB_AJUSTES || sub == SUB_CONTROLE {
         return true;
     }
     if sub == SUB_PERSONALIZAR { ia().mascote } else { ia().on }
@@ -6411,57 +6445,61 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     // esquerda e o trilho de ícones redondos à direita, com a seção escolhida virando uma pílula com o nome
     draw_manchas(dc, rf(b.left, b.top - 8.0, b.right, b.bottom + 8.0));
     let a = ia();
-    if a.mascote {
-        // com a conversa no painel, o mascote ouve, pensa e fala aqui
-        let (mut hm, mut ad, mut lv) = (Humor::Parado, Adereco::Nada, 0.0);
-        if a.no_painel && a.fase != IaFase::Nada {
-            lv = a.bars[0].max(a.bars[2]).max(a.bars[4]);
-            hm = match a.fase {
-                IaFase::Ouvindo => Humor::Ouvindo,
-                IaFase::Pensando => Humor::Pensando,
-                _ if a.erro => Humor::Erro,
-                _ if crate::voz::falando() => Humor::Falando,
-                _ => Humor::Feliz,
-            };
-            if !a.erro && a.fase == IaFase::Resposta {
-                ad = a.adereco;
-            }
-            if ad != Adereco::Nada && hm == Humor::Feliz {
-                hm = Humor::Parado;
-            }
-            if let (Adereco::Nada, false, Some(e)) = (ad, a.erro, a.emocao) {
-                if a.fase == IaFase::Resposta {
-                    hm = e;
+    let header_r = if a.on {
+        if a.mascote {
+            let (mut hm, mut ad, mut lv) = (Humor::Parado, Adereco::Nada, 0.0);
+            if a.no_painel && a.fase != IaFase::Nada {
+                lv = a.bars[0].max(a.bars[2]).max(a.bars[4]);
+                hm = match a.fase {
+                    IaFase::Ouvindo => Humor::Ouvindo,
+                    IaFase::Pensando => Humor::Pensando,
+                    _ if a.erro => Humor::Erro,
+                    _ if crate::voz::falando() => Humor::Falando,
+                    _ => Humor::Feliz,
+                };
+                if !a.erro && a.fase == IaFase::Resposta {
+                    ad = a.adereco;
+                }
+                if ad != Adereco::Nada && hm == Humor::Feliz {
+                    hm = Humor::Parado;
+                }
+                if let (Adereco::Nada, false, Some(e)) = (ad, a.erro, a.emocao) {
+                    if a.fase == IaFase::Resposta {
+                        hm = e;
+                    }
                 }
             }
+            if let Some((h2, a2, l2)) = px_humor() {
+                (hm, ad, lv) = (h2, a2, l2.max(lv));
+            }
+            draw_mascote(dc, br, pt(l + 17.0, top + 19.0), 30.0, hm, lv, ad, -1.0);
+            if a.fase == IaFase::Pensando && a.no_painel {
+                orbita(dc, br, pt(l + 17.0, top + 17.0), 19.0);
+            }
+        } else {
+            br.SetColor(&tinta(&col(ac.r, ac.g, ac.b, 0.25)));
+            dc.FillEllipse(&ell(pt(l + 17.0, top + 19.0), 15.0, 15.0), br);
+            sym(dc, br, "sparkles", rf(l + 9.0, top + 11.0, l + 25.0, top + 27.0), WHITE);
         }
-        // escrevendo no campo ou a resposta chegando: digita no tecladinho; pensando: as luzes em órbita
-        if let Some((h2, a2, l2)) = px_humor() {
-            (hm, ad, lv) = (h2, a2, l2.max(lv));
-        }
-        draw_mascote(dc, br, pt(l + 17.0, top + 19.0), 30.0, hm, lv, ad, -1.0);
-        if a.fase == IaFase::Pensando && a.no_painel {
-            orbita(dc, br, pt(l + 17.0, top + 17.0), 19.0);
-        }
+        let nome_r = l + 128.0;
+        text(dc, br, &a.nome.clone(), &f.title, rf(l + 38.0, top + 3.0, nome_r, top + 19.0), WHITE);
+        let (ouv, pens) = (a.fase == IaFase::Ouvindo, a.fase == IaFase::Pensando);
+        let escreve = a.digitando && !ouv && !pens;
+        let cor_est = if ouv { RED } else if pens { ORANGE } else if escreve { ac } else { col(0.24, 0.86, 0.52, 1.0) };
+        br.SetColor(&tinta(&col(cor_est.r, cor_est.g, cor_est.b, 0.35)));
+        dc.FillEllipse(&ell(pt(l + 42.0, top + 27.0), 5.0, 5.0), br);
+        br.SetColor(&tinta(&cor_est));
+        dc.FillEllipse(&ell(pt(l + 42.0, top + 27.0), 2.6, 2.6), br);
+        let estado = tr(if ouv { "Ouvindo" } else if pens { "Pensando" } else if escreve { "Escrevendo…" } else { "Pronto" });
+        text(dc, br, &estado, &f.small, rf(l + 49.0, top + 20.0, nome_r, top + 34.0), clarear(cor_est, 0.35));
+        nome_r + 6.0
     } else {
-        br.SetColor(&tinta(&col(ac.r, ac.g, ac.b, 0.25)));
-        dc.FillEllipse(&ell(pt(l + 17.0, top + 19.0), 15.0, 15.0), br);
-        sym(dc, br, "sparkles", rf(l + 9.0, top + 11.0, l + 25.0, top + 27.0), WHITE);
-    }
-    let nome_r = l + 128.0;
-    text(dc, br, &if a.on { a.nome.clone() } else { tr("Ilha Dinâmica") }, &f.title, rf(l + 38.0, top + 3.0, nome_r, top + 19.0), WHITE);
-    // o estado: só a bolinha e a palavra
-    let (ouv, pens) = (a.fase == IaFase::Ouvindo, a.fase == IaFase::Pensando);
-    let escreve = a.digitando && !ouv && !pens;
-    let cor_est = if ouv { RED } else if pens { ORANGE } else if escreve { ac } else { col(0.24, 0.86, 0.52, 1.0) };
-    br.SetColor(&tinta(&col(cor_est.r, cor_est.g, cor_est.b, 0.35)));
-    dc.FillEllipse(&ell(pt(l + 42.0, top + 27.0), 5.0, 5.0), br);
-    br.SetColor(&tinta(&cor_est));
-    dc.FillEllipse(&ell(pt(l + 42.0, top + 27.0), 2.6, 2.6), br);
-    let estado = tr(if ouv { "Ouvindo" } else if pens { "Pensando" } else if escreve { "Escrevendo…" } else { "Pronto" });
-    text(dc, br, &estado, &f.small, rf(l + 49.0, top + 20.0, nome_r, top + 34.0), clarear(cor_est, 0.35));
+        let cur_name = secao_atual().map(|i| tr(SECOES[i].0)).unwrap_or_else(|| tr("Ilha Dinâmica"));
+        text(dc, br, &cur_name, &fonte_painel(15.0, DWRITE_FONT_WEIGHT_BOLD), rf(l + 6.0, top + 7.0, l + 146.0, top + 29.0), WHITE);
+        l + 150.0
+    };
     let cur = secao_atual();
-    px_trilho(dc, br, b, top, nome_r + 6.0);
+    px_trilho(dc, br, b, top, header_r);
     if eh < 1.0 {
         dc.PopLayer();
     }
@@ -7125,7 +7163,11 @@ fn click_hit(h: Hit, p: Ponto) {
         }
         HitId::Art => {
             close();
-            activate(&st.m.aumid.clone());
+            if st.m.has {
+                activate(&st.m.aumid.clone());
+            } else if let Some(sm) = simpmusic_aumid() {
+                activate(sm);
+            }
         }
         HitId::Preset => px_timer_inicia(h.arg.max(0) as u32 * 60),
         HitId::Roda => px_roda_clique(h, p),
