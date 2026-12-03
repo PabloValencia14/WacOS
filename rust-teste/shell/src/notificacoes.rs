@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use comum::ctxmenu::{self, Item as MItem};
 use comum::windows::core::*;
@@ -207,13 +208,21 @@ fn parse(n: &UserNotification) -> Note {
     x
 }
 fn worker() {
+    const INTERVALO_MINIMO: Duration = Duration::from_millis(400);
     let l = UserNotificationListener::Current().ok();
     let mut last_sig = String::new();
     let mut seen: BTreeSet<u32> = BTreeSet::new();
     let mut first = true;
     // notificações já lidas, por id: só as novas são lidas (ler o XML de todas a cada segundo era o grosso do gasto)
     let mut parsed: HashMap<u32, Note> = HashMap::new();
+    let mut proxima_leitura = Instant::now();
     loop {
+        // Vários eventos de toast podem acordar o worker antes do temporizador. Agrupa as leituras
+        // na mesma cadência do modo rápido para não saturar o serviço de notificações do Windows.
+        if let Some(restante) = proxima_leitura.checked_duration_since(Instant::now()) {
+            std::thread::sleep(restante);
+        }
+        proxima_leitura = Instant::now() + INTERVALO_MINIMO;
         let rm = {
             let mut d = DADOS.lock().unwrap();
             let all_rm = std::mem::take(&mut d.to_remove);
@@ -306,17 +315,20 @@ fn worker() {
             }
             wnd_post(WM_NC_DATA, 0);
         }
-        // painel aberto: 1 s; toast novo na tela: 0,4 s por 3 s; fora isso, 10 s (cada leitura monta TODAS de novo)
-        let mut espera = 10000u64;
+        // Cada leitura remonta toda a lista. Sem os toasts do Windows e os banners do Mac, ainda
+        // atualiza os selos do Dock, mas consulta com menos frequência em repouso.
         let w = WND.load(Ordering::Relaxed);
-        if w != 0 && unsafe { IsWindowVisible(HWND(w as *mut c_void)).as_bool() } {
-            espera = 1000;
-        }
-        if (RAPIDO_ATE.load(Ordering::Relaxed).wrapping_sub(unsafe { GetTickCount() }) as i32) > 0 {
-            espera = 400;
-        }
+        let espera = if (RAPIDO_ATE.load(Ordering::Relaxed).wrapping_sub(unsafe { GetTickCount() }) as i32) > 0 {
+            INTERVALO_MINIMO
+        } else if w != 0 && unsafe { IsWindowVisible(HWND(w as *mut c_void)).as_bool() } {
+            Duration::from_secs(1)
+        } else if !banners_on() && !crate::central::toasts_do_windows_ligados() {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(10)
+        };
         let g = DADOS.lock().unwrap();
-        let (mut g, _) = CV.wait_timeout_while(g, std::time::Duration::from_millis(espera), |d| !d.wake).unwrap();
+        let (mut g, _) = CV.wait_timeout_while(g, espera, |d| !d.wake).unwrap();
         g.wake = false;
     }
 }
