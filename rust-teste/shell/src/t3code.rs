@@ -679,35 +679,80 @@ fn parse_plan_summary(payload: &str) -> (usize, usize, String, Vec<PlanStep>) {
     (done, total, current, steps)
 }
 
+fn unwrap_shell_command(raw: &str) -> String {
+    let mut s = raw.trim();
+    for prefix in [
+        "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\"",
+        "\"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe\"",
+        "pwsh.exe",
+        "pwsh",
+        "powershell.exe",
+        "powershell",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    for flag in ["-NoProfile", "-NonInteractive", "-Command", "-c"] {
+        if let Some(rest) = s.strip_prefix(flag) {
+            s = rest.trim();
+        }
+    }
+    s.trim_matches(|c| c == '"' || c == '\'').lines().next().unwrap_or("").trim().to_string()
+}
+
 fn turn_item_entry(kind: &str, status: &str, payload: &str) -> ActivityEntry {
     let running = status == "running" || status == "in_progress" || status == "started";
+    let title = json_object_field(payload, "title").unwrap_or_default();
     let (verb, detail) = match kind {
         "command_execution" => {
-            let cmd = json_object_field(payload, "command")
-                .map(|c| c.lines().next().unwrap_or("").trim().to_string())
-                .unwrap_or_default();
+            let cmd = json_object_field(payload, "input")
+                .or_else(|| json_object_field(payload, "command"))
+                .map(|c| unwrap_shell_command(&c))
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| title.clone());
             (if running { "Running" } else { "Ran command" }.to_string(), cmd)
         }
         "file_change" => {
-            let path = json_object_field(payload, "path")
+            let path = json_object_field(payload, "fileName")
+                .or_else(|| json_object_field(payload, "path"))
                 .or_else(|| json_object_field(payload, "filePath"))
-                .unwrap_or_default();
+                .unwrap_or_else(|| title.clone());
             let short = path.rsplit(['\\', '/']).take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/");
             (if running { "Editing" } else { "Edited" }.to_string(), short)
         }
-        "mcp_tool_call" => {
+        "file_search" => {
+            let pat = json_object_field(payload, "pattern").unwrap_or_else(|| title.clone());
+            ("Searched".to_string(), pat)
+        }
+        "web_search" => {
+            let pat = json_object_field(payload, "query").unwrap_or_else(|| title.clone());
+            ("Searched".to_string(), pat)
+        }
+        "dynamic_tool" | "mcp_tool_call" => {
             let name = json_object_field(payload, "toolName")
                 .or_else(|| json_object_field(payload, "name"))
                 .unwrap_or_else(|| "tool".into());
-            let q = json_object_field(payload, "query").or_else(|| json_object_field(payload, "path")).unwrap_or_default();
-            if name.contains("read") || name.contains("search") || name.contains("grep") {
-                ("Searched".to_string(), if q.is_empty() { name } else { q })
+            let arg = json_object_field(payload, "viewedImagePath")
+                .or_else(|| json_object_field(payload, "path"))
+                .or_else(|| json_object_field(payload, "query"))
+                .or_else(|| json_object_field(payload, "input"))
+                .unwrap_or_else(|| title.clone());
+            let short_arg = if arg.contains('\\') || arg.contains('/') {
+                arg.rsplit(['\\', '/']).take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/")
             } else {
-                (if running { "Running" } else { "Called" }.to_string(), name)
+                arg
+            };
+            if name.contains("read") || name.contains("search") || name.contains("grep") {
+                ("Searched".to_string(), if short_arg.is_empty() { name } else { short_arg })
+            } else {
+                (if running { "Running" } else { "Called" }.to_string(), if short_arg.is_empty() { name } else { format!("{name}: {short_arg}") })
             }
         }
-        "web_search" => ("Searched".to_string(), json_object_field(payload, "query").unwrap_or_else(|| "web".into())),
-        _ => (kind.replace('_', " "), String::new()),
+        "approval_request" => ("Approval".to_string(), json_object_field(payload, "prompt").unwrap_or(title)),
+        "user_input_request" => ("Question".to_string(), title),
+        _ => (kind.replace('_', " "), title),
     };
     ActivityEntry { verb, detail, running }
 }
@@ -918,7 +963,8 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
             if let Some(st) = db.prepare(
                 "SELECT COALESCE(type, ''), COALESCE(status, ''), COALESCE(payload_json, '') \
                  FROM orchestration_v2_projection_turn_items \
-                 WHERE thread_id = ?1 AND type NOT IN ('assistant_message', 'reasoning') \
+                 WHERE thread_id = ?1 \
+                   AND type IN ('command_execution', 'file_change', 'dynamic_tool', 'file_search', 'web_search', 'mcp_tool_call', 'approval_request', 'user_input_request') \
                  ORDER BY ordinal DESC LIMIT 4",
             ) {
                 let _ = st.bind_str(1, tid);
