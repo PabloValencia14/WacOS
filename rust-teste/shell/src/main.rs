@@ -57,6 +57,7 @@ mod barras;
 mod boot;
 mod brilho;
 mod cantos;
+mod cantos_tela;
 mod central;
 mod composicao;
 mod leve;

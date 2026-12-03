@@ -31,7 +31,7 @@ use crate::revelar;
 use crate::ponteiro;
 use crate::jogo;
 use crate::seletor;
-use crate::{abrir, alertas, atalhos, barras, bloqueio, missioncontrol, quicklook, widgets, atualizacao, boot, brilho, cantos, dashboard, dialogs, encaixe, espacos, genio, indice, instalados, janelas, palco, limites, menus, migrar, notarapida, pastas, progresso, siri, som, sombras, memoria, tempo};
+use crate::{abrir, alertas, atalhos, barras, bloqueio, missioncontrol, quicklook, widgets, atualizacao, boot, brilho, cantos, cantos_tela, dashboard, dialogs, encaixe, espacos, genio, indice, instalados, janelas, palco, limites, menus, migrar, notarapida, pastas, progresso, siri, som, sombras, memoria, tempo};
 use crate::{anim, apps, backdrop, central, dock, ilha, launchpad, leve, liquid, log, menubar, mesa, notificacoes, sentinela, shell, spotlight, tray, ui};
 
 const KEY_MARK: usize = 0x5348_4C4C; // teclas que nós mesmos injetamos
@@ -219,6 +219,7 @@ struct Kb {
     win_segurado: bool,
 }
 static KB: Global<Option<Kb>> = Global::new(None);
+static REINICIO_PENDENTE: AtomicBool = AtomicBool::new(false);
 fn kb() -> &'static mut Kb {
     KB.get().get_or_insert_with(Kb::default)
 }
@@ -1113,6 +1114,7 @@ fn restore() {
         return;
     }
     tray::stop();
+    cantos_tela::stop();
     menus::stop();
     dialogs::stop();
     janelas::stop();
@@ -1462,6 +1464,7 @@ fn ajustes_mudaram() {
     ensure_key_thread(SWAP_LEFT_MODS.load(Ordering::Relaxed) || MAC_SPACE_KEYS.load(Ordering::Relaxed));
     let u = ULT.get().get_or_insert_with(|| Ultimos { liquid: theme_now(), theme: theme_now(), all: "?".into(), baixo: "?".into(), ocultar: "?".into(), altura: "?".into(), logo: "?".into(), lang: idioma::current() as i32 });
     shell::load_settings();
+    cantos_tela::settings_changed();
     backdrop::reload();
     anim::REDUCE_MOTION.store(shell::setting("reduzir_movimento", "0") == "1", Ordering::Relaxed);
     ilha::reload();
@@ -1596,11 +1599,56 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     }
     let reload = reg_msg("ShellAjustesMudaram");
     if m == reg_msg("ShellReiniciar") {
-        // o Shell novo abre já (depois de compilar, é a versão nova) e espera este sair
-        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        if REINICIO_PENDENTE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            return LRESULT(0);
+        }
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                REINICIO_PENDENTE.store(false, Ordering::Release);
+                log!("reiniciar: não encontrou o executável atual ({e})");
+                return LRESULT(0);
+            }
+        };
+        // A instância nova espera este PID e o mutex; só confirmamos a saída após ela sobreviver à janela de falha inicial.
         match std::process::Command::new(&exe).arg("--depois-de").arg(GetCurrentProcessId().to_string()).current_dir(shell::dir()).spawn() {
-            Ok(_) => {}
-            Err(e) => log!("reiniciar: não abriu o Shell novo ({e})"),
+            Ok(mut child) => {
+                let janela = h.0 as isize;
+                let pronto = reg_msg("ShellReiniciarConfirmado");
+                std::thread::spawn(move || {
+                    let inicio = std::time::Instant::now();
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                REINICIO_PENDENTE.store(false, Ordering::Release);
+                                log!("reiniciar: o Shell novo terminou antes da troca (código {})", status.code().unwrap_or(-1));
+                                return;
+                            }
+                            Err(e) => {
+                                REINICIO_PENDENTE.store(false, Ordering::Release);
+                                log!("reiniciar: não foi possível verificar o Shell novo ({e})");
+                                return;
+                            }
+                            Ok(None) if inicio.elapsed() >= std::time::Duration::from_secs(2) => break,
+                            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                        }
+                    }
+                    if unsafe { PostMessageW(HWND(janela as *mut _), pronto, WPARAM(0), LPARAM(0)) }.is_err() {
+                        REINICIO_PENDENTE.store(false, Ordering::Release);
+                        log!("reiniciar: não foi possível confirmar a troca; o Shell atual continua aberto");
+                    }
+                });
+            }
+            Err(e) => {
+                REINICIO_PENDENTE.store(false, Ordering::Release);
+                log!("reiniciar: não abriu o Shell novo ({e}); mantendo o Shell atual");
+            }
+        }
+        return LRESULT(0);
+    }
+    if m == reg_msg("ShellReiniciarConfirmado") {
+        if !REINICIO_PENDENTE.load(Ordering::Acquire) {
+            return LRESULT(0);
         }
         mesa::no_explorer_on_exit();
         tray::sem_aviso_ao_sair();
@@ -1789,6 +1837,13 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     if m == reload {
         ajustes_mudaram();
         return LRESULT(0);
+    }
+    if m == cantos_tela::refresh_message() {
+        cantos_tela::handle_refresh_message();
+        return LRESULT(0);
+    }
+    if m == WM_DISPLAYCHANGE || m == WM_DPICHANGED {
+        cantos_tela::request_refresh();
     }
     let shk = WM_SHELLHOOK.load(Ordering::Relaxed);
     if shk != 0 && m == shk {
@@ -2179,6 +2234,7 @@ pub fn rodar(args: &[String]) -> i32 {
         SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_barra_windows), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         secondary_taskbars_off();
         apply_work_area();
+        cantos_tela::start();
         WM_SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::Relaxed);
         let _ = RegisterShellHookWindow(g_msg);
         let _ = RegisterHotKey(g_msg, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12.0 as u32);
