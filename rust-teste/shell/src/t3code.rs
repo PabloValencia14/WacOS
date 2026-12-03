@@ -32,18 +32,35 @@ const SQLITE_DONE: i32 = 101;
 const SQLITE_OPEN_READONLY: i32 = 0x0000_0001;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityEntry {
+    pub verb: String,
+    pub detail: String,
+    pub running: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanStep {
+    pub status: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveThread {
     pub thread_id: String,
     pub title: String,
     pub project_name: String,
     pub provider: String,
     pub run_status: String,
+    pub started_hhmm: String,
     pub elapsed: String,
+    pub branch: String,
     pub activity: String,
     pub last_action: String,
+    pub activity_feed: Vec<ActivityEntry>,
     pub plan_done: usize,
     pub plan_total: usize,
     pub current_step: String,
+    pub plan_steps: Vec<PlanStep>,
     pub subagent_count: usize,
     pub pending_requests: usize,
     pub pending_kind: String,
@@ -626,10 +643,11 @@ fn elapsed_since_iso(iso: &str) -> String {
     }
 }
 
-fn parse_plan_summary(payload: &str) -> (usize, usize, String) {
+fn parse_plan_summary(payload: &str) -> (usize, usize, String, Vec<PlanStep>) {
     let mut total = 0usize;
     let mut done = 0usize;
     let mut current = String::new();
+    let mut steps = Vec::new();
     let mut pos = 0usize;
     while let Some(idx) = payload[pos..].find("\"status\":\"") {
         let rest = &payload[pos + idx + 10..];
@@ -639,42 +657,67 @@ fn parse_plan_summary(payload: &str) -> (usize, usize, String) {
             total += 1;
             if status == "completed" {
                 done += 1;
-            } else if current.is_empty() && status == "in_progress" {
-                let win_start = (pos + idx).saturating_sub(240);
-                let win_end = (pos + idx + 240).min(payload.len());
-                let slice = &payload[win_start..win_end];
-                if let Some(step_txt) = json_object_field(slice, "step").or_else(|| json_object_field(slice, "title")) {
-                    current = step_txt;
-                }
+            }
+            let win_start = (pos + idx).saturating_sub(240);
+            let win_end = (pos + idx + 240).min(payload.len());
+            let slice = &payload[win_start..win_end];
+            let step_txt = json_object_field(slice, "step")
+                .or_else(|| json_object_field(slice, "title"))
+                .unwrap_or_default();
+            if current.is_empty() && status == "in_progress" && !step_txt.is_empty() {
+                current = step_txt.clone();
+            }
+            if !step_txt.is_empty() && steps.len() < 4 {
+                steps.push(PlanStep {
+                    status: status.to_string(),
+                    text: step_txt,
+                });
             }
         }
         pos += idx + 10 + end;
     }
-    (done, total, current)
+    (done, total, current, steps)
+}
+
+fn turn_item_entry(kind: &str, status: &str, payload: &str) -> ActivityEntry {
+    let running = status == "running" || status == "in_progress" || status == "started";
+    let (verb, detail) = match kind {
+        "command_execution" => {
+            let cmd = json_object_field(payload, "command")
+                .map(|c| c.lines().next().unwrap_or("").trim().to_string())
+                .unwrap_or_default();
+            (if running { "Running" } else { "Ran command" }.to_string(), cmd)
+        }
+        "file_change" => {
+            let path = json_object_field(payload, "path")
+                .or_else(|| json_object_field(payload, "filePath"))
+                .unwrap_or_default();
+            let short = path.rsplit(['\\', '/']).take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/");
+            (if running { "Editing" } else { "Edited" }.to_string(), short)
+        }
+        "mcp_tool_call" => {
+            let name = json_object_field(payload, "toolName")
+                .or_else(|| json_object_field(payload, "name"))
+                .unwrap_or_else(|| "tool".into());
+            let q = json_object_field(payload, "query").or_else(|| json_object_field(payload, "path")).unwrap_or_default();
+            if name.contains("read") || name.contains("search") || name.contains("grep") {
+                ("Searched".to_string(), if q.is_empty() { name } else { q })
+            } else {
+                (if running { "Running" } else { "Called" }.to_string(), name)
+            }
+        }
+        "web_search" => ("Searched".to_string(), json_object_field(payload, "query").unwrap_or_else(|| "web".into())),
+        _ => (kind.replace('_', " "), String::new()),
+    };
+    ActivityEntry { verb, detail, running }
 }
 
 fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
-    let label = match kind {
-        "command_execution" => json_object_field(payload, "command")
-            .map(|c| format!("$ {}", c.lines().next().unwrap_or("").trim()))
-            .unwrap_or_else(|| "Running command".into()),
-        "file_change" => json_object_field(payload, "path")
-            .or_else(|| json_object_field(payload, "filePath"))
-            .map(|p| {
-                let name = p.rsplit(['\\', '/']).next().unwrap_or(&p);
-                format!("Editing {name}")
-            })
-            .unwrap_or_else(|| "Editing file".into()),
-        "mcp_tool_call" => json_object_field(payload, "toolName")
-            .or_else(|| json_object_field(payload, "name"))
-            .unwrap_or_else(|| "Tool call".into()),
-        "web_search" => "Searching web".into(),
-        _ => kind.replace('_', " "),
-    };
-    if status == "running" {
-        label
+    let e = turn_item_entry(kind, status, payload);
+    if e.detail.is_empty() {
+        e.verb
     } else {
-        label
+        format!("{} {}", e.verb, e.detail)
     }
 }
 
@@ -698,12 +741,16 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
                     project_name: project.to_string(),
                     provider: String::new(),
                     run_status: String::new(),
+                    started_hhmm: String::new(),
                     elapsed: String::new(),
+                    branch: String::new(),
                     activity: String::new(),
                     last_action: String::new(),
+                    activity_feed: Vec::new(),
                     plan_done: 0,
                     plan_total: 0,
                     current_step: String::new(),
+                    plan_steps: Vec::new(),
                     subagent_count: 0,
                     pending_requests: 0,
                     pending_kind: String::new(),
@@ -760,6 +807,12 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
                 }
                 if t.elapsed.is_empty() && !req_at.is_empty() {
                     t.elapsed = elapsed_since_iso(&req_at);
+                    if req_at.len() >= 16 {
+                        t.started_hhmm = req_at[11..16].to_string();
+                    }
+                }
+                if t.branch.is_empty() {
+                    t.branch = json_object_field(&payload, "branch").unwrap_or_default();
                 }
                 if t.model.is_empty() {
                     t.model = json_model_from_run(&payload);
@@ -855,22 +908,32 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
             ) {
                 let _ = st.bind_str(1, tid);
                 if st.step_row() {
-                    let (done, total, cur) = parse_plan_summary(&st.col_str(0));
+                    let (done, total, cur, steps) = parse_plan_summary(&st.col_str(0));
                     t.plan_done = done;
                     t.plan_total = total;
                     t.current_step = cur;
+                    t.plan_steps = steps;
                 }
             }
             if let Some(st) = db.prepare(
                 "SELECT COALESCE(type, ''), COALESCE(status, ''), COALESCE(payload_json, '') \
                  FROM orchestration_v2_projection_turn_items \
                  WHERE thread_id = ?1 AND type NOT IN ('assistant_message', 'reasoning') \
-                 ORDER BY ordinal DESC LIMIT 1",
+                 ORDER BY ordinal DESC LIMIT 4",
             ) {
                 let _ = st.bind_str(1, tid);
-                if st.step_row() {
-                    t.last_action = format_turn_item_action(&st.col_str(0), &st.col_str(1), &st.col_str(2));
+                let mut feed = Vec::new();
+                while st.step_row() {
+                    let k = st.col_str(0);
+                    let s_ = st.col_str(1);
+                    let p = st.col_str(2);
+                    if t.last_action.is_empty() {
+                        t.last_action = format_turn_item_action(&k, &s_, &p);
+                    }
+                    feed.push(turn_item_entry(&k, &s_, &p));
                 }
+                feed.reverse();
+                t.activity_feed = feed;
             }
         }
     }

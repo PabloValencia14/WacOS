@@ -524,6 +524,7 @@ struct S {
     theme: Theme,
     ola_tentativas: i32,
     t3: t3code::Snapshot,
+    t3_sel: usize,
     flow: flow::Snapshot,
     flow_signal_energy: f64,
     flow_signal_phase: f64,
@@ -627,6 +628,7 @@ fn s() -> &'static mut S {
         theme: Theme::Sequoia,
         ola_tentativas: 0,
         t3: t3code::Snapshot::default(),
+        t3_sel: 0,
         flow: flow::Snapshot::default(),
         flow_signal_energy: 0.0,
         flow_signal_phase: 0.0,
@@ -3864,30 +3866,8 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
     let st = s();
     let f = fonts();
     let (l, r) = (ca.left, ca.right);
-    let hdr = rf(l, ca.top, r, ca.top + 46.0);
-    cartao(dc, br, hdr, 14.0, false);
-    quadradinho(dc, br, rf(hdr.left + 10.0, hdr.top + 9.0, hdr.left + 38.0, hdr.top + 37.0), SECAO_COR[18], "bolt.fill");
-    text(dc, br, "T3 Code", &fonte_painel(16.0, DWRITE_FONT_WEIGHT_BOLD), rf(hdr.left + 48.0, hdr.top + 5.0, hdr.right - 130.0, hdr.top + 25.0), WHITE);
-    let sub = if !st.t3.server_alive {
-        tr_pick("Servidor do T3 Code offline", "T3 Code server offline")
-    } else if !t3_active() {
-        tr_pick("Conectado · nenhuma execução ativa", "Connected · no active runs")
-    } else {
-        format!(
-            "{} {} · {} {}",
-            st.t3.threads.len().max(st.t3.active_runs),
-            tr_pick("ativos", "active"),
-            st.t3.pending_requests,
-            tr_pick("pendentes", "pending")
-        )
-    };
-    text(dc, br, &sub, &f.small, rf(hdr.left + 48.0, hdr.top + 24.0, hdr.right - 130.0, hdr.top + 40.0), if st.t3.pending_requests > 0 { ORANGE } else { GRAY });
-    let btn = rf(hdr.right - 122.0, hdr.top + 10.0, hdr.right - 10.0, hdr.top + 36.0);
-    chip(dc, br, btn, 13.0, if hover(HitId::T3Focus, -1) { 1.0 } else { 0.0 });
-    text(dc, br, &tr_pick("Abrir T3 Code", "Open T3 Code"), &f.small_c, btn, WHITE);
-    add_hit(HitId::T3Focus, btn, -1);
+    let mut y = ca.top + 2.0;
 
-    let mut y = hdr.bottom + 10.0;
     if st.t3.threads.is_empty() {
         let box_ = rf(l, y, r, ca.bottom);
         cartao(dc, br, box_, 14.0, false);
@@ -3896,8 +3876,8 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
             dc,
             br,
             &tr_pick(
-                if st.t3.server_alive { "Nenhuma conversa ativa no momento" } else { "Inicie o T3 Code para acompanhar as execuções aqui" },
-                if st.t3.server_alive { "No active threads right now" } else { "Launch T3 Code to monitor live runs here" },
+                if st.t3.server_alive { "Nenhuma conversa ativa no momento" } else { "Inicie o T3 Code para acompanhar os agentes aqui" },
+                if st.t3.server_alive { "No active agents right now" } else { "Launch T3 Code to monitor active agents here" },
             ),
             &f.sub_c,
             rf(l + 20.0, (y + ca.bottom) / 2.0 + 4.0, r - 20.0, (y + ca.bottom) / 2.0 + 24.0),
@@ -3906,61 +3886,150 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
         return;
     }
 
-    let row_h = 58.0;
-    for (i, th) in st.t3.threads.iter().enumerate() {
-        if y + row_h > ca.bottom {
-            break;
-        }
-        let card = rf(l, y, r, y + row_h);
-        let q = hover(HitId::T3Thread, i as i32);
-        cartao(dc, br, card, 12.0, q);
-        let (badge, bc) = t3_status_label(th);
-        let dot = pt(card.left + 16.0, card.top + 16.0);
-        br.SetColor(&tinta(&col(bc.r, bc.g, bc.b, 0.25 * t3_pulse())));
-        dc.FillEllipse(&ell(dot, 6.5, 6.5), br);
-        br.SetColor(&tinta(&bc));
-        dc.FillEllipse(&ell(dot, 3.4, 3.4), br);
+    // 1. ThreadCardDeck (si hay varios hilos activos, tarjetas horizontales seleccionables estilo T3Notch)
+    if st.t3.threads.len() > 1 {
+        let cols = st.t3.threads.len().min(3);
+        let gap = 8.0;
+        let cw = ((r - l) - gap * (cols as f32 - 1.0)) / cols as f32;
+        let ch = 64.0;
+        let sel = st.t3_sel.min(st.t3.threads.len() - 1);
+        for (i, th) in st.t3.threads.iter().take(cols).enumerate() {
+            let x0 = l + i as f32 * (cw + gap);
+            let card = rf(x0, y, x0 + cw, y + ch);
+            let is_sel = i == sel;
+            let q = hover(HitId::T3Thread, 100 + i as i32);
+            let (badge, bc) = t3_status_label(th);
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if is_sel { 0.14 } else if q { 0.09 } else { 0.05 })));
+            dc.FillRoundedRectangle(&comum::rr(card, 11.0, 11.0), br);
+            let stroke = if th.pending_requests > 0 {
+                col(ORANGE.r, ORANGE.g, ORANGE.b, if is_sel { 0.95 } else { 0.45 })
+            } else {
+                col(1.0, 1.0, 1.0, if is_sel { 0.45 } else { 0.08 })
+            };
+            br.SetColor(&tinta(&stroke));
+            dc.DrawRoundedRectangle(&comum::rr(rf(card.left + 0.5, card.top + 0.5, card.right - 0.5, card.bottom - 0.5), 11.0, 11.0), br, if is_sel { 1.4 } else { 0.9 }, None);
 
-        let pill_txt = if !th.elapsed.is_empty() {
-            format!("{badge} · {}", th.elapsed)
-        } else {
-            badge.clone()
-        };
-        let pill_w = (largura_texto(&pill_txt, &f.small_c) + 18.0).clamp(84.0, 148.0);
-        let pill = rf(card.right - pill_w - 10.0, card.top + 8.0, card.right - 10.0, card.top + 28.0);
-        br.SetColor(&tinta(&col(bc.r, bc.g, bc.b, 0.18)));
-        dc.FillRoundedRectangle(&comum::rr(pill, 10.0, 10.0), br);
-        text(dc, br, &pill_txt, &f.small_c, pill, bc);
+            let top_lbl = if !th.model.is_empty() { th.model.as_str() } else { th.project_name.as_str() };
+            text(dc, br, top_lbl, &fonte_painel(9.5, DWRITE_FONT_WEIGHT_MEDIUM), rf(card.left + 9.0, card.top + 6.0, card.right - 9.0, card.top + 19.0), col(1.0, 1.0, 1.0, 0.58));
+            text(dc, br, &th.title, &fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(card.left + 9.0, card.top + 20.0, card.right - 9.0, card.top + 43.0), if is_sel { WHITE } else { col(1.0, 1.0, 1.0, 0.82) });
+            br.SetColor(&tinta(&bc));
+            dc.FillEllipse(&ell(pt(card.left + 12.0, card.bottom - 11.0), 2.6, 2.6), br);
+            let foot = if !th.elapsed.is_empty() { format!("{badge} · {}", th.elapsed) } else { badge };
+            text(dc, br, &foot, &fonte_painel(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(card.left + 19.0, card.bottom - 18.0, card.right - 8.0, card.bottom - 4.0), bc);
+            add_hit(HitId::T3Thread, card, 100 + i as i32);
+        }
+        y += ch + 8.0;
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08)));
+        dc.FillRectangle(&rf(l, y, r, y + 1.0), br);
+        y += 8.0;
+    }
 
-        text(dc, br, &th.title, &f.title, rf(card.left + 30.0, card.top + 7.0, pill.left - 8.0, card.top + 25.0), WHITE);
-        let mut parts = Vec::new();
-        if !th.project_name.is_empty() {
-            parts.push(th.project_name.clone());
+    // 2. Detalle del agente enfocado (HeaderRow + MachineRow + ActivityFeed + TaskListView)
+    let sel = st.t3_sel.min(st.t3.threads.len() - 1);
+    let th = &st.t3.threads[sel];
+    let (badge, bc) = t3_status_label(th);
+
+    // HeaderRow: PROYECTO arriba, Título grande abajo, píldora de estado + Open a la derecha
+    let btn = rf(r - 58.0, y + 4.0, r, y + 26.0);
+    let pill_w = (largura_texto(&badge, &f.small_c) + 18.0).clamp(68.0, 122.0);
+    let pill = rf(btn.left - 8.0 - pill_w, y + 4.0, btn.left - 8.0, y + 26.0);
+    br.SetColor(&tinta(&col(bc.r, bc.g, bc.b, 0.18)));
+    dc.FillRoundedRectangle(&comum::rr(pill, 11.0, 11.0), br);
+    text(dc, br, &badge, &f.small_c, pill, bc);
+    chip(dc, br, btn, 11.0, if hover(HitId::T3Focus, -1) { 1.0 } else { 0.0 });
+    text(dc, br, &tr_pick("Abrir", "Open"), &f.small_c, btn, WHITE);
+    add_hit(HitId::T3Focus, btn, -1);
+
+    let proj = if th.project_name.is_empty() { "T3 CODE".to_string() } else { th.project_name.to_uppercase() };
+    text(dc, br, &proj, &fonte_painel(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, pill.left - 8.0, y + 13.0), col(1.0, 1.0, 1.0, 0.42));
+    text(dc, br, &th.title, &fonte_painel(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y + 13.0, pill.left - 8.0, y + 34.0), WHITE);
+    y += 38.0;
+
+    // MachineRow: proveedor / modelo | tiempo desde inicio | rama
+    let mut row1 = Vec::new();
+    if !th.model.is_empty() {
+        row1.push(th.model.clone());
+    } else if !th.provider.is_empty() {
+        row1.push(th.provider.clone());
+    }
+    if !th.provider.is_empty() && !th.model.is_empty() {
+        row1.push(th.provider.clone());
+    }
+    row1.push("Windows".into());
+    text(dc, br, &row1.join("  |  "), &fonte_painel(10.0, DWRITE_FONT_WEIGHT_MEDIUM), rf(l, y, r, y + 15.0), col(1.0, 1.0, 1.0, 0.72));
+    y += 16.0;
+
+    let mut row2 = Vec::new();
+    if !th.started_hhmm.is_empty() && !th.elapsed.is_empty() {
+        row2.push(format!("{} {} · {}", tr_pick("Ativo desde", "Working since"), th.started_hhmm, th.elapsed));
+    } else if !th.elapsed.is_empty() {
+        row2.push(th.elapsed.clone());
+    }
+    if !th.branch.is_empty() {
+        row2.push(th.branch.clone());
+    }
+    if !row2.is_empty() {
+        text(dc, br, &row2.join("  |  "), &fonte_painel(10.0, DWRITE_FONT_WEIGHT_NORMAL), rf(l, y, r, y + 15.0), GRAY);
+        y += 18.0;
+    } else {
+        y += 4.0;
+    }
+
+    // ActivityFeed
+    if !th.activity_feed.is_empty() && ca.bottom - y >= 36.0 {
+        text(dc, br, &tr_pick("Atividade", "Activity"), &fonte_painel(9.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, r, y + 14.0), col(1.0, 1.0, 1.0, 0.42));
+        y += 16.0;
+        let mono = ui::format_face("Consolas", 10.5, DWRITE_FONT_WEIGHT_NORMAL);
+        for e in th.activity_feed.iter().take(4) {
+            if y + 16.0 > ca.bottom {
+                break;
+            }
+            let verb_c = if e.running { col(0.22, 0.78, 0.98, 1.0) } else { col(1.0, 1.0, 1.0, 0.58) };
+            let det_c = if e.running { WHITE } else { col(1.0, 1.0, 1.0, 0.65) };
+            text(dc, br, &e.verb, &fonte_painel(10.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l + 4.0, y, l + 94.0, y + 15.0), verb_c);
+            text(dc, br, &e.detail, &mono, rf(l + 98.0, y, r, y + 15.0), det_c);
+            y += 16.0;
         }
-        if !th.provider.is_empty() && !th.model.is_empty() {
-            parts.push(format!("{} / {}", th.provider, th.model));
-        } else if !th.model.is_empty() {
-            parts.push(th.model.clone());
-        }
-        if th.plan_total > 0 {
-            parts.push(format!("{}/{}", th.plan_done, th.plan_total));
-        }
-        let meta = if parts.is_empty() { "T3 Code".to_string() } else { parts.join(" · ") };
-        text(dc, br, &meta, &f.small, rf(card.left + 30.0, card.top + 24.0, card.right - 12.0, card.top + 39.0), GRAY);
-        let live_detail = if !th.current_step.is_empty() {
-            th.current_step.as_str()
-        } else if !th.last_action.is_empty() {
-            th.last_action.as_str()
-        } else if !th.activity.is_empty() {
-            th.activity.as_str()
+        y += 4.0;
+    }
+
+    // TaskListView (plan)
+    if !th.plan_steps.is_empty() && ca.bottom - y >= 34.0 {
+        let tasks_hdr = if th.plan_total > 0 {
+            format!("{} ({}/{})", tr_pick("Tarefas", "Tasks"), th.plan_done, th.plan_total)
         } else {
-            ""
+            tr_pick("Tarefas", "Tasks")
         };
-        if !live_detail.is_empty() {
-            text(dc, br, live_detail, &f.small, rf(card.left + 30.0, card.top + 39.0, card.right - 12.0, card.bottom - 4.0), clarear(bc, 0.35));
+        text(dc, br, &tasks_hdr, &fonte_painel(9.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, r, y + 14.0), col(1.0, 1.0, 1.0, 0.42));
+        y += 16.0;
+        for step in th.plan_steps.iter().take(4) {
+            if y + 16.0 > ca.bottom {
+                break;
+            }
+            let cy_s = y + 7.5;
+            let dot = pt(l + 8.0, cy_s);
+            let done = step.status == "completed";
+            let in_prog = step.status == "in_progress";
+            if done {
+                br.SetColor(&tinta(&hexcor(0x22c55e, 1.0)));
+                dc.FillEllipse(&ell(dot, 4.5, 4.5), br);
+            } else if in_prog {
+                br.SetColor(&tinta(&col(0.22, 0.78, 0.98, 1.0)));
+                dc.DrawEllipse(&ell(dot, 4.2, 4.2), br, 1.4, None);
+            } else {
+                br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.28)));
+                dc.DrawEllipse(&ell(dot, 4.0, 4.0), br, 1.0, None);
+            }
+            text(
+                dc,
+                br,
+                &step.text,
+                &fonte_painel(10.5, DWRITE_FONT_WEIGHT_NORMAL),
+                rf(l + 20.0, y, r, y + 15.0),
+                if done { col(1.0, 1.0, 1.0, 0.42) } else { WHITE },
+            );
+            y += 16.0;
         }
-        add_hit(HitId::T3Thread, card, i as i32);
-        y += row_h + 7.0;
     }
 }
 unsafe fn draw_t3_inicio_card(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
@@ -7906,6 +7975,15 @@ fn click_hit(h: Hit, p: Ponto) {
         }
         HitId::IaItem if st.tab == TAB_IA && ia().sub == SUB_MEMORIA => px_mem_clica(h.arg),
         HitId::IaItem => ia_item(h.arg.max(0) as usize, false),
+        HitId::T3Thread if h.arg >= 100 => {
+            let idx = (h.arg - 100) as usize;
+            if s().t3_sel == idx {
+                close();
+                t3code::focus_app();
+            } else {
+                s().t3_sel = idx;
+            }
+        }
         HitId::T3Thread | HitId::T3Focus => {
             close();
             t3code::focus_app();
