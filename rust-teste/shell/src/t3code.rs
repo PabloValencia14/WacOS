@@ -86,6 +86,23 @@ pub struct T3Notice {
     pub thread_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptOption {
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPrompt {
+    pub request_id: String,
+    pub thread_id: String,
+    pub kind: String,
+    pub header: String,
+    pub question: String,
+    pub question_id: String,
+    pub options: Vec<PromptOption>,
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub server_alive: bool,
@@ -93,6 +110,7 @@ pub struct Snapshot {
     pub running_subagents: usize,
     pub pending_requests: usize,
     pub threads: Vec<ActiveThread>,
+    pub pending_prompts: Vec<PendingPrompt>,
 }
 
 struct Shared {
@@ -895,10 +913,64 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
         }
     }
 
+fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payload: &str) -> PendingPrompt {
+    let is_input = kind.contains("input") || payload.contains("\"questions\"");
+    if !is_input {
+        let req_kind = json_object_field(payload, "requestKind").unwrap_or_else(|| kind.to_string());
+        let detail = json_object_field(payload, "prompt")
+            .or_else(|| json_object_field(payload, "command"))
+            .or_else(|| json_object_field(payload, "input"))
+            .or_else(|| json_object_field(payload, "detail"))
+            .or_else(|| json_object_field(payload, "title"))
+            .unwrap_or_default();
+        return PendingPrompt {
+            request_id: request_id.to_string(),
+            thread_id: thread_id.to_string(),
+            kind: "approval".into(),
+            header: format!("Approval · {req_kind}"),
+            question: detail,
+            question_id: String::new(),
+            options: Vec::new(),
+        };
+    }
+    let q_slice = payload
+        .find("\"questions\"")
+        .map(|i| &payload[i..])
+        .unwrap_or(payload);
+    let qid = json_object_field(q_slice, "id").unwrap_or_else(|| "q1".into());
+    let header = json_object_field(q_slice, "header").unwrap_or_else(|| "Question".into());
+    let question = json_object_field(q_slice, "question")
+        .or_else(|| json_object_field(payload, "prompt"))
+        .unwrap_or_else(|| header.clone());
+    let mut options = Vec::new();
+    if let Some(oi) = q_slice.find("\"options\"") {
+        let mut rest = &q_slice[oi..];
+        while let Some(li) = rest.find("\"label\":\"") {
+            let sub = &rest[li..];
+            let label = json_object_field(sub, "label").unwrap_or_default();
+            let desc = json_object_field(sub, "description").unwrap_or_default();
+            if !label.is_empty() && options.len() < 5 {
+                options.push(PromptOption { label, description: desc });
+            }
+            rest = &sub[9..];
+        }
+    }
+    PendingPrompt {
+        request_id: request_id.to_string(),
+        thread_id: thread_id.to_string(),
+        kind: "userInput".into(),
+        header,
+        question,
+        question_id: qid,
+        options,
+    }
+}
+
     // 3. Aprovações / perguntas pendentes
     let mut pending_requests = 0usize;
+    let mut pending_prompts: Vec<PendingPrompt> = Vec::new();
     if let Some(st) = db.prepare(
-        "SELECT q.thread_id, q.kind, COALESCE(t.title, ''), COALESCE(p.title, '') \
+        "SELECT q.thread_id, q.kind, COALESCE(t.title, ''), COALESCE(p.title, ''), q.runtime_request_id, COALESCE(q.payload_json, '') \
          FROM orchestration_v2_projection_runtime_requests q \
          LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = q.thread_id \
          LEFT JOIN projection_projects p ON p.project_id = t.project_id \
@@ -910,10 +982,15 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
             let kind = st.col_str(1);
             let title = st.col_str(2);
             let project = st.col_str(3);
+            let req_id = st.col_str(4);
+            let payload = st.col_str(5);
             if tid.is_empty() {
                 continue;
             }
             pending_requests += 1;
+            if !req_id.is_empty() {
+                pending_prompts.push(parse_prompt_from_request(&req_id, &tid, &kind, &payload));
+            }
             ensure_thread(&mut threads_map, &mut order, &tid, &title, &project);
             if let Some(t) = threads_map.get_mut(&tid) {
                 t.pending_requests += 1;
@@ -1090,6 +1167,7 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
             running_subagents,
             pending_requests,
             threads,
+            pending_prompts,
         },
         notices,
     )
@@ -1338,6 +1416,102 @@ fn find_t3_exe() -> Option<String> {
     }
     candidates.sort();
     candidates.into_iter().next()
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn runtime_endpoint() -> (String, u16) {
+    let Some(home) = std::env::var_os("USERPROFILE") else {
+        return ("127.0.0.1".into(), 3773);
+    };
+    let dir = PathBuf::from(home).join(".t3").join("userdata");
+    let Ok(raw) = std::fs::read_to_string(dir.join("server-runtime.json")) else {
+        return ("127.0.0.1".into(), 3773);
+    };
+    let host = json_object_field(&raw, "host").unwrap_or_else(|| "127.0.0.1".into());
+    let port = raw
+        .find("\"port\":")
+        .and_then(|i| {
+            let s = raw[i + 7..].trim_start();
+            let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+            s[..end].parse::<u16>().ok()
+        })
+        .unwrap_or(3773);
+    (host, port)
+}
+
+fn dispatch_command(body: String) {
+    use std::os::windows::process::CommandExt;
+    std::thread::spawn(move || {
+        let (host, port) = runtime_endpoint();
+        let url = format!("http://{host}:{port}/api/orchestration/dispatch");
+        let token = std::process::Command::new("cmd")
+            .args(["/C", "t3", "auth", "session", "issue", "--token-only"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let mut cmd = std::process::Command::new(format!("{sys}\\System32\\curl.exe"));
+        cmd.args(["-s", "-X", "POST", "-H", "Content-Type: application/json"]);
+        let auth_hdr;
+        if !token.is_empty() {
+            auth_hdr = format!("Authorization: Bearer {token}");
+            cmd.args(["-H", &auth_hdr]);
+        }
+        cmd.args(["-d", &body, &url]).creation_flags(0x0800_0000);
+        let _ = cmd.output();
+    });
+}
+
+fn now_iso_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("2026-12-03T{:02}:{:02}:{:02}.000Z", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
+}
+
+pub fn respond_approval(thread_id: &str, request_id: &str, decision: &str) {
+    let cmd_id = format!("wacos-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let body = format!(
+        "{{\"type\":\"thread.approval.respond\",\"commandId\":\"{}\",\"threadId\":\"{}\",\"requestId\":\"{}\",\"decision\":\"{}\",\"createdAt\":\"{}\"}}",
+        json_escape(&cmd_id),
+        json_escape(thread_id),
+        json_escape(request_id),
+        json_escape(decision),
+        now_iso_utc()
+    );
+    dispatch_command(body);
+}
+
+pub fn respond_user_input(thread_id: &str, request_id: &str, question_id: &str, answer: &str) {
+    let cmd_id = format!("wacos-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let body = format!(
+        "{{\"type\":\"thread.user-input.respond\",\"commandId\":\"{}\",\"threadId\":\"{}\",\"requestId\":\"{}\",\"answers\":{{\"{}\":\"{}\"}},\"createdAt\":\"{}\"}}",
+        json_escape(&cmd_id),
+        json_escape(thread_id),
+        json_escape(request_id),
+        json_escape(question_id),
+        json_escape(answer),
+        now_iso_utc()
+    );
+    dispatch_command(body);
 }
 
 pub fn focus_app() {
