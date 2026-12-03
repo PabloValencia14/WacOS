@@ -581,6 +581,9 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
                          title: &str,
                          project: &str| {
         if !map.contains_key(tid) {
+            if tid.starts_with("thread:delegated-task:") {
+                return;
+            }
             ord.push(tid.to_string());
             map.insert(
                 tid.to_string(),
@@ -617,6 +620,7 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
          LEFT JOIN projection_projects p ON p.project_id = t.project_id \
          WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting') \
            AND t.deleted_at IS NULL \
+           AND r.thread_id NOT LIKE 'thread:delegated-task:%' \
          ORDER BY r.requested_at DESC",
     ) {
         while st.step_row() {
@@ -738,6 +742,7 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
              FROM orchestration_v2_projection_threads t \
              LEFT JOIN projection_projects p ON p.project_id = t.project_id \
              WHERE t.deleted_at IS NULL AND t.archived_at IS NULL \
+               AND t.thread_id NOT LIKE 'thread:delegated-task:%' \
              ORDER BY t.updated_at DESC LIMIT 6",
         ) {
             while st.step_row() && threads.len() < 4 {
