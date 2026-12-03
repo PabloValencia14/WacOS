@@ -183,6 +183,7 @@ enum Mode {
     Open,
     Ia,
     FlowLive,
+    T3Prompt,
 }
 const TAB_HOME: usize = 0;
 const TAB_TIMER: usize = 1;
@@ -395,6 +396,11 @@ enum HitId {
     T3Wing,
     T3Thread,
     T3Focus,
+    T3PromptOpt,
+    T3PromptApprove,
+    T3PromptInput,
+    T3PromptSend,
+    T3PromptClose,
     SimpItem,
     FlowWing,
     FlowItem,
@@ -525,6 +531,9 @@ struct S {
     ola_tentativas: i32,
     t3: t3code::Snapshot,
     t3_sel: usize,
+    t3_reply: String,
+    t3_reply_focus: bool,
+    t3_prompt_hidden: String,
     flow: flow::Snapshot,
     flow_signal_energy: f64,
     flow_signal_phase: f64,
@@ -629,6 +638,9 @@ fn s() -> &'static mut S {
         ola_tentativas: 0,
         t3: t3code::Snapshot::default(),
         t3_sel: 0,
+        t3_reply: String::new(),
+        t3_reply_focus: false,
+        t3_prompt_hidden: String::new(),
         flow: flow::Snapshot::default(),
         flow_signal_energy: 0.0,
         flow_signal_phase: 0.0,
@@ -1635,6 +1647,62 @@ fn top_off() -> f32 {
     }
 }
 const K_TOPO: u64 = 0xA100_0000_0000_0040;
+fn t3_active_prompt() -> Option<t3code::PendingPrompt> {
+    let st = s();
+    st.t3
+        .pending_prompts
+        .iter()
+        .find(|p| p.request_id != st.t3_prompt_hidden)
+        .cloned()
+}
+fn t3_measure_h(t: &str, tf: &IDWriteTextFormat, max_w: f32) -> f32 {
+    if t.trim().is_empty() {
+        return 0.0;
+    }
+    unsafe {
+        let Ok(tl) = ui::dw().CreateTextLayout(&w(t), tf, max_w.max(60.0), 400.0) else {
+            return 18.0;
+        };
+        let mut tm = DWRITE_TEXT_METRICS::default();
+        if tl.GetMetrics(&mut tm).is_ok() {
+            tm.height.ceil()
+        } else {
+            18.0
+        }
+    }
+}
+fn t3_prompt_body_h(p: &t3code::PendingPrompt) -> f32 {
+    let tf = fonte_painel(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    let _ = unsafe { tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP) };
+    let q_h = t3_measure_h(&p.question, &tf, 366.0).clamp(18.0, 130.0);
+    let mut h = 24.0 + q_h + 14.0;
+    if p.kind == "approval" {
+        h += 42.0;
+    } else {
+        for opt in p.options.iter().take(4) {
+            h += if opt.description.is_empty() { 30.0 } else { 42.0 };
+        }
+        h += 42.0; // campo de respuesta + Enviar
+    }
+    h + 12.0
+}
+fn t3_reply_focus_set(on: bool) {
+    let st = s();
+    if st.t3_reply_focus == on {
+        return;
+    }
+    st.t3_reply_focus = on;
+    unsafe {
+        let ex = GetWindowLongPtrW(st.wnd, GWL_EXSTYLE);
+        if on {
+            SetWindowLongPtrW(st.wnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
+            let _ = SetForegroundWindow(st.wnd);
+            let _ = SetFocus(st.wnd);
+        } else {
+            SetWindowLongPtrW(st.wnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
+        }
+    }
+}
 fn t3_active() -> bool {
     let t3 = &s().t3;
     t3.server_alive && (t3.active_runs > 0 || t3.running_subagents > 0 || t3.pending_requests > 0)
@@ -1659,6 +1727,8 @@ fn want() -> Mode {
         Mode::Hidden
     } else if st.flow.live.state != flow::LiveState::Idle && !st.open_on {
         Mode::FlowLive
+    } else if !st.open_on && t3_active_prompt().is_some() {
+        Mode::T3Prompt
     } else if st.peek_on {
         Mode::Peek
     } else if st.hud_on {
@@ -1706,6 +1776,16 @@ fn size_of(m: Mode) -> Size {
             sz(pw + 38.0, st.bar_pt + ph, 19.0, 24.0)
         };
     }
+    if m == Mode::T3Prompt {
+        let body_h = t3_active_prompt().map(|p| t3_prompt_body_h(&p)).unwrap_or(110.0);
+        return if !notch() {
+            sz(410.0, 30.0 + body_h, 22.0, 22.0)
+        } else if liquid::leopard() {
+            sz(410.0, st.bar_pt + body_h, 0.0, 12.0)
+        } else {
+            sz(410.0 + 24.0, st.bar_pt + body_h, 12.0, 22.0)
+        };
+    }
     if m == Mode::FlowLive {
         let has_prev = !st.flow.live.preview.trim().is_empty();
         let body_h = if has_prev { 86.0 } else { 52.0 };
@@ -1738,7 +1818,7 @@ fn size_of(m: Mode) -> Size {
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
                 Mode::Open => sz(OPEN_W, h + BODY_H + letra_h(), 0.0, 10.0),
-                Mode::Hidden | Mode::Ia | Mode::FlowLive => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
+                Mode::Hidden | Mode::Ia | Mode::FlowLive | Mode::T3Prompt => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
             };
         }
         return match m {
@@ -1748,7 +1828,7 @@ fn size_of(m: Mode) -> Size {
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
             Mode::Open => sz(OPEN_W + 38.0, h + BODY_H + letra_h(), 19.0, if visual_ilha() == 0 { 16.0 } else { 24.0 }), // com as orelhas
-            Mode::Hidden | Mode::Ia | Mode::FlowLive => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
+            Mode::Hidden | Mode::Ia | Mode::FlowLive | Mode::T3Prompt => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
         };
     }
     match m {
@@ -1769,7 +1849,7 @@ fn size_of(m: Mode) -> Size {
             };
             sz(OPEN_W, 28.0 + BODY_H + letra_h(), r, r)
         }
-        Mode::Hidden | Mode::Ia | Mode::FlowLive => sz(90.0, 14.0, 7.0, 7.0),
+        Mode::Hidden | Mode::Ia | Mode::FlowLive | Mode::T3Prompt => sz(90.0, 14.0, 7.0, 7.0),
     }
 }
 fn update_timers() {
@@ -1892,8 +1972,8 @@ fn update() {
     }
     let now = anim::now();
     if m != st.mode {
-        let big = matches!(m, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive);
-        let was_big = matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive);
+        let big = matches!(m, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt);
+        let was_big = matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt);
         st.spring_kind = if big {
             1
         } else if was_big {
@@ -3797,6 +3877,174 @@ unsafe fn draw_flow_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c
         y += row_h + 6.0;
     }
 }
+unsafe fn draw_provider_logo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, provider: &str, model: &str) {
+    let p = provider.to_ascii_lowercase();
+    let m = model.to_ascii_lowercase();
+    let cx = (r.left + r.right) / 2.0;
+    let cy = (r.top + r.bottom) / 2.0;
+    let rad = ((r.right - r.left).min(r.bottom - r.top)) * 0.44;
+    if p.contains("codex") || p.contains("openai") || m.starts_with("gpt") {
+        // Anillo hexagonal de 6 segmentos estilo OpenAI/Codex
+        br.SetColor(&tinta(&WHITE));
+        let sw = (rad * 0.24).max(1.1);
+        for i in 0..6 {
+            let a0 = (i as f32) * std::f32::consts::FRAC_PI_3;
+            let a1 = a0 + std::f32::consts::FRAC_PI_3 * 0.72;
+            let x0 = cx + rad * 0.42 * a0.cos() + rad * 0.55 * (a0 + 0.5).cos();
+            let y0 = cy + rad * 0.42 * a0.sin() + rad * 0.55 * (a0 + 0.5).sin();
+            let x1 = cx + rad * 0.42 * a1.cos() + rad * 0.55 * (a1 - 0.5).cos();
+            let y1 = cy + rad * 0.42 * a1.sin() + rad * 0.55 * (a1 - 0.5).sin();
+            dc.DrawLine(pt(x0, y0), pt(x1, y1), br, sw, None);
+        }
+        dc.DrawEllipse(&ell(pt(cx, cy), rad * 0.36, rad * 0.36), br, sw * 0.85, None);
+        return;
+    }
+    if p.contains("claude") || p.contains("anthropic") || m.contains("claude") {
+        // Estrella radial Claude (#D97757)
+        br.SetColor(&tinta(&hexcor(0xd97757, 1.0)));
+        let sw = (rad * 0.24).max(1.1);
+        for i in 0..8 {
+            let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+            dc.DrawLine(
+                pt(cx + rad * 0.18 * a.cos(), cy + rad * 0.18 * a.sin()),
+                pt(cx + rad * 0.95 * a.cos(), cy + rad * 0.95 * a.sin()),
+                br,
+                sw,
+                None,
+            );
+        }
+        return;
+    }
+    if p.contains("antigravity") || m.contains("gemini") {
+        // Estrella de 4 puntas estilo Gemini (#60A5FA)
+        let c = hexcor(0x60a5fa, 1.0);
+        br.SetColor(&tinta(&c));
+        let sw = (rad * 0.34).max(1.4);
+        dc.DrawLine(pt(cx, cy - rad), pt(cx, cy + rad), br, sw, None);
+        dc.DrawLine(pt(cx - rad, cy), pt(cx + rad, cy), br, sw, None);
+        dc.FillEllipse(&ell(pt(cx, cy), rad * 0.32, rad * 0.32), br);
+        return;
+    }
+    sym(dc, br, "sparkles", r, col(1.0, 1.0, 1.0, 0.90));
+}
+unsafe fn draw_t3_prompt(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let f = fonts();
+    let Some(p) = t3_active_prompt() else { return };
+    let top_bar = if notch() { st.bar_pt } else { 28.0 };
+    let (l, r) = (b.left + 14.0, b.right - 14.0);
+    let cy_top = b.top + top_bar / 2.0;
+
+    let th = st.t3.threads.iter().find(|t| t.thread_id == p.thread_id);
+    let (prov, modl, elapsed) = th
+        .map(|t| (t.provider.as_str(), t.model.as_str(), t.elapsed.as_str()))
+        .unwrap_or(("", "", ""));
+    draw_provider_logo(dc, br, around(l + 6.0, cy_top, 12.0, 12.0), prov, modl);
+    let top_lbl = if p.kind == "approval" {
+        tr_pick("Aprovação pendente", "Needs approval")
+    } else {
+        tr_pick("Pergunta do agente", "Needs input")
+    };
+    text(dc, br, &top_lbl, &fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l + 18.0, cy_top - 8.0, r - 76.0, cy_top + 8.0), ORANGE);
+    if !elapsed.is_empty() {
+        let mono = ui::format_face("Consolas", 11.0, DWRITE_FONT_WEIGHT_MEDIUM);
+        let _ = mono.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        text(dc, br, elapsed, &mono, rf(r - 76.0, cy_top - 8.0, r - 24.0, cy_top + 8.0), col(1.0, 1.0, 1.0, 0.72));
+    }
+    let close_r = around(r - 10.0, cy_top, 18.0, 18.0);
+    if hover(HitId::T3PromptClose, 0) {
+        chip(dc, br, close_r, 9.0, 1.0);
+    }
+    text(dc, br, "×", &f.sub_c, close_r, GRAY);
+    add_hit(HitId::T3PromptClose, close_r, 0);
+
+    let card = rf(l, b.top + top_bar + 4.0, r, b.bottom - 10.0);
+    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.05)));
+    dc.FillRoundedRectangle(&comum::rr(card, 14.0, 14.0), br);
+    br.SetColor(&tinta(&col(ORANGE.r, ORANGE.g, ORANGE.b, 0.45)));
+    dc.DrawRoundedRectangle(&comum::rr(rf(card.left + 0.5, card.top + 0.5, card.right - 0.5, card.bottom - 0.5), 14.0, 14.0), br, 1.0, None);
+
+    let (cl, cr) = (card.left + 12.0, card.right - 12.0);
+    let mut y = card.top + 8.0;
+    text(dc, br, &p.header, &fonte_painel(10.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(cl, y, cr, y + 14.0), ORANGE);
+    y += 16.0;
+
+    let tf_q = fonte_painel(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    let _ = tf_q.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    let q_h = t3_measure_h(&p.question, &tf_q, cr - cl).clamp(18.0, 130.0);
+    text(dc, br, &p.question, &tf_q, rf(cl, y, cr, y + q_h + 2.0), WHITE);
+    y += q_h + 10.0;
+
+    if p.kind == "approval" {
+        let btns = [
+            (tr_pick("Aprovar", "Approve"), 0, true),
+            (tr_pick("Sempre", "Always"), 1, false),
+            (tr_pick("Recusar", "Decline"), 2, false),
+            (tr_pick("Cancelar", "Cancel"), 3, false),
+        ];
+        let gap = 6.0;
+        let bw = ((cr - cl) - gap * 3.0) / 4.0;
+        for (idx, (lbl, arg, emph)) in btns.iter().enumerate() {
+            let bx = cl + idx as f32 * (bw + gap);
+            let br_r = rf(bx, y, bx + bw, y + 28.0);
+            let q = hover(HitId::T3PromptApprove, *arg);
+            br.SetColor(&tinta(&if *emph {
+                col(1.0, 1.0, 1.0, if q { 0.88 } else { 1.0 })
+            } else {
+                col(1.0, 1.0, 1.0, if q { 0.20 } else { 0.12 })
+            }));
+            dc.FillRoundedRectangle(&comum::rr(br_r, 14.0, 14.0), br);
+            text(dc, br, lbl, &f.small_c, br_r, if *emph { hexcor(0x0a0a0c, 1.0) } else { WHITE });
+            add_hit(HitId::T3PromptApprove, br_r, *arg);
+        }
+        return;
+    }
+
+    for (i, opt) in p.options.iter().take(4).enumerate() {
+        let oh = if opt.description.is_empty() { 26.0 } else { 38.0 };
+        let or_ = rf(cl, y, cr, y + oh);
+        let q = hover(HitId::T3PromptOpt, i as i32);
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if q { 0.14 } else { 0.07 })));
+        dc.FillRoundedRectangle(&comum::rr(or_, 9.0, 9.0), br);
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.35)));
+        dc.DrawEllipse(&ell(pt(or_.left + 12.0, or_.top + 13.0), 4.5, 4.5), br, 1.1, None);
+        text(dc, br, &opt.label, &fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(or_.left + 23.0, or_.top + 4.0, or_.right - 8.0, or_.top + 19.0), WHITE);
+        if !opt.description.is_empty() {
+            text(dc, br, &opt.description, &f.small, rf(or_.left + 23.0, or_.top + 19.0, or_.right - 8.0, or_.bottom - 3.0), GRAY);
+        }
+        add_hit(HitId::T3PromptOpt, or_, i as i32);
+        y += oh + 5.0;
+    }
+
+    // Campo de respuesta personalizada + botón Enviar
+    let send_w = 64.0;
+    let inp_r = rf(cl, y, cr - send_w - 6.0, y + 28.0);
+    let send_r = rf(cr - send_w, y, cr, y + 28.0);
+    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if st.t3_reply_focus { 0.12 } else { 0.07 })));
+    dc.FillRoundedRectangle(&comum::rr(inp_r, 9.0, 9.0), br);
+    br.SetColor(&tinta(&if st.t3_reply_focus { ORANGE } else { col(1.0, 1.0, 1.0, 0.16) }));
+    dc.DrawRoundedRectangle(&comum::rr(rf(inp_r.left + 0.5, inp_r.top + 0.5, inp_r.right - 0.5, inp_r.bottom - 0.5), 9.0, 9.0), br, 1.0, None);
+    let shown = if st.t3_reply.is_empty() && !st.t3_reply_focus {
+        tr_pick("Escrever resposta…", "Type a reply…")
+    } else if st.t3_reply_focus && ((anim::now() / 500.0) as i64 % 2 == 0) {
+        format!("{}|", st.t3_reply)
+    } else {
+        st.t3_reply.clone()
+    };
+    text(dc, br, &shown, &f.small, rf(inp_r.left + 9.0, inp_r.top + 6.0, inp_r.right - 8.0, inp_r.bottom - 4.0), if st.t3_reply.is_empty() && !st.t3_reply_focus { GRAY } else { WHITE });
+    add_hit(HitId::T3PromptInput, inp_r, 0);
+
+    let can_send = !st.t3_reply.trim().is_empty();
+    let qs = hover(HitId::T3PromptSend, 0);
+    br.SetColor(&tinta(&if can_send {
+        col(ORANGE.r, ORANGE.g, ORANGE.b, if qs { 0.95 } else { 0.85 })
+    } else {
+        col(1.0, 1.0, 1.0, 0.10)
+    }));
+    dc.FillRoundedRectangle(&comum::rr(send_r, 9.0, 9.0), br);
+    text(dc, br, &tr_pick("Enviar", "Send"), &f.small_c, send_r, if can_send { hexcor(0x0a0a0c, 1.0) } else { GRAY });
+    add_hit(HitId::T3PromptSend, send_r, 0);
+}
 unsafe fn draw_t3_idle_strip(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, closed_box: RectF, left_x: f32, right_x: f32, cy: f32) {
     let st = s();
     let f = fonts();
@@ -3804,8 +4052,13 @@ unsafe fn draw_t3_idle_strip(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let c = if amber { ORANGE } else { col(0.22, 0.78, 0.98, 1.0) };
     let pulse = t3_pulse();
 
+    let sel = st.t3_sel.min(st.t3.threads.len().saturating_sub(1));
+    let (prov, modl, elapsed) = st.t3.threads.get(sel)
+        .map(|t| (t.provider.as_str(), t.model.as_str(), t.elapsed.as_str()))
+        .unwrap_or(("", "", ""));
+
     let ix = left_x + 2.0;
-    sym(dc, br, "bolt.fill", around(ix + 6.0, cy, 11.0, 12.0), col(1.0, 1.0, 1.0, 0.92));
+    draw_provider_logo(dc, br, around(ix + 6.0, cy, 12.0, 12.0), prov, modl);
     let dot = pt(ix + 11.0, cy + 4.0);
     br.SetColor(&tinta(&col(c.r, c.g, c.b, 0.35 * pulse)));
     dc.FillEllipse(&ell(dot, 3.6, 3.6), br);
@@ -3819,8 +4072,6 @@ unsafe fn draw_t3_idle_strip(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     };
     text(dc, br, &lbl, &fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(ix + 17.0, cy - 8.0, right_x - 48.0, cy + 8.0), col(1.0, 1.0, 1.0, 0.92));
 
-    let sel = st.t3_sel.min(st.t3.threads.len().saturating_sub(1));
-    let elapsed = st.t3.threads.get(sel).map(|t| t.elapsed.as_str()).unwrap_or("");
     if !elapsed.is_empty() {
         let mono = ui::format_face("Consolas", 11.0, DWRITE_FONT_WEIGHT_MEDIUM);
         let _ = mono.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
@@ -4008,7 +4259,8 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
     text(dc, br, &th.title, &fonte_painel(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y + 13.0, pill.left - 8.0, y + 34.0), WHITE);
     y += 38.0;
 
-    // MachineRow: proveedor / modelo | tiempo desde inicio | rama
+    // MachineRow: logo del proveedor + modelo | Windows
+    draw_provider_logo(dc, br, around(l + 6.0, y + 7.5, 11.0, 11.0), &th.provider, &th.model);
     let mut row1 = Vec::new();
     if !th.model.is_empty() {
         row1.push(th.model.clone());
@@ -4019,7 +4271,7 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
         row1.push(th.provider.clone());
     }
     row1.push("Windows".into());
-    text(dc, br, &row1.join("  |  "), &fonte_painel(10.0, DWRITE_FONT_WEIGHT_MEDIUM), rf(l, y, r, y + 15.0), col(1.0, 1.0, 1.0, 0.72));
+    text(dc, br, &row1.join("  |  "), &fonte_painel(10.0, DWRITE_FONT_WEIGHT_MEDIUM), rf(l + 16.0, y, r, y + 15.0), col(1.0, 1.0, 1.0, 0.72));
     y += 16.0;
 
     let mut row2 = Vec::new();
@@ -7323,6 +7575,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
         }
         Mode::Ia => draw_ia(dc, br, b),
         Mode::FlowLive => draw_flow_live(dc, br, b),
+        Mode::T3Prompt => draw_t3_prompt(dc, br, b),
         Mode::Media | Mode::Timer => {
             if m == Mode::Media {
                 // com o mascote: ele de fones ao lado da capa, balançando a cabeça (como no vídeo)
@@ -7719,7 +7972,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     st.hits.clear();
     let delay = if st.mode == Mode::Open {
         0.0
-    } else if matches!(st.prev, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive) {
+    } else if matches!(st.prev, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt) {
         110.0
     } else {
         40.0
@@ -8075,6 +8328,54 @@ fn click_hit(h: Hit, p: Ponto) {
         }
         HitId::IaItem if st.tab == TAB_IA && ia().sub == SUB_MEMORIA => px_mem_clica(h.arg),
         HitId::IaItem => ia_item(h.arg.max(0) as usize, false),
+        HitId::T3PromptOpt => {
+            if let Some(p) = t3_active_prompt() {
+                if let Some(opt) = p.options.get(h.arg.max(0) as usize) {
+                    t3code::respond_user_input(&p.thread_id, &p.request_id, &p.question_id, &opt.label);
+                    s().t3_prompt_hidden = p.request_id;
+                    s().t3_reply.clear();
+                    t3_reply_focus_set(false);
+                    update();
+                }
+            }
+        }
+        HitId::T3PromptApprove => {
+            if let Some(p) = t3_active_prompt() {
+                let dec = match h.arg {
+                    0 => "accept",
+                    1 => "acceptForSession",
+                    2 => "decline",
+                    _ => "cancel",
+                };
+                t3code::respond_approval(&p.thread_id, &p.request_id, dec);
+                s().t3_prompt_hidden = p.request_id;
+                t3_reply_focus_set(false);
+                update();
+            }
+        }
+        HitId::T3PromptInput => {
+            t3_reply_focus_set(true);
+            paint();
+        }
+        HitId::T3PromptSend => {
+            if let Some(p) = t3_active_prompt() {
+                let ans = s().t3_reply.trim().to_string();
+                if !ans.is_empty() {
+                    t3code::respond_user_input(&p.thread_id, &p.request_id, &p.question_id, &ans);
+                    s().t3_prompt_hidden = p.request_id;
+                    s().t3_reply.clear();
+                    t3_reply_focus_set(false);
+                    update();
+                }
+            }
+        }
+        HitId::T3PromptClose => {
+            if let Some(p) = t3_active_prompt() {
+                s().t3_prompt_hidden = p.request_id;
+            }
+            t3_reply_focus_set(false);
+            update();
+        }
         HitId::T3Thread if h.arg >= 100 => {
             let idx = (h.arg - 100) as usize;
             if s().t3_sel == idx {
@@ -8557,7 +8858,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
                 TM_HOVER => {
                     let _ = KillTimer(h, TM_HOVER);
-                    if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive) {
+                    if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt) {
                         if st.mode == Mode::Timer {
                             st.tab = TAB_TIMER;
                         }
@@ -8813,6 +9114,26 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             return LRESULT(0);
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if st.mode == Mode::T3Prompt && st.t3_reply_focus {
+                let vk = wp.0 as u32;
+                if vk == VK_RETURN.0 as u32 {
+                    if let Some(p) = t3_active_prompt() {
+                        let ans = st.t3_reply.trim().to_string();
+                        if !ans.is_empty() {
+                            t3code::respond_user_input(&p.thread_id, &p.request_id, &p.question_id, &ans);
+                            st.t3_prompt_hidden = p.request_id;
+                            st.t3_reply.clear();
+                            t3_reply_focus_set(false);
+                            update();
+                        }
+                    }
+                    return LRESULT(0);
+                } else if vk == VK_ESCAPE.0 as u32 {
+                    t3_reply_focus_set(false);
+                    paint();
+                    return LRESULT(0);
+                }
+            }
             // o campo de escrever do painel: Ctrl/Alt+A/C/X/V, setas, Home/End, Delete (ilha_painel.rs)
             if px_tecla(h, wp.0 as u32) {
                 if !st.running {
@@ -8823,6 +9144,19 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_SYSCHAR if ia().digitando => return LRESULT(0), // Alt+letra: sem o bipe
         WM_CHAR => {
+            if st.mode == Mode::T3Prompt && st.t3_reply_focus {
+                let ch_u = wp.0 as u32;
+                if ch_u == 8 {
+                    st.t3_reply.pop();
+                    paint();
+                } else if ch_u >= 32 {
+                    if let Some(ch) = char::from_u32(ch_u) {
+                        st.t3_reply.push(ch);
+                        paint();
+                    }
+                }
+                return LRESULT(0);
+            }
             // o campo de escrever do painel: o cursor, a seleção e os atalhos ficam no ilha_painel.rs
             if ia().digitando {
                 px_char(wp.0 as u32);
@@ -8833,6 +9167,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
         }
         WM_ACTIVATE => {
+            if wp.0 & 0xFFFF == 0 && st.t3_reply_focus {
+                t3_reply_focus_set(false);
+                if !st.running {
+                    paint();
+                }
+            }
             if wp.0 & 0xFFFF == 0 && ia().digitando {
                 // WA_INACTIVE: clicou fora
                 escrita_fim();
@@ -8876,7 +9216,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 let _ = KillTimer(h, TM_SAIDA); // voltou: não fecha
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut t);
-                if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia | Mode::FlowLive) {
+                if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia | Mode::FlowLive | Mode::T3Prompt) {
                     SetTimer(h, TM_HOVER, 200, None); // passar o ponteiro abre
                 }
             }
@@ -8965,7 +9305,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_LBUTTONDOWN => {
             DE_PASSAGEM.store(false, Ordering::Relaxed); // clicou dentro: agora fica aberta como aberta de propósito
-            let ht = if matches!(st.mode, Mode::Open | Mode::Ia) { hit_at(lp(l)) } else { None };
+            let ht = if matches!(st.mode, Mode::Open | Mode::Ia | Mode::T3Prompt) { hit_at(lp(l)) } else { None };
             st.press_hit = ht.map(|x| x.id).unwrap_or(HitId::None);
             st.press_arg = ht.map(|x| x.arg).unwrap_or(-1);
             st.press_pt = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
