@@ -913,15 +913,23 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
         }
     }
 
-fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payload: &str) -> PendingPrompt {
-    let is_input = kind.contains("input") || payload.contains("\"questions\"");
+fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, q_payload: &str, ti_payload: &str) -> PendingPrompt {
+    let payload = if !ti_payload.is_empty() { ti_payload } else { q_payload };
+    let is_input = kind.contains("input") || payload.contains("\"questions\"") || q_payload.contains("\"questions\"");
     if !is_input {
-        let req_kind = json_object_field(payload, "requestKind").unwrap_or_else(|| kind.to_string());
-        let detail = json_object_field(payload, "prompt")
-            .or_else(|| json_object_field(payload, "command"))
-            .or_else(|| json_object_field(payload, "input"))
-            .or_else(|| json_object_field(payload, "detail"))
-            .or_else(|| json_object_field(payload, "title"))
+        let req_kind = json_object_field(q_payload, "requestKind")
+            .or_else(|| json_object_field(ti_payload, "requestKind"))
+            .unwrap_or_else(|| kind.to_string());
+        let detail = json_object_field(ti_payload, "prompt")
+            .or_else(|| json_object_field(ti_payload, "command"))
+            .or_else(|| json_object_field(ti_payload, "input"))
+            .or_else(|| json_object_field(ti_payload, "detail"))
+            .or_else(|| json_object_field(ti_payload, "title"))
+            .or_else(|| json_object_field(q_payload, "prompt"))
+            .or_else(|| json_object_field(q_payload, "command"))
+            .or_else(|| json_object_field(q_payload, "input"))
+            .or_else(|| json_object_field(q_payload, "detail"))
+            .or_else(|| json_object_field(q_payload, "title"))
             .unwrap_or_default();
         return PendingPrompt {
             request_id: request_id.to_string(),
@@ -933,26 +941,50 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payl
             options: Vec::new(),
         };
     }
-    let q_slice = payload
+    let src = if ti_payload.contains("\"questions\"") { ti_payload } else { q_payload };
+    let q_slice = src
         .find("\"questions\"")
-        .map(|i| &payload[i..])
-        .unwrap_or(payload);
+        .and_then(|i| src[i..].find('{').map(|j| &src[i + j..]))
+        .unwrap_or(src);
     let qid = json_object_field(q_slice, "id").unwrap_or_else(|| "q1".into());
     let header = json_object_field(q_slice, "header").unwrap_or_else(|| "Question".into());
     let question = json_object_field(q_slice, "question")
-        .or_else(|| json_object_field(payload, "prompt"))
+        .or_else(|| json_object_field(src, "prompt"))
+        .or_else(|| json_object_field(q_payload, "prompt"))
         .unwrap_or_else(|| header.clone());
     let mut options = Vec::new();
-    if let Some(oi) = q_slice.find("\"options\"") {
-        let mut rest = &q_slice[oi..];
-        while let Some(li) = rest.find("\"label\":\"") {
-            let sub = &rest[li..];
-            let label = json_object_field(sub, "label").unwrap_or_default();
-            let desc = json_object_field(sub, "description").unwrap_or_default();
-            if !label.is_empty() && options.len() < 5 {
-                options.push(PromptOption { label, description: desc });
+    if let Some(opts_raw) = json_object_field(q_slice, "options") {
+        let ob = opts_raw.as_bytes();
+        let mut oi = 0usize;
+        skip_ws(ob, &mut oi);
+        if ob.get(oi) == Some(&b'[') {
+            oi += 1;
+            while oi < ob.len() && options.len() < 5 {
+                skip_ws(ob, &mut oi);
+                if matches!(ob.get(oi), None | Some(b']')) {
+                    break;
+                }
+                if ob.get(oi) == Some(&b',') {
+                    oi += 1;
+                    continue;
+                }
+                if ob.get(oi) == Some(&b'{') {
+                    let obj_str = &opts_raw[oi..];
+                    let label = json_object_field(obj_str, "label").unwrap_or_default();
+                    let mut desc = json_object_field(obj_str, "description").unwrap_or_default();
+                    if desc == label {
+                        desc.clear();
+                    }
+                    if !label.is_empty() {
+                        options.push(PromptOption { label, description: desc });
+                    }
+                    if skip_json_val(ob, &mut oi).is_none() {
+                        break;
+                    }
+                } else if skip_json_val(ob, &mut oi).is_none() {
+                    break;
+                }
             }
-            rest = &sub[9..];
         }
     }
     PendingPrompt {
@@ -970,10 +1002,11 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payl
     let mut pending_requests = 0usize;
     let mut pending_prompts: Vec<PendingPrompt> = Vec::new();
     if let Some(st) = db.prepare(
-        "SELECT q.thread_id, q.kind, COALESCE(t.title, ''), COALESCE(p.title, ''), q.runtime_request_id, COALESCE(q.payload_json, '') \
+        "SELECT q.thread_id, q.kind, COALESCE(t.title, ''), COALESCE(p.title, ''), q.runtime_request_id, COALESCE(q.payload_json, ''), COALESCE(ti.payload_json, '') \
          FROM orchestration_v2_projection_runtime_requests q \
          LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = q.thread_id \
          LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+         LEFT JOIN orchestration_v2_projection_turn_items ti ON ti.node_id = q.node_id \
          WHERE q.status = 'pending' AND t.deleted_at IS NULL \
          ORDER BY q.created_at DESC",
     ) {
@@ -983,13 +1016,14 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payl
             let title = st.col_str(2);
             let project = st.col_str(3);
             let req_id = st.col_str(4);
-            let payload = st.col_str(5);
+            let q_payload = st.col_str(5);
+            let ti_payload = st.col_str(6);
             if tid.is_empty() {
                 continue;
             }
             pending_requests += 1;
             if !req_id.is_empty() {
-                pending_prompts.push(parse_prompt_from_request(&req_id, &tid, &kind, &payload));
+                pending_prompts.push(parse_prompt_from_request(&req_id, &tid, &kind, &q_payload, &ti_payload));
             }
             ensure_thread(&mut threads_map, &mut order, &tid, &title, &project);
             if let Some(t) = threads_map.get_mut(&tid) {
@@ -1453,49 +1487,77 @@ fn runtime_endpoint() -> (String, u16) {
     (host, port)
 }
 
-fn dispatch_command(body: String) {
+fn dispatch_command(rpc_envelope: String) {
+    use std::io::Write;
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
     std::thread::spawn(move || {
         let (host, port) = runtime_endpoint();
-        let url = format!("http://{host}:{port}/api/orchestration/dispatch");
-        let token = std::process::Command::new("cmd")
-            .args(["/C", "t3", "auth", "session", "issue", "--token-only"])
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let t3_cmd = home
+            .as_ref()
+            .map(|h| h.join(".t3").join("bin").join("t3.cmd"))
+            .filter(|p| p.exists());
+        let mut t3_proc = std::process::Command::new("cmd");
+        if let Some(cmd_path) = &t3_cmd {
+            t3_proc.args(["/C", &cmd_path.to_string_lossy(), "auth", "session", "issue", "--token-only"]);
+        } else {
+            t3_proc.args(["/C", "t3", "auth", "session", "issue", "--token-only"]);
+        }
+        if let Some(h) = &home {
+            t3_proc.current_dir(h);
+        }
+        let token = t3_proc
             .creation_flags(0x0800_0000)
             .output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
-        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-        let mut cmd = std::process::Command::new(format!("{sys}\\System32\\curl.exe"));
-        cmd.args(["-s", "-X", "POST", "-H", "Content-Type: application/json"]);
-        let auth_hdr;
-        if !token.is_empty() {
-            auth_hdr = format!("Authorization: Bearer {token}");
-            cmd.args(["-H", &auth_hdr]);
+        if token.is_empty() {
+            return;
         }
-        cmd.args(["-d", &body, &url]).creation_flags(0x0800_0000);
-        let _ = cmd.output();
+        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let ticket_url = format!("http://{host}:{port}/api/auth/websocket-ticket/rpc");
+        let auth_hdr = format!("Authorization: Bearer {token}");
+        let ticket_raw = std::process::Command::new(format!("{sys}\\System32\\curl.exe"))
+            .args(["-s", "-X", "POST", "-H", &auth_hdr, &ticket_url])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let Some(ticket) = json_object_field(&ticket_raw, "ticket") else {
+            return;
+        };
+        let ws_url = format!("ws://{host}:{port}/ws?orchestrationProtocol=2&wsTicket={ticket}");
+        let ps = format!(
+            "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; $msg=[Console]::In.ReadToEnd(); $ws=New-Object System.Net.WebSockets.ClientWebSocket; $ct=[System.Threading.CancellationToken]::None; $ws.ConnectAsync([Uri]'{ws_url}',$ct).GetAwaiter().GetResult(); $b=[System.Text.Encoding]::UTF8.GetBytes($msg); $ws.SendAsync((New-Object System.ArraySegment[byte](,$b)),[System.Net.WebSockets.WebSocketMessageType]::Text,$true,$ct).GetAwaiter().GetResult(); $rb=New-Object byte[] 4096; $null=$ws.ReceiveAsync((New-Object System.ArraySegment[byte](,$rb)),$ct).GetAwaiter().GetResult(); $ws.Dispose()"
+        );
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", &ps])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(rpc_envelope.as_bytes());
+            }
+            let _ = child.wait();
+        }
     });
-}
-
-fn now_iso_utc() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("2026-12-03T{:02}:{:02}:{:02}.000Z", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
 }
 
 pub fn respond_approval(thread_id: &str, request_id: &str, decision: &str) {
     let cmd_id = format!("wacos-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let body = format!(
-        "{{\"type\":\"thread.approval.respond\",\"commandId\":\"{}\",\"threadId\":\"{}\",\"requestId\":\"{}\",\"decision\":\"{}\",\"createdAt\":\"{}\"}}",
+        "{{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"orchestration.dispatchCommand\",\"payload\":{{\"type\":\"runtime-request.respond\",\"commandId\":\"{}\",\"threadId\":\"{}\",\"requestId\":\"{}\",\"decision\":\"{}\"}},\"headers\":[]}}",
         json_escape(&cmd_id),
         json_escape(thread_id),
         json_escape(request_id),
-        json_escape(decision),
-        now_iso_utc()
+        json_escape(decision)
     );
     dispatch_command(body);
 }
@@ -1503,13 +1565,12 @@ pub fn respond_approval(thread_id: &str, request_id: &str, decision: &str) {
 pub fn respond_user_input(thread_id: &str, request_id: &str, question_id: &str, answer: &str) {
     let cmd_id = format!("wacos-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let body = format!(
-        "{{\"type\":\"thread.user-input.respond\",\"commandId\":\"{}\",\"threadId\":\"{}\",\"requestId\":\"{}\",\"answers\":{{\"{}\":\"{}\"}},\"createdAt\":\"{}\"}}",
+        "{{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"orchestration.dispatchCommand\",\"payload\":{{\"type\":\"runtime-request.respond\",\"commandId\":\"{}\",\"threadId\":\"{}\",\"requestId\":\"{}\",\"answers\":{{\"{}\":\"{}\"}}}},\"headers\":[]}}",
         json_escape(&cmd_id),
         json_escape(thread_id),
         json_escape(request_id),
         json_escape(question_id),
-        json_escape(answer),
-        now_iso_utc()
+        json_escape(answer)
     );
     dispatch_command(body);
 }

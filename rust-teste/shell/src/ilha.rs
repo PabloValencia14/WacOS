@@ -1639,17 +1639,27 @@ fn t3_measure_h(t: &str, tf: &IDWriteTextFormat, max_w: f32) -> f32 {
 fn t3_prompt_body_h(p: &t3code::PendingPrompt) -> f32 {
     let tf = fonte_painel(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     let _ = unsafe { tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP) };
-    let q_h = t3_measure_h(&p.question, &tf, 366.0).clamp(18.0, 130.0);
-    let mut h = 24.0 + q_h + 14.0;
+    let q_h = t3_measure_h(&p.question, &tf, 358.0).clamp(18.0, 140.0);
+    let mut h = 30.0 + q_h + 12.0;
     if p.kind == "approval" {
-        h += 42.0;
+        h += 34.0;
     } else {
+        let tf_opt = fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        let _ = unsafe { tf_opt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP) };
+        let tf_desc = fonte_painel(10.0, DWRITE_FONT_WEIGHT_NORMAL);
+        let _ = unsafe { tf_desc.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP) };
         for opt in p.options.iter().take(4) {
-            h += if opt.description.is_empty() { 30.0 } else { 42.0 };
+            let lh = t3_measure_h(&opt.label, &tf_opt, 324.0).clamp(15.0, 48.0);
+            let dh = if opt.description.is_empty() {
+                0.0
+            } else {
+                t3_measure_h(&opt.description, &tf_desc, 324.0).clamp(13.0, 32.0) + 2.0
+            };
+            h += (lh + dh + 10.0).max(26.0) + 5.0;
         }
-        h += 42.0; // campo de respuesta + Enviar
+        h += 34.0; // campo de respuesta + Enviar
     }
-    h + 12.0
+    h + 16.0
 }
 fn t3_reply_focus_set(on: bool) {
     let st = s();
@@ -3841,8 +3851,8 @@ unsafe fn draw_t3_prompt(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: 
 
     let tf_q = fonte_painel(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     let _ = tf_q.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-    let q_h = t3_measure_h(&p.question, &tf_q, cr - cl).clamp(18.0, 130.0);
-    text(dc, br, &p.question, &tf_q, rf(cl, y, cr, y + q_h + 2.0), WHITE);
+    let q_h = t3_measure_h(&p.question, &tf_q, cr - cl).clamp(18.0, 140.0);
+    text(dc, br, &p.question, &tf_q, rf(cl, y, cr, y + q_h + 4.0), WHITE);
     y += q_h + 10.0;
 
     if p.kind == "approval" {
@@ -3870,17 +3880,28 @@ unsafe fn draw_t3_prompt(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: 
         return;
     }
 
+    let tf_opt = fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    let _ = tf_opt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    let tf_desc = fonte_painel(10.0, DWRITE_FONT_WEIGHT_NORMAL);
+    let _ = tf_desc.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
     for (i, opt) in p.options.iter().take(4).enumerate() {
-        let oh = if opt.description.is_empty() { 26.0 } else { 38.0 };
+        let opt_tw = (cr - cl - 31.0).max(80.0);
+        let lh = t3_measure_h(&opt.label, &tf_opt, opt_tw).clamp(15.0, 48.0);
+        let dh = if opt.description.is_empty() {
+            0.0
+        } else {
+            t3_measure_h(&opt.description, &tf_desc, opt_tw).clamp(13.0, 32.0) + 2.0
+        };
+        let oh = (lh + dh + 10.0).max(26.0);
         let or_ = rf(cl, y, cr, y + oh);
         let q = hover(HitId::T3PromptOpt, i as i32);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if q { 0.14 } else { 0.07 })));
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if q { 0.16 } else { 0.07 })));
         dc.FillRoundedRectangle(&comum::rr(or_, 9.0, 9.0), br);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.35)));
+        br.SetColor(&tinta(&if q { ORANGE } else { col(1.0, 1.0, 1.0, 0.35) }));
         dc.DrawEllipse(&ell(pt(or_.left + 12.0, or_.top + 13.0), 4.5, 4.5), br, 1.1, None);
-        text(dc, br, &opt.label, &fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(or_.left + 23.0, or_.top + 4.0, or_.right - 8.0, or_.top + 19.0), WHITE);
+        text(dc, br, &opt.label, &tf_opt, rf(or_.left + 23.0, or_.top + 5.0, or_.right - 8.0, or_.top + 5.0 + lh + 2.0), WHITE);
         if !opt.description.is_empty() {
-            text(dc, br, &opt.description, &f.small, rf(or_.left + 23.0, or_.top + 19.0, or_.right - 8.0, or_.bottom - 3.0), GRAY);
+            text(dc, br, &opt.description, &tf_desc, rf(or_.left + 23.0, or_.top + 7.0 + lh, or_.right - 8.0, or_.bottom - 4.0), GRAY);
         }
         add_hit(HitId::T3PromptOpt, or_, i as i32);
         y += oh + 5.0;
@@ -4077,6 +4098,57 @@ unsafe fn draw_t3(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, 
         y += 24.0;
     }
 }
+unsafe fn draw_t3_activity_icon(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, kind: &str, running: bool) {
+    let cyan = col(0.22, 0.78, 0.98, 1.0);
+    let cx = (r.left + r.right) * 0.5;
+    let cy = (r.top + r.bottom) * 0.5;
+    let s = (r.right - r.left).min(r.bottom - r.top);
+    let rad = s * 0.42;
+    let ic = if running { cyan } else { col(1.0, 1.0, 1.0, 0.42) };
+    match kind {
+        "command" => {
+            let fg = if running {
+                br.SetColor(&tinta(&cyan));
+                dc.FillRoundedRectangle(&comum::rr(r, 3.0, 3.0), br);
+                hexcor(0x0b1014, 1.0)
+            } else {
+                br.SetColor(&tinta(&ic));
+                dc.FillRoundedRectangle(&comum::rr(r, 3.0, 3.0), br);
+                hexcor(0x141619, 1.0)
+            };
+            br.SetColor(&tinta(&fg));
+            dc.DrawLine(pt(cx - rad * 0.58, cy - rad * 0.35), pt(cx - rad * 0.14, cy), br, 1.25, None);
+            dc.DrawLine(pt(cx - rad * 0.14, cy), pt(cx - rad * 0.58, cy + rad * 0.35), br, 1.25, None);
+            dc.DrawLine(pt(cx + rad * 0.04, cy + rad * 0.35), pt(cx + rad * 0.56, cy + rad * 0.35), br, 1.25, None);
+        }
+        "fileChange" => {
+            br.SetColor(&tinta(&ic));
+            dc.DrawLine(pt(cx - rad * 0.55, cy + rad * 0.65), pt(cx + rad * 0.52, cy - rad * 0.42), br, 1.35, None);
+            dc.DrawLine(pt(cx + rad * 0.34, cy - rad * 0.60), pt(cx + rad * 0.68, cy - rad * 0.26), br, 1.25, None);
+            dc.DrawLine(pt(cx - rad * 0.68, cy + rad * 0.78), pt(cx - rad * 0.55, cy + rad * 0.45), br, 1.1, None);
+            dc.DrawLine(pt(cx - rad * 0.68, cy + rad * 0.78), pt(cx - rad * 0.35, cy + rad * 0.65), br, 1.1, None);
+        }
+        "search" => {
+            br.SetColor(&tinta(&ic));
+            dc.DrawEllipse(&ell(pt(cx - rad * 0.16, cy - rad * 0.16), rad * 0.52, rad * 0.52), br, 1.25, None);
+            dc.DrawLine(pt(cx + rad * 0.22, cy + rad * 0.22), pt(cx + rad * 0.74, cy + rad * 0.74), br, 1.4, None);
+        }
+        "image" => {
+            br.SetColor(&tinta(&ic));
+            let fr = rf(cx - rad * 0.85, cy - rad * 0.72, cx + rad * 0.85, cy + rad * 0.72);
+            dc.DrawRoundedRectangle(&comum::rr(fr, 2.0, 2.0), br, 1.1, None);
+            dc.FillEllipse(&ell(pt(cx - rad * 0.35, cy - rad * 0.24), 1.3, 1.3), br);
+            dc.DrawLine(pt(fr.left + 1.5, fr.bottom - 1.5), pt(cx - rad * 0.05, cy - rad * 0.05), br, 1.1, None);
+            dc.DrawLine(pt(cx - rad * 0.05, cy - rad * 0.05), pt(cx + rad * 0.28, cy + rad * 0.24), br, 1.1, None);
+            dc.DrawLine(pt(cx + rad * 0.28, cy + rad * 0.24), pt(fr.right - 1.5, fr.bottom - 1.5), br, 1.1, None);
+        }
+        _ => {
+            br.SetColor(&tinta(&ic));
+            dc.DrawEllipse(&ell(pt(cx + rad * 0.34, cy - rad * 0.34), rad * 0.36, rad * 0.36), br, 1.2, None);
+            dc.DrawLine(pt(cx + rad * 0.08, cy - rad * 0.08), pt(cx - rad * 0.68, cy + rad * 0.68), br, 1.4, None);
+        }
+    }
+}
 unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
     let st = s();
     let f = fonts();
@@ -4195,30 +4267,8 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
             if y + 17.0 > ca.bottom {
                 break;
             }
-            let cyan = col(0.22, 0.78, 0.98, 1.0);
             let icon_r = rf(l + 2.0, y + 1.5, l + 15.0, y + 14.5);
-            let (sym_name, fb_glyph): (&str, u16) = match e.kind.as_str() {
-                "command" => ("terminal", 0xE756),
-                "fileChange" => ("pencil", 0xE70F),
-                "search" => ("magnifyingglass", 0xE721),
-                "image" => ("photo.fill", 0xEB9F),
-                _ => ("wrench", 0xE90F),
-            };
-            if e.running && e.kind == "command" {
-                br.SetColor(&tinta(&cyan));
-                dc.FillRoundedRectangle(&comum::rr(icon_r, 3.0, 3.0), br);
-                let ic = hexcor(0x0b1014, 1.0);
-                br.SetColor(&tinta(&ic));
-                if !simbolo::draw(&dc.cast().unwrap(), sym_name, around(l + 8.5, y + 8.0, 9.0, 9.0), &br.cast().unwrap()) {
-                    glyph(dc, br, fb_glyph, &f.small_c, icon_r, ic);
-                }
-            } else {
-                let ic = if e.running { cyan } else { col(1.0, 1.0, 1.0, 0.36) };
-                br.SetColor(&tinta(&ic));
-                if !simbolo::draw(&dc.cast().unwrap(), sym_name, around(l + 8.5, y + 8.0, 11.0, 11.0), &br.cast().unwrap()) {
-                    glyph(dc, br, fb_glyph, &f.small_c, icon_r, ic);
-                }
-            }
+            draw_t3_activity_icon(dc, br, icon_r, &e.kind, e.running);
             let verb_c = if e.running { col(1.0, 1.0, 1.0, 0.92) } else { col(1.0, 1.0, 1.0, 0.56) };
             let det_c = if e.running { col(1.0, 1.0, 1.0, 0.78) } else { col(1.0, 1.0, 1.0, 0.44) };
             text(dc, br, &e.verb, &fonte_painel(10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l + 20.0, y, l + 104.0, y + 16.0), verb_c);
@@ -8955,6 +9005,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             if st.mode == Mode::Ia {
                 return LRESULT(0); // a IA: só a bolinha e o X respondem ao clique
+            }
+            if st.mode == Mode::T3Prompt {
+                return LRESULT(0);
             }
             if st.mode == Mode::Peek {
                 let click = st.peek.click.take();
