@@ -181,6 +181,7 @@ enum Mode {
     Peek,
     Open,
     Ia,
+    FlowLive,
 }
 const TAB_HOME: usize = 0;
 const TAB_TIMER: usize = 1;
@@ -522,6 +523,9 @@ struct S {
     ola_tentativas: i32,
     t3: t3code::Snapshot,
     flow: flow::Snapshot,
+    flow_signal_energy: f64,
+    flow_signal_phase: f64,
+    flow_signal_last: f64,
     painel_estilo: String,
     /// modo foto: onde a janela estaria (px)
     foto: Option<(f32, f32)>,
@@ -621,6 +625,9 @@ fn s() -> &'static mut S {
         ola_tentativas: 0,
         t3: t3code::Snapshot::default(),
         flow: flow::Snapshot::default(),
+        flow_signal_energy: 0.0,
+        flow_signal_phase: 0.0,
+        flow_signal_last: 0.0,
         painel_estilo: "limpo".into(),
         foto: None,
     })
@@ -1645,6 +1652,8 @@ fn want() -> Mode {
     }
     if !st.on || st.full {
         Mode::Hidden
+    } else if st.flow.live.state != flow::LiveState::Idle && !st.open_on {
+        Mode::FlowLive
     } else if st.peek_on {
         Mode::Peek
     } else if st.hud_on {
@@ -1692,6 +1701,17 @@ fn size_of(m: Mode) -> Size {
             sz(pw + 38.0, st.bar_pt + ph, 19.0, 24.0)
         };
     }
+    if m == Mode::FlowLive {
+        let has_prev = !st.flow.live.preview.trim().is_empty();
+        let body_h = if has_prev { 86.0 } else { 52.0 };
+        return if !notch() {
+            sz(344.0, body_h, 24.0, 24.0)
+        } else if liquid::leopard() {
+            sz(344.0, st.bar_pt + body_h, 0.0, 10.0)
+        } else {
+            sz(344.0 + 24.0, st.bar_pt + body_h, 12.0, 22.0)
+        };
+    }
     if m == Mode::Ia {
         return if !notch() {
             sz(IA_W, ia_corpo(), 20.0, 20.0)
@@ -1711,7 +1731,7 @@ fn size_of(m: Mode) -> Size {
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
                 Mode::Open => sz(OPEN_W, h + BODY_H + letra_h(), 0.0, 10.0),
-                Mode::Hidden | Mode::Ia => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
+                Mode::Hidden | Mode::Ia | Mode::FlowLive => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
             };
         }
         return match m {
@@ -1720,7 +1740,7 @@ fn size_of(m: Mode) -> Size {
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
             Mode::Open => sz(OPEN_W + 38.0, h + BODY_H + letra_h(), 19.0, 24.0), // com as orelhas (19 em cima, 24 embaixo)
-            Mode::Hidden | Mode::Ia => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
+            Mode::Hidden | Mode::Ia | Mode::FlowLive => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
         };
     }
     match m {
@@ -1738,7 +1758,7 @@ fn size_of(m: Mode) -> Size {
             };
             sz(OPEN_W, 28.0 + BODY_H + letra_h(), r, r)
         }
-        Mode::Hidden | Mode::Ia => sz(90.0, 14.0, 7.0, 7.0),
+        Mode::Hidden | Mode::Ia | Mode::FlowLive => sz(90.0, 14.0, 7.0, 7.0),
     }
 }
 fn update_timers() {
@@ -1770,6 +1790,7 @@ fn update_timers() {
         // a IA: barrinhas e pontinhos a 30 q/s só enquanto ouve, pensa ou fala
         let a = ia();
         let mut tick = st.shown && st.mode == Mode::Ia && (matches!(a.fase, IaFase::Ouvindo | IaFase::Pensando) || (a.fase == IaFase::Resposta && (!a.fim_marcado || a.mascote)));
+        tick = tick || (st.shown && st.mode == Mode::FlowLive && st.flow.live.state != flow::LiveState::Idle);
         // a prévia das expressões, o cursor piscando e a conversa no painel
         tick = tick || (st.shown && st.mode == Mode::Open && st.tab == TAB_IA && a.mascote && a.sub == SUB_PERSONALIZAR);
         tick = tick || (st.shown && st.mode == Mode::Open && (a.digitando || (a.no_painel && a.fase != IaFase::Nada)));
@@ -1860,8 +1881,8 @@ fn update() {
     }
     let now = anim::now();
     if m != st.mode {
-        let big = matches!(m, Mode::Open | Mode::Peek | Mode::Ia);
-        let was_big = matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia);
+        let big = matches!(m, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive);
+        let was_big = matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive);
         st.spring_kind = if big {
             1
         } else if was_big {
@@ -3435,6 +3456,128 @@ fn t3_status_label(t: &t3code::ActiveThread) -> (String, Cor) {
     };
     (lbl, col(0.35, 0.76, 1.0, 1.0))
 }
+// Port of Flow.Windows/VoiceSignal.cs: same envelope, two strands and palette.
+unsafe fn draw_flow_signal(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, left: f32, cy: f32, width: f32, live: &flow::LiveBubble) {
+    let st = s();
+    let now = anim::now();
+    let dt = if st.flow_signal_last == 0.0 { 0.001 } else { ((now - st.flow_signal_last) / 1000.0).clamp(0.001, 0.1) };
+    st.flow_signal_last = now;
+    let processing = live.state == flow::LiveState::Processing;
+    let clock_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let fresh = live.timestamp_ms != 0 && clock_ms.saturating_sub(live.timestamp_ms) < 240;
+    let target = if processing || !fresh { 0.0 } else { ((live.level_milli as f64 / 1000.0).sqrt() * 1.65).min(1.0) };
+    let tau = if target > st.flow_signal_energy { 0.045 } else { 0.18 };
+    st.flow_signal_energy += (target - st.flow_signal_energy) * (1.0 - (-dt / tau).exp());
+    let mut animation = BOOL(1);
+    let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut animation as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    let reduced = !animation.as_bool();
+    if !reduced { st.flow_signal_phase += dt * if processing { 2.1 } else { 3.3 + 4.5 * st.flow_signal_energy }; }
+    let energy = st.flow_signal_energy;
+    let phase = st.flow_signal_phase;
+    let spread = if processing { 1.0 + energy * 4.0 } else { 1.3 + energy * if reduced { 4.0 } else { 11.0 } };
+    let count = ((width as f64 / 5.1) as usize).max(10);
+    let rt = dc.cast::<ID2D1RenderTarget>().ok();
+    let halos: Vec<Option<ID2D1RadialGradientBrush>> = (0..16).map(|i| {
+        let t = i as f32 / 15.0;
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: hexcor(0xb9e957, (t * 100.0).floor() / 255.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: hexcor(0xb9e957, 0.0) }];
+        let rt = rt.as_ref()?;
+        let gs = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+        let prop = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: pt(0.0, 0.0), gradientOriginOffset: pt(0.0, 0.0), radiusX: 1.0, radiusY: 1.0 };
+        rt.CreateRadialGradientBrush(&prop, None, &gs).ok()
+    }).collect();
+    for i in 0..count {
+        let u = (i as f64 + 0.5) / count as f64;
+        let x = left + 3.0 + u as f32 * (width - 6.0);
+        let envelope = (std::f64::consts::PI * u).sin().powf(0.65);
+        let wave = u * std::f64::consts::TAU * 2.8 - phase;
+        let variation = 0.72 + 0.28 * (u * 12.0 + phase * 0.36).sin();
+        let travel = 0.5 + 0.5 * (u * std::f64::consts::TAU * 1.7 - phase * 1.25).cos();
+        for strand in 0..2 {
+            let angle = wave + strand as f64 * (std::f64::consts::PI + 0.28);
+            let depth = 0.5 + 0.5 * angle.cos();
+            let y = cy + (angle.sin() * spread * envelope * variation + if strand == 0 { -0.35 } else { 0.35 }) as f32;
+            let intensity = if processing { 0.19 + 0.58 * travel.powi(4) } else { (0.26 + 0.74 * depth) * (0.68 + 0.32 * travel) * (0.68 + 0.32 * energy) };
+            let shade = (intensity * 15.0).round().clamp(0.0, 15.0) as usize;
+            let t = shade as f32 / 15.0;
+            let mut size = (1.1 + depth * (0.75 + 1.25 * energy)) as f32;
+            if strand != 0 { size *= 0.73; }
+            if shade >= 6 {
+                if let Some(halo) = &halos[shade] {
+                    halo.SetCenter(pt(x, y));
+                    halo.SetRadiusX(size * 2.3);
+                    halo.SetRadiusY(size * 2.3);
+                    dc.FillEllipse(&ell(pt(x, y), size * 2.3, size * 2.3), halo);
+                }
+            }
+            let color = if strand == 0 { let base = hexcor(0xb9e957, 1.0); let k = t * t * 0.86; col(base.r + (1.0 - base.r) * k, base.g + (1.0 - base.g) * k, base.b + (1.0 - base.b) * k, 0.18 + t * 0.82) } else { hexcor(0x78d99d, 0.10 + t * 0.80) };
+            br.SetColor(&color);
+            dc.FillRoundedRectangle(&comum::rr(rf(x - size / 2.0, y - size / 2.0, x + size / 2.0, y + size / 2.0), 0.35, 0.35), br);
+        }
+    }
+}
+unsafe fn draw_flow_live(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let f = fonts();
+    let live = &st.flow.live;
+    let top = b.top + if notch() { st.bar_pt } else { 0.0 };
+    let (l, r) = (b.left + 16.0, b.right - 16.0);
+    let cy = top + 25.0;
+
+    let (dot_col, status_txt) = match live.state {
+        flow::LiveState::Recording => (
+            hexcor(0xf2f2f4, 1.0),
+            if live.elapsed.is_empty() { "0:00".to_string() } else { live.elapsed.clone() },
+        ),
+        flow::LiveState::Processing => (
+            hexcor(0xf0be59, 1.0),
+            if live.elapsed.is_empty() { tr_pick("Transcrevendo", "Transcribing") } else { live.elapsed.clone() },
+        ),
+        flow::LiveState::Success => (hexcor(0x78d99d, 1.0), "[OK]".to_string()),
+        flow::LiveState::Idle => (hexcor(0xb9e957, 1.0), String::new()),
+    };
+
+    let pulse = ((anim::now() / 800.0) % 2.0) as f32;
+    let pulse = if pulse <= 1.0 { pulse } else { 2.0 - pulse };
+    let dot_pt = pt(l + 6.0, cy);
+    let ring = 7.0 * (1.0 + 0.8 * pulse);
+    br.SetColor(&col(dot_col.r, dot_col.g, dot_col.b, 0.4 - 0.35 * pulse));
+    dc.FillRectangle(&rf(dot_pt.x - ring, cy - ring, dot_pt.x + ring, cy + ring), br);
+    br.SetColor(&tinta(&dot_col));
+    dc.FillRectangle(&rf(dot_pt.x - 4.0, cy - 4.0, dot_pt.x + 4.0, cy + 4.0), br);
+
+    let ink = hexcor(0xf1f4e8, 1.0);
+    let right_w = if live.state == flow::LiveState::Processing { 96.0 } else { 54.0 };
+    text(dc, br, &status_txt, &f.small_r, rf(r - right_w, cy - 9.0, r, cy + 9.0), ink);
+
+    let wave_l = l + 22.0;
+    let wave_r = r - right_w - 10.0;
+    let wave_w = (wave_r - wave_l).max(20.0);
+    match live.state {
+        flow::LiveState::Recording | flow::LiveState::Processing => {
+            let width = (if live.state == flow::LiveState::Processing { 124.0_f32 } else { 224.0 }).min(wave_w);
+            draw_flow_signal(dc, br, wave_l + (wave_w - width) / 2.0, cy, width, live);
+        }
+        flow::LiveState::Success => {
+            text(dc, br, &tr_pick("Ditado pronto", "Dictation ready"), &f.small, rf(wave_l, cy - 9.0, wave_r, cy + 9.0), hexcor(0xb9e957, 1.0));
+        }
+        flow::LiveState::Idle => {}
+    }
+
+    let prev = live.preview.trim();
+    if !prev.is_empty() && b.bottom - (top + 48.0) >= 18.0 {
+        let shown = if prev.chars().count() > 110 {
+            let tail: String = prev.chars().rev().take(107).collect::<String>().chars().rev().collect();
+            format!("...{tail}")
+        } else {
+            prev.to_string()
+        };
+        let tf = fonte_painel(11.5, DWRITE_FONT_WEIGHT_NORMAL);
+        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        text(dc, br, &shown, &tf, rf(l, top + 46.0, r, b.bottom - 8.0), ink);
+    }
+}
+
+
 unsafe fn draw_flow_wing(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, closed_box: RectF, right_x: f32, cy: f32) {
     let st = s();
     if !st.flow.recording {
@@ -6794,6 +6937,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             draw_priv_dot(dc, br, closed_box)
         }
         Mode::Ia => draw_ia(dc, br, b),
+        Mode::FlowLive => draw_flow_live(dc, br, b),
         Mode::Media | Mode::Timer => {
             if m == Mode::Media {
                 // com o mascote: ele de fones ao lado da capa, balançando a cabeça (como no vídeo)
@@ -7108,7 +7252,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     if painel_grande {
         fill = col(0.0, 0.0, 0.0, 1.0);
     }
-    if st.painel_estilo == "flow" && !usa_vidro() {
+    if (st.painel_estilo == "flow" || st.mode == Mode::FlowLive) && !usa_vidro() {
         fill = hexcor(0x101012, 0.98);
     }
     if usa_vidro() {
@@ -7182,7 +7326,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     st.hits.clear();
     let delay = if st.mode == Mode::Open {
         0.0
-    } else if matches!(st.prev, Mode::Open | Mode::Peek | Mode::Ia) {
+    } else if matches!(st.prev, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive) {
         110.0
     } else {
         40.0
@@ -7701,7 +7845,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             return LRESULT(0);
         }
         WM_IL_FLOW => {
-            st.flow = flow::snapshot();
+            let next_flow = flow::snapshot();
+            if next_flow.live.state == flow::LiveState::Recording && st.flow.live.state != flow::LiveState::Recording {
+                st.flow_signal_energy = 0.0;
+                st.flow_signal_phase = 0.0;
+                st.flow_signal_last = 0.0;
+            }
+            st.flow = next_flow;
             if let Some(n) = flow::pop_notice() {
                 if st.on && st.notes_on && !st.full && st.foto.is_none() {
                     show_peek(
@@ -8000,7 +8150,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
                 TM_HOVER => {
                     let _ = KillTimer(h, TM_HOVER);
-                    if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia) {
+                    if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive) {
                         if st.mode == Mode::Timer {
                             st.tab = TAB_TIMER;
                         }
@@ -8319,7 +8469,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 let _ = KillTimer(h, TM_SAIDA); // voltou: não fecha
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut t);
-                if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia) {
+                if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia | Mode::FlowLive) {
                     SetTimer(h, TM_HOVER, 200, None); // passar o ponteiro abre
                 }
             }
@@ -8455,6 +8605,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             if st.mode == Mode::Ia {
                 return LRESULT(0); // a IA: só a bolinha e o X respondem ao clique
+            }
+            if st.mode == Mode::FlowLive {
+                flow::focus_app();
+                return LRESULT(0);
             }
             if st.mode == Mode::Peek {
                 let click = st.peek.click.take();
