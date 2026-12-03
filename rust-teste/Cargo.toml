@@ -4,7 +4,8 @@
 #   gancho  -> a carregadora WacOSGancho.dll (src\janelas\gancho.cpp) reescrita sem a biblioteca padrão (no_std)
 [workspace]
 resolver = "2"
-members = ["barra", "gancho", "comum", "shell", "dialogo", "janelas", "ferramentas", "apps/*"]
+members = ["barra", "gancho", "comum", "shell", "dialogo", "janelas", "apps/*"]
+exclude = ["ferramentas"]
 
 [profile.release]
 opt-level = 3
