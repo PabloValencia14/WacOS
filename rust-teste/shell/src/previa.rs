@@ -380,26 +380,74 @@ fn pinta() {
             let k = st.sc;
             let (wf, hf) = (rc.right as f32, rc.bottom as f32);
             // o fundo: translúcido por cima do vidro do Windows (sem o vidro, ainda dá para ler)
-            b.SetColor(&if escuro { col(0.12, 0.12, 0.13, 0.80) } else { col(0.96, 0.96, 0.97, 0.82) });
+            b.SetColor(&if escuro { col(0.11, 0.11, 0.13, 0.82) } else { col(0.96, 0.96, 0.98, 0.84) });
             rt.FillRoundedRectangle(&rr(rf(0.0, 0.0, wf, hf), 12.0 * k, 12.0 * k), &b);
-            b.SetColor(&if escuro { col(1.0, 1.0, 1.0, 0.14) } else { col(0.0, 0.0, 0.0, 0.12) });
+            b.SetColor(&if escuro { col(0.0, 0.0, 0.0, 0.34) } else { col(0.0, 0.0, 0.0, 0.12) });
             rt.DrawRoundedRectangle(&rr(rf(0.5, 0.5, wf - 0.5, hf - 0.5), 12.0 * k, 12.0 * k), &b, 1.0, None);
+            let panel_rim = if escuro {
+                [(0.0, col(1.0, 1.0, 1.0, 0.26)), (0.35, col(1.0, 1.0, 1.0, 0.09)), (0.72, col(1.0, 1.0, 1.0, 0.04)), (1.0, col(1.0, 1.0, 1.0, 0.14))]
+            } else {
+                [(0.0, col(1.0, 1.0, 1.0, 0.78)), (0.35, col(1.0, 1.0, 1.0, 0.28)), (0.72, col(1.0, 1.0, 1.0, 0.14)), (1.0, col(1.0, 1.0, 1.0, 0.42))]
+            };
+            if let Some(g) = comum::linear(&rt, &panel_rim, pt(0.0, 0.0), pt(0.0, hf)) {
+                rt.DrawRoundedRectangle(&rr(rf(1.5, 1.5, wf - 1.5, hf - 1.5), (12.0 * k - 1.0).max(0.0), (12.0 * k - 1.0).max(0.0)), &g, 1.0, None);
+            }
             let tf = fonte();
             for (i, c) in st.cells.iter().enumerate() {
                 let caixa = rf(c.left as f32, c.top as f32, c.right as f32, c.bottom as f32);
-                if i as i32 == st.hover {
-                    b.SetColor(&if escuro { col(1.0, 1.0, 1.0, 0.16) } else { col(0.0, 0.0, 0.0, 0.08) });
+                let hovered = i as i32 == st.hover;
+                if hovered {
                     let m = 5.0 * k;
-                    rt.FillRoundedRectangle(&rr(rf(caixa.left - m, caixa.top - m, caixa.right + m, caixa.bottom + st.titulo_h as f32), 8.0 * k, 8.0 * k), &b);
+                    let hr = rf(caixa.left - m, caixa.top - m, caixa.right + m, caixa.bottom + st.titulo_h as f32);
+                    let hrad = 9.0 * k;
+                    b.SetColor(&if escuro { col(1.0, 1.0, 1.0, 0.15) } else { col(0.0, 0.0, 0.0, 0.07) });
+                    rt.FillRoundedRectangle(&rr(hr, hrad, hrad), &b);
+                    b.SetColor(&if escuro { col(0.0, 0.0, 0.0, 0.26) } else { col(0.0, 0.0, 0.0, 0.12) });
+                    rt.DrawRoundedRectangle(&rr(hr, hrad, hrad), &b, 1.0, None);
+                    let h_stops = if escuro {
+                        [(0.0, col(1.0, 1.0, 1.0, 0.48)), (0.45, col(1.0, 1.0, 1.0, 0.22)), (1.0, col(1.0, 1.0, 1.0, 0.32))]
+                    } else {
+                        [(0.0, col(1.0, 1.0, 1.0, 0.88)), (0.45, col(1.0, 1.0, 1.0, 0.45)), (1.0, col(1.0, 1.0, 1.0, 0.65))]
+                    };
+                    if let Some(hg) = comum::linear(&rt, &h_stops, pt(0.0, hr.top), pt(0.0, hr.bottom)) {
+                        rt.DrawRoundedRectangle(&rr(rf(hr.left + 0.5, hr.top + 0.5, hr.right - 0.5, hr.bottom - 0.5), (hrad - 0.5).max(0.0), (hrad - 0.5).max(0.0)), &hg, 1.0, None);
+                    }
                 }
-                // a minimizada (sem miniatura do DWM): um cartão com o título
-                if st.thumbs.get(i).copied().unwrap_or(0) == 0 || st.wins.get(i).map(|w| IsIconic(w.0).as_bool()).unwrap_or(false) {
-                    b.SetColor(&if escuro { col(1.0, 1.0, 1.0, 0.08) } else { col(0.0, 0.0, 0.0, 0.05) });
-                    rt.FillRoundedRectangle(&rr(caixa, 6.0 * k, 6.0 * k), &b);
+                // sombra suave sob cada cartão de miniatura
+                let card_rad = 7.0 * k;
+                let sh_layers: [(f32, f32, f32); 3] = if escuro {
+                    [(3.2 * k, 2.0 * k, 0.06), (1.8 * k, 1.1 * k, 0.10), (0.7 * k, 0.4 * k, 0.14)]
+                } else {
+                    [(3.2 * k, 2.0 * k, 0.035), (1.8 * k, 1.1 * k, 0.060), (0.7 * k, 0.4 * k, 0.090)]
+                };
+                for (sp, sdy, a) in sh_layers {
+                    b.SetColor(&col(0.0, 0.0, 0.0, a));
+                    rt.FillRoundedRectangle(&rr(rf(caixa.left - sp, caixa.top - sp * 0.5 + sdy, caixa.right + sp, caixa.bottom + sp * 0.5 + sdy), card_rad + sp, card_rad + sp), &b);
                 }
+                // fundo e moldura do cartão (para minimizadas e contorno limpo ao redor da miniatura DWM)
+                let sem_thumb = st.thumbs.get(i).copied().unwrap_or(0) == 0 || st.wins.get(i).map(|w| IsIconic(w.0).as_bool()).unwrap_or(false);
+                b.SetColor(&if sem_thumb {
+                    if escuro { col(1.0, 1.0, 1.0, 0.09) } else { col(0.0, 0.0, 0.0, 0.06) }
+                } else if escuro {
+                    col(1.0, 1.0, 1.0, 0.04)
+                } else {
+                    col(0.0, 0.0, 0.0, 0.03)
+                });
+                rt.FillRoundedRectangle(&rr(caixa, card_rad, card_rad), &b);
+                let frame = rf(caixa.left - 0.5 * k, caixa.top - 0.5 * k, caixa.right + 0.5 * k, caixa.bottom + 0.5 * k);
+                b.SetColor(&if escuro { col(0.0, 0.0, 0.0, 0.30) } else { col(0.0, 0.0, 0.0, 0.12) });
+                rt.DrawRoundedRectangle(&rr(frame, card_rad + 0.5 * k, card_rad + 0.5 * k), &b, 1.0, None);
+                b.SetColor(&if hovered {
+                    if escuro { col(1.0, 1.0, 1.0, 0.32) } else { col(1.0, 1.0, 1.0, 0.70) }
+                } else if escuro {
+                    col(1.0, 1.0, 1.0, 0.14)
+                } else {
+                    col(1.0, 1.0, 1.0, 0.42)
+                });
+                rt.DrawRoundedRectangle(&rr(caixa, card_rad, card_rad), &b, 1.0, None);
                 if let (Some(tf), Some((_, titulo))) = (&tf, st.wins.get(i)) {
-                    b.SetColor(&if escuro { col(1.0, 1.0, 1.0, 0.90) } else { col(0.0, 0.0, 0.0, 0.85) });
-                    let t = rf(caixa.left, caixa.bottom + 2.0 * k, caixa.right, caixa.bottom + st.titulo_h as f32);
+                    b.SetColor(&if escuro { col(1.0, 1.0, 1.0, 0.92) } else { col(0.0, 0.0, 0.0, 0.86) });
+                    let t = rf(caixa.left + 4.0 * k, caixa.bottom + 2.0 * k, caixa.right - 4.0 * k, caixa.bottom + st.titulo_h as f32);
                     // o texto em DIP: o alvo está em 96 ppp, então a fonte cresce com a escala
                     rt.SetTransform(&comum::windows::Foundation::Numerics::Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 });
                     rt.DrawText(&w(titulo), tf, &rf(t.left / k, t.top / k, t.right / k, t.bottom / k), &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);

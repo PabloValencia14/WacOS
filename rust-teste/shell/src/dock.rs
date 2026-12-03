@@ -1067,14 +1067,16 @@ unsafe fn draw_stack(rt: &ID2D1RenderTarget, ir: RectF) -> bool {
     if let Some(v) = STACK_NEW.lock().unwrap().take() {
         d().stack = v.into_iter().map(|(p, i)| (p, i, None)).collect();
     }
-    if d().stack.is_empty() {
+    let len = d().stack.len();
+    if len == 0 {
         return false;
     }
     let (cx, cy, side) = ((ir.left + ir.right) / 2.0, (ir.top + ir.bottom) / 2.0, (ir.right - ir.left) * 0.86);
     const ROT: [f32; 3] = [0.0, -7.0, 6.0];
+    let sh_br = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 0.0), None).ok();
     let mut old = Matrix3x2::default();
     rt.GetTransform(&mut old);
-    for i in (0..d().stack.len()).rev() {
+    for i in (0..len).rev() {
         let s = &mut d().stack[i];
         if s.2.is_none() && !s.1.px.is_empty() {
             s.2 = ui::bitmap(rt, s.1.w, s.1.h, &s.1.px);
@@ -1084,8 +1086,24 @@ unsafe fn draw_stack(rt: &ID2D1RenderTarget, ir: RectF) -> bool {
         let kk = (side / sz.width).min(side / sz.height);
         let (w, h) = (sz.width * kk, sz.height * kk);
         let dy = i as f32 * side * 0.04;
+        let card = rf(cx - w / 2.0, cy - h / 2.0 - dy, cx + w / 2.0, cy + h / 2.0 - dy);
         rt.SetTransform(&mat::mul(&mat::rot(ROT[i % 3], cx, cy), &old));
-        rt.DrawBitmap(b, Some(&rf(cx - w / 2.0, cy - h / 2.0 - dy, cx + w / 2.0, cy + h / 2.0 - dy)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        if i + 1 < len {
+            if let Some(br) = &sh_br {
+                let rad = (w.min(h) * 0.08).max(2.0);
+                for (sp, sdy, a) in [(2.2f32, 2.4f32, 0.08f32), (1.1, 1.4, 0.13), (0.2, 0.7, 0.18)] {
+                    br.SetColor(&col(0.0, 0.0, 0.0, a));
+                    let sr = rf(
+                        card.left + w * 0.04 - sp,
+                        card.top + h * 0.04 - sp * 0.5 + sdy,
+                        card.right - w * 0.04 + sp,
+                        card.bottom + sp * 0.5 + sdy,
+                    );
+                    rt.FillRoundedRectangle(&comum::rr(sr, rad + sp, rad + sp), br);
+                }
+            }
+        }
+        rt.DrawBitmap(b, Some(&card), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
     }
     rt.SetTransform(&old);
     true
@@ -1850,12 +1868,17 @@ unsafe fn fg_event_v(h: HWND, obj: i32) {
     if obj != OBJID_WINDOW.0 || h.0.is_null() {
         return;
     }
+    let mut drew = false;
     if let Some(a) = apps::of_window(h) {
         let had = badge_count(a) > 0;
         d().seen.insert(a.id.clone(), now_ft());
         if had {
             paint();
+            drew = true;
         }
+    }
+    if !drew && !leo() && shell::setting("indicadores", "1") == "1" {
+        paint();
     }
 }
 /// a etiqueta com o nome (sempre em pé): embaixo acima do ícone com a setinha; dos lados, ao lado dele
@@ -1942,12 +1965,14 @@ fn paint_v() {
     let active = st.mouse_x >= 0.0 || st.dragging || st.resizing || st.press >= 0 || st.drop_hit >= 0 || animating();
     let lbox = label_geom(if st.dragging { -1 } else { st.hover });
     let bgw = rect_to_win(st.bg);
-    let mut want = RECT { left: (bgw.left * k).floor() as i32 - 2, top: (bgw.top * k).floor() as i32 - 2, right: (bgw.right * k).ceil() as i32 + 2, bottom: (bgw.bottom * k).ceil() as i32 + 2 };
+    let vidro_rect = RECT { left: (bgw.left * k).floor() as i32 - 2, top: (bgw.top * k).floor() as i32 - 2, right: (bgw.right * k).ceil() as i32 + 2, bottom: (bgw.bottom * k).ceil() as i32 + 2 };
+    let sh_pad = if !leo() && st.reveal > 0.01 { (14.0 * k).ceil() as i32 } else { 2 };
+    let mut want = RECT { left: (bgw.left * k).floor() as i32 - sh_pad, top: (bgw.top * k).floor() as i32 - sh_pad, right: (bgw.right * k).ceil() as i32 + sh_pad, bottom: (bgw.bottom * k).ceil() as i32 + sh_pad };
     unsafe {
         if !st.icons.0.is_null() {
             // o vidro do Dock (px da janela) para os menus não passarem por cima dele
             let u16_ = |v: i32| v.clamp(0, 0xFFFF) as usize;
-            let pk = u16_(want.left) | u16_(want.top) << 16 | u16_(want.right) << 32 | u16_(want.bottom) << 48;
+            let pk = u16_(vidro_rect.left) | u16_(vidro_rect.top) << 16 | u16_(vidro_rect.right) << 32 | u16_(vidro_rect.bottom) << 48;
             let _ = SetPropW(st.icons, w!("WacOSDockVidro"), HANDLE(pk as *mut c_void));
         }
     }
@@ -1955,11 +1980,11 @@ fn paint_v() {
     if active && (!vert() || st.dragging || st.resizing || poofing) {
         want = RECT { left: 0, top: 0, right: w, bottom: h };
     } else if active {
-        let head = (if st.magnify { st.large - st.tile } else { 0.0 }).max(st.tile * 0.7) + 8.0;
+        let head = (if st.magnify { st.large - st.tile } else { 0.0 }).max(st.tile * 0.7) + 12.0;
         let mut a = rect_to_win(rf(0.0, st.bg.top - head, axis_len(), win_h()));
         if let Some(l) = &lbox {
-            a.left = a.left.min(l.r.left - 2.0);
-            a.right = a.right.max(l.r.right + 2.0);
+            a.left = a.left.min(l.r.left - 10.0);
+            a.right = a.right.max(l.r.right + 10.0);
         }
         want = RECT { left: (a.left * k).floor() as i32, top: (a.top * k).floor() as i32, right: (a.right * k).ceil() as i32, bottom: (a.bottom * k).ceil() as i32 };
     }
@@ -2031,6 +2056,50 @@ fn barra_rect() -> Option<RectF> {
     let (bw, bh) = ((ax / 3.0).max(80.0), 5.0);
     Some(rf((ax - bw) / 2.0, h - 4.0 - bh, (ax + bw) / 2.0, h - 4.0))
 }
+unsafe fn draw_icon_glow(rt: &ID2D1RenderTarget, iw: RectF, dark: bool, pressed: bool, drop_hl: bool) {
+    let (cx, cy) = ((iw.left + iw.right) / 2.0, (iw.top + iw.bottom) / 2.0);
+    let r = (iw.right - iw.left).max(iw.bottom - iw.top) * 0.58;
+    let a = if drop_hl {
+        if dark { 0.34 } else { 0.48 }
+    } else if pressed {
+        if dark { 0.24 } else { 0.38 }
+    } else if dark {
+        0.15
+    } else {
+        0.28
+    };
+    let stops = [
+        (0.0, col(1.0, 1.0, 1.0, a)),
+        (0.50, col(1.0, 1.0, 1.0, a * 0.38)),
+        (1.0, col(1.0, 1.0, 1.0, 0.0)),
+    ];
+    if let Some(rb) = comum::radial(rt, &stops, pt(cx, cy), pt(0.0, 0.0), r, r) {
+        rt.FillEllipse(&ell(pt(cx, cy), r, r), &rb);
+    }
+}
+unsafe fn draw_contact_shadow(rt: &ID2D1RenderTarget, iw: RectF, mac: bool, dark: bool, dy_lift: f32, tile: f32) {
+    let w = iw.right - iw.left;
+    let m = if mac { w * 0.10 } else { 0.0 };
+    let vis_w = (w - 2.0 * m).max(1.0);
+    let cx = (iw.left + iw.right) / 2.0;
+    let vis_bot = iw.bottom - m;
+    let atten = if dy_lift < 0.0 {
+        1.0 - (-dy_lift / tile.max(1.0)).clamp(0.0, 1.0) * 0.65
+    } else {
+        1.0
+    };
+    let rx = vis_w * 0.38;
+    let ry = (vis_w * 0.075).max(1.4);
+    let a = (if dark { 0.26 } else { 0.18 }) * atten;
+    let stops = [
+        (0.0, col(0.0, 0.0, 0.0, a)),
+        (0.55, col(0.0, 0.0, 0.0, a * 0.42)),
+        (1.0, col(0.0, 0.0, 0.0, 0.0)),
+    ];
+    if let Some(rb) = comum::radial(rt, &stops, pt(cx, vis_bot), pt(0.0, 0.0), rx, ry) {
+        rt.FillEllipse(&ell(pt(cx, vis_bot), rx, ry), &rb);
+    }
+}
 #[allow(unused_assignments)]
 unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
     let st = d();
@@ -2052,10 +2121,35 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
     let rad = dock_radius();
     let bg = st.bg;
     let tile = st.tile;
-    // quase transparente: só para o fundo do Dock receber o clique
-    rt.FillRoundedRectangle(&comum::rr(bg, rad, rad), &br);
     let px = 1.0 / k;
     let leo = leo();
+    if !leo && st.reveal > 0.01 && bg.right > bg.left && bg.bottom > bg.top {
+        // sombra suave concêntrica sob a cápsula do Dock (exclui o interior para não escurecer o vidro)
+        let f = ui::d2d();
+        if let Ok(bg_geo) = f.CreateRoundedRectangleGeometry(&comum::rr(bg, rad, rad)) {
+            let layers: [(f32, f32, f32); 5] = if dark {
+                [(9.5, 3.0, 0.032), (6.8, 2.2, 0.055), (4.4, 1.5, 0.085), (2.4, 0.9, 0.130), (1.0, 0.4, 0.175)]
+            } else {
+                [(9.5, 3.0, 0.020), (6.8, 2.2, 0.036), (4.4, 1.5, 0.055), (2.4, 0.9, 0.085), (1.0, 0.4, 0.115)]
+            };
+            for (sp, sdy, a) in layers {
+                let (dx, dy) = if vert() { (sdy * 0.65, sdy * 0.35) } else { (0.0, sdy) };
+                let sr = rf(bg.left - sp + dx, bg.top - sp * 0.65 + dy, bg.right + sp + dx, bg.bottom + sp * 0.85 + dy);
+                let srad = rad + sp * 0.85;
+                if let (Ok(outer), Ok(ring)) = (f.CreateRoundedRectangleGeometry(&comum::rr(sr, srad, srad)), f.CreatePathGeometry()) {
+                    if let Ok(sk) = ring.Open() {
+                        if outer.CombineWithGeometry(&bg_geo, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sk).is_ok() && sk.Close().is_ok() {
+                            br.SetColor(&col(0.0, 0.0, 0.0, a * st.reveal));
+                            rt.FillGeometry(&ring, &br, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // quase transparente: só para o fundo do Dock receber o clique
+    br.SetColor(&col(0.0, 0.0, 0.0, 0.004));
+    rt.FillRoundedRectangle(&comum::rr(bg, rad, rad), &br);
     let (mut leo_back, mut leo_front, mut leo_in) = (0.0, 0.0, 0.0);
     let mut shelf: Option<ID2D1PathGeometry> = None;
     if leo {
@@ -2093,14 +2187,41 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         rt.PopLayer();
     };
     if !leo && !(st.glass && backdrop::liquid()) {
-        // bordas do vidro (como no Sequoia): 1 px escuro por fora, 1 px claro logo por dentro
-        br.SetColor(&if dark { col(0.0, 0.0, 0.0, 0.40) } else { col(0.0, 0.0, 0.0, 0.10) });
-        rt.DrawRoundedRectangle(&comum::rr(rf(bg.left + px / 2.0, bg.top + px / 2.0, bg.right - px / 2.0, bg.bottom - px / 2.0), rad - px / 2.0, rad - px / 2.0), &br, px, None);
-        br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.16) } else { col(1.0, 1.0, 1.0, 0.55) });
-        rt.DrawRoundedRectangle(&comum::rr(rf(bg.left + px * 1.5, bg.top + px * 1.5, bg.right - px * 1.5, bg.bottom - px * 1.5), rad - px * 1.5, rad - px * 1.5), &br, px, None);
+        // borda escura externa + aro interno especular direcional (luz de cima + rebote sutil embaixo)
+        br.SetColor(&if dark { col(0.0, 0.0, 0.0, 0.38) } else { col(0.0, 0.0, 0.0, 0.10) });
+        rt.DrawRoundedRectangle(&comum::rr(rf(bg.left + px / 2.0, bg.top + px / 2.0, bg.right - px / 2.0, bg.bottom - px / 2.0), (rad - px / 2.0).max(0.0), (rad - px / 2.0).max(0.0)), &br, px, None);
+        let (p0, p1) = if vert() { (pt(bg.left, 0.0), pt(bg.right, 0.0)) } else { (pt(0.0, bg.top), pt(0.0, bg.bottom)) };
+        let stops = if dark {
+            [(0.0, col(1.0, 1.0, 1.0, 0.34)), (0.28, col(1.0, 1.0, 1.0, 0.12)), (0.62, col(1.0, 1.0, 1.0, 0.06)), (1.0, col(1.0, 1.0, 1.0, 0.18))]
+        } else {
+            [(0.0, col(1.0, 1.0, 1.0, 0.78)), (0.28, col(1.0, 1.0, 1.0, 0.32)), (0.62, col(1.0, 1.0, 1.0, 0.16)), (1.0, col(1.0, 1.0, 1.0, 0.44))]
+        };
+        if let Some(g) = gradient(rt, p0, p1, &stops) {
+            rt.DrawRoundedRectangle(&comum::rr(rf(bg.left + px * 1.5, bg.top + px * 1.5, bg.right - px * 1.5, bg.bottom - px * 1.5), (rad - px * 1.5).max(0.0), (rad - px * 1.5).max(0.0)), &g, px, None);
+        }
+    } else if !leo && st.reveal > 0.01 {
+        // Liquid Glass na Composição: aro interno especular sutil no topo/base (Golden Gate / Tahoe)
+        let (p0, p1) = if vert() { (pt(bg.left, 0.0), pt(bg.right, 0.0)) } else { (pt(0.0, bg.top), pt(0.0, bg.bottom)) };
+        let m = if backdrop::real() { 0.45 } else { 0.70 };
+        let stops = if dark {
+            [(0.0, col(1.0, 1.0, 1.0, 0.22 * m)), (0.30, col(1.0, 1.0, 1.0, 0.05 * m)), (0.68, col(1.0, 1.0, 1.0, 0.02 * m)), (1.0, col(1.0, 1.0, 1.0, 0.11 * m))]
+        } else {
+            [(0.0, col(1.0, 1.0, 1.0, 0.46 * m)), (0.30, col(1.0, 1.0, 1.0, 0.12 * m)), (0.68, col(1.0, 1.0, 1.0, 0.05 * m)), (1.0, col(1.0, 1.0, 1.0, 0.24 * m))]
+        };
+        if let Some(g) = gradient(rt, p0, p1, &stops) {
+            rt.DrawRoundedRectangle(&comum::rr(rf(bg.left + px * 1.5, bg.top + px * 1.5, bg.right - px * 1.5, bg.bottom - px * 1.5), (rad - px * 1.5).max(0.0), (rad - px * 1.5).max(0.0)), &g, px, None);
+        }
     }
     let baseline = bg.top + pad_top() + tile;
     let l = apps::list();
+    let fg = GetForegroundWindow();
+    let fg_dono = if fg.0.is_null() { HWND::default() } else { GetAncestor(fg, GA_ROOTOWNER) };
+    let fg_app_id: Option<String> = if !fg.0.is_null() && !IsIconic(fg).as_bool() && !apps::is_shell_window(fg) {
+        apps::of_window(if fg_dono.0.is_null() { fg } else { fg_dono }).map(|x| x.id.clone())
+    } else {
+        None
+    };
+    let fg_desk = !fg_dono.0.is_null() && mesa::is_desk_class(&shell::class_name(fg_dono));
     for i in 0..st.items.len() {
         let it = st.items[i];
         if it.kind == Kind::Sep && leo {
@@ -2122,9 +2243,28 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             continue;
         }
         if it.kind == Kind::Sep {
-            br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.22) } else { col(0.0, 0.0, 0.0, 0.18) });
             let (h, cy) = (tile * 0.93, (bg.top + bg.bottom) / 2.0);
-            rt.DrawLine(pt(it.cx, cy - h / 2.0), pt(it.cx, cy + h / 2.0), &br, 1.0, None);
+            let (y0, y1) = (cy - h / 2.0, cy + h / 2.0);
+            let (a_main, a_bevel) = if dark { (0.30, 0.22) } else { (0.20, 0.42) };
+            let main_stops = [
+                (0.0, col(0.0, 0.0, 0.0, 0.0)),
+                (0.20, col(0.0, 0.0, 0.0, a_main)),
+                (0.80, col(0.0, 0.0, 0.0, a_main)),
+                (1.0, col(0.0, 0.0, 0.0, 0.0)),
+            ];
+            let bevel_stops = [
+                (0.0, col(1.0, 1.0, 1.0, 0.0)),
+                (0.20, col(1.0, 1.0, 1.0, a_bevel)),
+                (0.80, col(1.0, 1.0, 1.0, a_bevel)),
+                (1.0, col(1.0, 1.0, 1.0, 0.0)),
+            ];
+            let bw = 1.0f32;
+            if let Some(g) = gradient(rt, pt(0.0, y0), pt(0.0, y1), &main_stops) {
+                rt.FillRoundedRectangle(&comum::rr(rf(it.cx - bw * 0.5, y0, it.cx + bw * 0.5, y1), bw * 0.5, bw * 0.5), &g);
+            }
+            if let Some(g) = gradient(rt, pt(0.0, y0), pt(0.0, y1), &bevel_stops) {
+                rt.FillRoundedRectangle(&comum::rr(rf(it.cx + bw * 0.5, y0, it.cx + bw * 0.5 + px, y1), px * 0.5, px * 0.5), &g);
+            }
             continue;
         }
         if st.dragging && i as i32 == st.press && it.kind == Kind::App {
@@ -2165,6 +2305,11 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             continue;
         }
         let dy = if it.kind == Kind::App { bounce_offset(&l[it.app as usize]) } else { 0.0 };
+        let pressed = i as i32 == st.press && !st.dragging && GetKeyState(VK_LBUTTON.0 as i32) < 0;
+        let hovered = i as i32 == st.hover && !st.dragging && !pressed;
+        let drop_hl = i as i32 == st.drop_hit;
+        let press_scale = if pressed { 0.94 } else { 1.0 };
+        let hover_dy = if hovered && !st.magnify { -(s * 0.055).max(2.0) } else { 0.0 };
         let mut b: Option<ID2D1Bitmap> = None;
         let mut mac = false;
         if it.kind == Kind::App {
@@ -2174,13 +2319,21 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         } else if it.kind == Kind::Downloads && stack_mode() {
             // Downloads como Pilha: os arquivos mais novos empilhados
             refresh_stack((st.large * k).min(256.0).round() as i32);
-            let art = s * art_win();
-            let sr = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0, it.cx + art / 2.0, baseline - (s - art) / 2.0);
+            let art = s * art_win() * press_scale;
+            let cy_base = baseline - s / 2.0 + dy + hover_dy;
+            let sr = rf(it.cx - art / 2.0, cy_base - art / 2.0, it.cx + art / 2.0, cy_base + art / 2.0);
             reflect(sr.bottom, &|| {
                 draw_stack(rt, sr);
             });
+            let uw = up(sr);
             rt.SetTransform(&base);
-            let drew = draw_stack(rt, up(sr));
+            if !leo && (pressed || (hovered && !st.magnify) || drop_hl) {
+                draw_icon_glow(rt, uw, dark, pressed, drop_hl);
+            }
+            if !leo {
+                draw_contact_shadow(rt, uw, false, dark, dy + hover_dy, tile);
+            }
+            let drew = draw_stack(rt, uw);
             rt.SetTransform(&dock_t);
             if drew {
                 continue;
@@ -2210,14 +2363,21 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             mac = b.is_some();
         }
         // ícones do pacote já têm a margem do Mac; os do Windows (recortados) ficam com o mesmo corpo visual
-        let art = s * if mac { art_pack() } else { art_win() };
-        let ir = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0 + dy, it.cx + art / 2.0, baseline - (s - art) / 2.0 + dy);
+        let art = s * if mac { art_pack() } else { art_win() } * press_scale;
+        let cy_base = baseline - s / 2.0 + dy + hover_dy;
+        let ir = rf(it.cx - art / 2.0, cy_base - art / 2.0, it.cx + art / 2.0, cy_base + art / 2.0);
         if let Some(bb) = &b {
-            reflect(baseline + dy, &|| rt.DrawBitmap(bb, Some(&ir), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None));
+            reflect(baseline + dy + hover_dy, &|| rt.DrawBitmap(bb, Some(&ir), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None));
         }
         {
             let iw = up(ir);
             rt.SetTransform(&base);
+            if !leo && (pressed || (hovered && !st.magnify) || drop_hl) {
+                draw_icon_glow(rt, iw, dark, pressed, drop_hl);
+            }
+            if !leo {
+                draw_contact_shadow(rt, iw, mac, dark, dy + hover_dy, tile);
+            }
             if let Some(bb) = &b {
                 if let Ok(dc) = rt.cast::<ID2D1DeviceContext>() {
                     dc.DrawBitmap(bb, Some(&iw), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
@@ -2245,10 +2405,6 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                     draw_badge(rt, &br, rf(iw.left + m, iw.top + m, iw.right - m, iw.bottom - m), n);
                 }
             }
-            if (i as i32 == st.press && !st.dragging && GetKeyState(VK_LBUTTON.0 as i32) < 0) || i as i32 == st.drop_hit {
-                br.SetColor(&col(0.0, 0.0, 0.0, if i as i32 == st.drop_hit { 0.25 } else { 0.35 }));
-                rt.FillRoundedRectangle(&comum::rr(iw, art * 0.22, art * 0.22), &br);
-            }
             rt.SetTransform(&dock_t);
         }
         // ponto de app aberto; o Finder, como no Mac, está sempre aberto
@@ -2265,23 +2421,55 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                 }
             } else {
                 let th = tahoe();
-                br.SetColor(&if th {
-                    if dark {
-                        col(1.0, 1.0, 1.0, 0.85)
-                    } else {
-                        col(0.05, 0.07, 0.20, 0.85)
-                    }
-                } else if dark {
-                    col(1.0, 1.0, 1.0, 0.55)
-                } else {
-                    col(0.0, 0.0, 0.0, 0.50)
-                });
+                let a_ref = &l[it.app as usize];
+                let is_fg = a_ref.wins.iter().any(|w| (w.hwnd == fg || w.hwnd == fg_dono) && !IsIconic(w.hwnd).as_bool())
+                    || fg_app_id.as_deref() == Some(a_ref.id.as_str())
+                    || (a_ref.finder && fg_desk);
                 // issue #444: "Grande" (dock_indicador_tamanho) para quem não enxerga o ponto do Mac
                 let grande = if st.indicador_grande { 1.7 } else { 1.0 };
-                let dr = (tile * if th { 0.028 } else { 0.034 }).max(1.25) * grande;
+                let dr_base = (tile * if th { 0.028 } else { 0.034 }).max(1.25) * grande;
+                let dr = if is_fg { dr_base * 1.15 } else { dr_base };
                 let dyy = bg.bottom - tile * if th { 0.088 } else { 0.068 };
+                if is_fg {
+                    let (rx, ry) = if st.indicador == 1 {
+                        ((tile * 0.28).max(6.0), (dr * 3.0).max(3.5))
+                    } else {
+                        ((dr * 3.8).max(4.5), (dr * 2.6).max(3.5))
+                    };
+                    let glow_stops = if dark {
+                        [
+                            (0.0, col(1.0, 1.0, 1.0, 0.52)),
+                            (0.45, col(0.88, 0.94, 1.0, 0.22)),
+                            (1.0, col(0.80, 0.90, 1.0, 0.0)),
+                        ]
+                    } else {
+                        [
+                            (0.0, col(1.0, 1.0, 1.0, 0.72)),
+                            (0.50, col(0.92, 0.96, 1.0, 0.28)),
+                            (1.0, col(1.0, 1.0, 1.0, 0.0)),
+                        ]
+                    };
+                    if let Some(rb) = comum::radial(rt, &glow_stops, pt(it.cx, dyy), pt(0.0, 0.0), rx, ry) {
+                        rt.FillEllipse(&ell(pt(it.cx, dyy), rx, ry), &rb);
+                    }
+                }
+                br.SetColor(&if is_fg {
+                    if th {
+                        if dark { col(1.0, 1.0, 1.0, 0.98) } else { col(0.04, 0.06, 0.18, 0.96) }
+                    } else if dark {
+                        col(1.0, 1.0, 1.0, 0.92)
+                    } else {
+                        col(0.0, 0.0, 0.0, 0.85)
+                    }
+                } else if th {
+                    if dark { col(1.0, 1.0, 1.0, 0.52) } else { col(0.05, 0.07, 0.20, 0.46) }
+                } else if dark {
+                    col(1.0, 1.0, 1.0, 0.38)
+                } else {
+                    col(0.0, 0.0, 0.0, 0.34)
+                });
                 if st.indicador == 1 {
-                    let hw = tile * 0.16;
+                    let hw = tile * if is_fg { 0.175 } else { 0.155 };
                     rt.FillRoundedRectangle(&comum::rr(rf(it.cx - hw, dyy - dr * 0.8, it.cx + hw, dyy + dr * 0.8), dr * 0.8, dr * 0.8), &br);
                 } else {
                     rt.FillEllipse(&ell(pt(it.cx, dyy), dr, dr), &br);
@@ -2336,15 +2524,56 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                 sk.Close().ok()?;
                 Some(g)
             })();
-            br.SetColor(&if dark { col(0.17, 0.17, 0.18, 0.92) } else { col(0.94, 0.94, 0.95, 0.95) });
-            match &bolha {
-                Some(g) => rt.FillGeometry(g, &br, None),
-                None => rt.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), &br),
+            // sombra suave em camadas sob a bolha
+            let (rcx, rcy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+            let (rw, rh) = ((r.right - r.left).max(1.0), (r.bottom - r.top).max(1.0));
+            let sh_layers: [(f32, f32, f32); 4] = if dark {
+                [(4.8, 2.6, 0.055), (3.0, 1.7, 0.090), (1.6, 1.0, 0.130), (0.6, 0.4, 0.165)]
+            } else {
+                [(4.8, 2.6, 0.032), (3.0, 1.7, 0.052), (1.6, 1.0, 0.080), (0.6, 0.4, 0.110)]
+            };
+            for (sp, sdy, a) in sh_layers {
+                let st_m = mat::mul(&mat::scale((rw + 2.0 * sp) / rw, (rh + 2.0 * sp) / rh, rcx, rcy), &mat::trans(0.0, sdy));
+                rt.SetTransform(&mat::mul(&st_m, &base));
+                br.SetColor(&col(0.0, 0.0, 0.0, a));
+                match &bolha {
+                    Some(g) => rt.FillGeometry(g, &br, None),
+                    None => rt.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), &br),
+                }
             }
-            br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.14) } else { col(0.0, 0.0, 0.0, 0.10) });
+            rt.SetTransform(&base);
+            let fill_stops = if dark {
+                [(0.0, col(0.20, 0.20, 0.22, 0.90)), (1.0, col(0.14, 0.14, 0.16, 0.93))]
+            } else {
+                [(0.0, col(0.98, 0.98, 0.99, 0.95)), (1.0, col(0.92, 0.92, 0.94, 0.95))]
+            };
+            if let Some(fg_b) = gradient(rt, pt(0.0, r.top), pt(0.0, r.bottom), &fill_stops) {
+                match &bolha {
+                    Some(g) => rt.FillGeometry(g, &fg_b, None),
+                    None => rt.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), &fg_b),
+                }
+            } else {
+                br.SetColor(&if dark { col(0.17, 0.17, 0.18, 0.92) } else { col(0.94, 0.94, 0.95, 0.95) });
+                match &bolha {
+                    Some(g) => rt.FillGeometry(g, &br, None),
+                    None => rt.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), &br),
+                }
+            }
+            br.SetColor(&if dark { col(0.0, 0.0, 0.0, 0.30) } else { col(0.0, 0.0, 0.0, 0.11) });
             match &bolha {
-                Some(g) => rt.DrawGeometry(g, &br, 0.8, None),
-                None => rt.DrawRoundedRectangle(&comum::rr(r, 6.0, 6.0), &br, 0.8, None),
+                Some(g) => rt.DrawGeometry(g, &br, 1.2, None),
+                None => rt.DrawRoundedRectangle(&comum::rr(r, 6.0, 6.0), &br, 1.2, None),
+            }
+            let rim_stops = if dark {
+                [(0.0, col(1.0, 1.0, 1.0, 0.34)), (0.35, col(1.0, 1.0, 1.0, 0.10)), (0.72, col(1.0, 1.0, 1.0, 0.05)), (1.0, col(1.0, 1.0, 1.0, 0.16))]
+            } else {
+                [(0.0, col(1.0, 1.0, 1.0, 0.86)), (0.35, col(1.0, 1.0, 1.0, 0.28)), (0.72, col(1.0, 1.0, 1.0, 0.14)), (1.0, col(1.0, 1.0, 1.0, 0.44))]
+            };
+            if let Some(rg_b) = gradient(rt, pt(0.0, r.top), pt(0.0, r.bottom), &rim_stops) {
+                match &bolha {
+                    Some(g) => rt.DrawGeometry(g, &rg_b, 0.85, None),
+                    None => rt.DrawRoundedRectangle(&comum::rr(r, 6.0, 6.0), &rg_b, 0.85, None),
+                }
             }
             br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.92) } else { col(0.0, 0.0, 0.0, 0.85) });
             rt.DrawText(&t, tfl, &r, &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
