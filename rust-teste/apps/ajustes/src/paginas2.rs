@@ -525,9 +525,20 @@ pub fn ilha_dinamica() -> Page {
             2 => "notificacao",
             _ => "notch",
         })));
-        // o tamanho da ilha aberta (pedido de 01/12/2026): a de sempre ou o painel do assistente, como o app do vídeo
-        ilha.push(popup("Tamanho ao abrir", &["Normal", "Grande (painel com barra lateral)"], || if setting("ilha_tamanho", "normal") == "grande" { 1 } else { 0 }, |i| {
-            set_setting("ilha_tamanho", if i == 1 { "grande" } else { "normal" })
+        // o tamanho da ilha aberta (normal, médio com painel compacto, ou grande)
+        ilha.push(popup("Tamanho ao abrir", &["Normal", "Médio (painel compacto)", "Grande (painel com barra lateral)"], || match setting("ilha_tamanho", "normal").as_str() {
+            "medio" => 1,
+            "grande" => 2,
+            _ => 0,
+        }, |i| {
+            set_setting("ilha_tamanho", match i { 1 => "medio", 2 => "grande", _ => "normal" })
+        }));
+        ilha.push(popup("Design do painel", &["Limpo (utilitários)", "Estilo Flow (burbuja)", "Assistente (com mascote e IA)"], || match setting("ilha_painel_estilo", "limpo").as_str() {
+            "flow" => 1,
+            "assistente" => 2,
+            _ => 0,
+        }, |i| {
+            set_setting("ilha_painel_estilo", match i { 1 => "flow", 2 => "assistente", _ => "limpo" })
         }));
         ilha.push(toggle("Abrir ao passar o ponteiro", is1("ilha_passar", "1"), flag_set_rb("ilha_passar"), ""));
         // issue #468: o fundo de vidro (já existia no WacOS em C++)
