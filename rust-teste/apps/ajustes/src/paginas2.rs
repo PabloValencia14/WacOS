@@ -533,12 +533,12 @@ pub fn ilha_dinamica() -> Page {
         }, |i| {
             set_setting("ilha_tamanho", match i { 1 => "medio", 2 => "grande", _ => "normal" })
         }));
-        ilha.push(popup("Design do painel", &["Limpo (utilitários)", "Estilo Flow (burbuja)", "Assistente (com mascote e IA)"], || match setting("ilha_painel_estilo", "limpo").as_str() {
-            "flow" => 1,
+        ilha.push(popup("Design do painel", &["Limpo (utilitários)", "Sóbrio (grafite mate)", "Assistente (com mascote e IA)"], || match setting("ilha_painel_estilo", "limpo").as_str() {
+            "sobrio" | "flow" => 1,
             "assistente" => 2,
             _ => 0,
         }, |i| {
-            set_setting("ilha_painel_estilo", match i { 1 => "flow", 2 => "assistente", _ => "limpo" })
+            set_setting("ilha_painel_estilo", match i { 1 => "sobrio", 2 => "assistente", _ => "limpo" })
         }));
         ilha.push(toggle("Abrir ao passar o ponteiro", is1("ilha_passar", "1"), flag_set_rb("ilha_passar"), ""));
         // issue #468: o fundo de vidro (já existia no WacOS em C++)

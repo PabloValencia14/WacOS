@@ -142,7 +142,7 @@
 { L"Tamanho ao abrir", L"Size when open" },
 { L"Design do painel", L"Expanded panel design" },
 { L"Limpo (utilitários)", L"Clean (utilities)" },
-{ L"Estilo Flow (burbuja)", L"Flow style (bubble)" },
+{ L"Sóbrio (grafite mate)", L"Sober (matte graphite)" },
 { L"Assistente (com mascote e IA)", L"Assistant (with mascot & AI)" },
 { L"Médio (painel compacto)", L"Medium (compact panel)" },
 { L"Grande (painel com barra lateral)", L"Large (panel with a sidebar)" },

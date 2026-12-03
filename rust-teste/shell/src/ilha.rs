@@ -2842,12 +2842,45 @@ fn ia_pergunta(q: String) {
 fn fonts() -> Fonts {
     s().fonts.clone().unwrap()
 }
+fn is_sobrio() -> bool {
+    matches!(s().painel_estilo.as_str(), "sobrio" | "flow")
+}
+fn is_emoji_char(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x200D | 0x20E3 | 0xFE0E..=0xFE0F | 0x2600..=0x27BF | 0x1F000..=0x1FAFF
+    )
+}
+fn strip_emojis(t: &str) -> std::borrow::Cow<'_, str> {
+    if !t.chars().any(is_emoji_char) {
+        return std::borrow::Cow::Borrowed(t);
+    }
+    let mut out = String::with_capacity(t.len());
+    let mut prev_space = false;
+    for ch in t.chars() {
+        if is_emoji_char(ch) {
+            continue;
+        }
+        if ch == ' ' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    std::borrow::Cow::Owned(out.trim().to_string())
+}
 unsafe fn text(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, t: &str, tf: &IDWriteTextFormat, r: RectF, c: Cor) {
-    if t.is_empty() {
+    let clean = strip_emojis(t);
+    if clean.is_empty() {
         return;
     }
     br.SetColor(&tinta(&c));
-    dc.DrawText(&w(t), tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    dc.DrawText(&w(&clean), tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
 }
 unsafe fn glyph(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, g: u16, tf: &IDWriteTextFormat, r: RectF, c: Cor) {
     br.SetColor(&tinta(&c));
@@ -5988,7 +6021,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let tc = cor_da_capa_suave();
     let claro = clarear(tc, 0.7);
     // a capa e a sombra colorida embaixo dela
-    let art_sz = if compact_h { 108.0 } else { 148.0 };
+    let art_sz = if compact_h { 96.0 } else { 148.0 };
     let art = rf(l, tp + 4.0, l + art_sz, tp + 4.0 + art_sz);
     if has {
         mancha(dc, pt((art.left + art.right) / 2.0, art.bottom - 2.0), art_sz * 0.56, art_sz * 0.23, col(tc.r, tc.g, tc.b, 0.62));
@@ -6003,18 +6036,22 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         let et = format!("{} {}", tr("Tocando no"), nome_do_app_tocando()).to_uppercase();
         let fe = fonte_painel(9.0, DWRITE_FONT_WEIGHT_BOLD);
         let ew = largura_texto(&et, &fe) + 16.0;
-        let pr = rf(x, tp + 10.0, (x + ew).min(r), tp + 27.0);
+        let pr = rf(x, tp + if compact_h { 2.0 } else { 10.0 }, (x + ew).min(r), tp + if compact_h { 18.0 } else { 27.0 });
         br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.10)));
         dc.FillRoundedRectangle(&comum::rr(pr, 7.5, 7.5), br);
         br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.12)));
         dc.DrawRoundedRectangle(&comum::rr(pr, 7.5, 7.5), br, 0.8, None);
         text(dc, br, &et, &fe, rf(pr.left + 8.0, pr.top, pr.right - 4.0, pr.bottom), clarear(tc, 0.8));
     }
-    text(dc, br, &if has { st.m.title.clone() } else { tr("Nada tocando") }, &fonte_painel(22.0, DWRITE_FONT_WEIGHT_EXTRA_BOLD), rf(x, tp + 32.0, r, tp + 62.0), WHITE);
+    let title_y = tp + if compact_h { if has { 20.0 } else { 14.0 } } else { 32.0 };
+    let title_sz = if compact_h { 18.0 } else { 22.0 };
+    text(dc, br, &if has { st.m.title.clone() } else { tr("Nada tocando") }, &fonte_painel(title_sz, DWRITE_FONT_WEIGHT_EXTRA_BOLD), rf(x, title_y, r, title_y + 26.0), WHITE);
     if has {
-        text(dc, br, &st.m.artist.clone(), &fonte_painel(12.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, tp + 63.0, r, tp + 81.0), claro);
+        let art_y = title_y + if compact_h { 25.0 } else { 31.0 };
+        text(dc, br, &st.m.artist.clone(), &fonte_painel(12.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, art_y, r, art_y + 18.0), claro);
     } else if simpmusic_aumid().is_some() {
-        let btn = rf(x, tp + 72.0, (x + 138.0).min(r), tp + 98.0);
+        let btn_y = title_y + if compact_h { 34.0 } else { 40.0 };
+        let btn = rf(x, btn_y, (x + 138.0).min(r), btn_y + 26.0);
         chip(dc, br, btn, 13.0, if hover(HitId::Art, 1) { 1.0 } else { 0.0 });
         text(dc, br, &tr_pick("Abrir SimpMusic", "Open SimpMusic"), &f.small_c, btn, WHITE);
         add_hit(HitId::Art, btn, 1);
@@ -6024,7 +6061,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let tl = has && len > 1.0;
     let pos = if has { (st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len.max(0.0)) } else { 0.0 };
     if has {
-        let ty = tp + if compact_h { 78.0 } else { 106.0 };
+        let ty = tp + if compact_h { 76.0 } else { 106.0 };
         let trk = rf(x, ty - 1.8, r, ty + 1.8);
         br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.16)));
         dc.FillRoundedRectangle(&comum::rr(trk, 1.8, 1.8), br);
@@ -6045,7 +6082,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         }
     }
     // os botões: a letra à esquerda, anterior / play grande / próxima no meio, o volume à direita
-    let cy = art.bottom + if compact_h { 24.0 } else { 36.0 };
+    let cy = art.bottom + if compact_h { 26.0 } else { 36.0 };
     let cx = (l + r) / 2.0 - 30.0;
     let ink = if has { WHITE } else { GRAY2 };
     let lr_ = around(l + 16.0, cy, 32.0, 32.0);
@@ -6077,8 +6114,9 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     if has {
         mancha(dc, pt(cx, cy + 10.0), 40.0, 22.0, col(tc.r, tc.g, tc.b, 0.5)); // a sombra colorida do play
     }
+    let play_r = if compact_h { 21.0 } else { 23.5 };
     br.SetColor(&tinta(&if has { col(1.0, 1.0, 1.0, if hover(HitId::Play, 0) || st.press_hit == HitId::Play { 0.88 } else { 1.0 }) } else { col(1.0, 1.0, 1.0, 0.25) }));
-    dc.FillEllipse(&ell(pt(cx, cy), 23.5, 23.5), br);
+    dc.FillEllipse(&ell(pt(cx, cy), play_r, play_r), br);
     let escuro = col(tc.r * 0.15, tc.g * 0.12, tc.b * 0.12, 1.0);
     if st.m.playing {
         sym(dc, br, "pause.fill", around(cx, cy, 15.0, 18.0), escuro);
@@ -6125,7 +6163,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         add_hit(HitId::AppVol, rf(vr.left - 6.0, cy - 11.0, vr.right + 6.0, cy + 11.0), 0);
     }
     // a letra (se ligada), biblioteca SimpMusic e visualizador embaixo
-    let mut vt = cy + if compact_h { 26.0 } else { 32.0 };
+    let mut vt = cy + if compact_h { 27.0 } else { 32.0 };
     if has && letra_h() > 0.0 {
         text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l, vt, r, vt + 18.0), col(1.0, 1.0, 1.0, 0.86));
         vt += 20.0;
@@ -6559,6 +6597,14 @@ fn luz_pausa(on: bool) -> bool {
 /// a cor dos cartões no Meia-noite
 const NAVY: Cor = Cor { r: 0.42, g: 0.52, b: 1.0, a: 1.0 };
 unsafe fn cartao(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, rad: f32, quente: bool) {
+    if is_sobrio() && !LUZ.load(std::sync::atomic::Ordering::Relaxed) {
+        let rr_ = rad.min(12.0);
+        br.SetColor(&tinta(&hexcor(0x18181b, if quente { 0.98 } else { 0.92 })));
+        dc.FillRoundedRectangle(&comum::rr(r, rr_, rr_), br);
+        br.SetColor(&tinta(&hexcor(0x2b2b2f, if quente { 1.0 } else { 0.85 })));
+        dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), rr_, rr_), br, 1.0, None);
+        return;
+    }
     match visual_ilha() {
         1 => {
             br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if quente { 0.075 } else { 0.045 })));
@@ -6757,7 +6803,9 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     // o fundo: manchas grandes e suaves (a cor do mascote, ou a da capa na Música). Desde 01/12/2026 sem a barra lateral
     // de seções (pedido: "mudar um pouco pra não ficar igual ao vídeo"): em cima, o mascote com o nome e o estado à
     // esquerda e o trilho de ícones redondos à direita, com a seção escolhida virando uma pílula com o nome
-    draw_manchas(dc, rf(b.left, b.top - 8.0, b.right, b.bottom + 8.0));
+    if !is_sobrio() {
+        draw_manchas(dc, rf(b.left, b.top - 8.0, b.right, b.bottom + 8.0));
+    }
     let a = ia();
     let assist = a.on || st.painel_estilo == "assistente";
     let header_r = if assist {
@@ -6810,11 +6858,8 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
         nome_r + 6.0
     } else {
         let cur_name = secao_atual().map(|i| tr(SECOES[i].0)).unwrap_or_else(|| tr("Ilha Dinâmica"));
-        if st.painel_estilo == "flow" {
-            let dot_c = if st.flow.recording { hexcor(0xff7464, 1.0) } else { hexcor(0xb9e957, 1.0) };
-            br.SetColor(&tinta(&dot_c));
-            dc.FillEllipse(&ell(pt(l + 11.0, top + 18.0), 4.0, 4.0), br);
-            text(dc, br, &cur_name, &fonte_painel(15.0, DWRITE_FONT_WEIGHT_BOLD), rf(l + 22.0, top + 7.0, l + 148.0, top + 29.0), hexcor(0xf1f4e8, 1.0));
+        if is_sobrio() {
+            text(dc, br, &cur_name, &fonte_painel(15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l + 6.0, top + 7.0, l + 146.0, top + 29.0), hexcor(0xf1f4e8, 1.0));
         } else {
             text(dc, br, &cur_name, &fonte_painel(15.0, DWRITE_FONT_WEIGHT_BOLD), rf(l + 6.0, top + 7.0, l + 146.0, top + 29.0), WHITE);
         }
@@ -6958,7 +7003,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                     sym(dc, br, "timer", rf(rx + 3.0, cy - 5.0, rx + 13.0, cy + 5.0), ORANGE);
                 }
             }
-            draw_t3_wing(dc, br, closed_box, if st.t_run { wing_r - 50.0 } else { wing_r - 22.0 }, cy);
+            draw_t3_wing(dc, br, closed_box, if st.t_run { wing_r - 64.0 } else { wing_r - 24.0 }, cy);
             if st.t_run {
                 text(dc, br, &clock(timer_left() / 1000.0), &f.wing_r, rf(wing_r - 60.0, cy - 8.0, wing_r, cy + 8.0), if st.t_paused { GRAY } else { ORANGE });
             } else {
@@ -7244,7 +7289,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     if painel_grande {
         fill = col(0.0, 0.0, 0.0, 1.0);
     }
-    if (st.painel_estilo == "flow" || st.mode == Mode::FlowLive) && !usa_vidro() {
+    if (is_sobrio() || st.mode == Mode::FlowLive) && !usa_vidro() {
         fill = hexcor(0x101012, 0.98);
     }
     if usa_vidro() {
