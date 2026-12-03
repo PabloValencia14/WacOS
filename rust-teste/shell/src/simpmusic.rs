@@ -8,7 +8,6 @@ use std::sync::{Mutex, OnceLock};
 use comum::windows::core::*;
 use comum::windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use comum::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use comum::w;
 
 use crate::shell;
 
