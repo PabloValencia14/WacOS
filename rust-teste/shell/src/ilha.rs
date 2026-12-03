@@ -3203,7 +3203,7 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
         if i == TAB_IA && !ia().on {
             continue;
         }
-        if i == TAB_T3 && !t3_active() && st.tab != TAB_T3 {
+        if i == TAB_T3 && !st.t3.server_alive && st.t3.threads.is_empty() && st.tab != TAB_T3 {
             continue;
         }
         if i == TAB_FLOW && !st.flow.available && !st.flow.running && st.tab != TAB_FLOW {
@@ -7111,7 +7111,7 @@ fn secao_visivel(i: usize) -> bool {
     }
     if tab == TAB_T3 {
         let st = s();
-        return t3_active() || st.tab == TAB_T3;
+        return st.t3.server_alive || !st.t3.threads.is_empty() || st.tab == TAB_T3;
     }
     if tab == TAB_FLOW {
         let st = s();
