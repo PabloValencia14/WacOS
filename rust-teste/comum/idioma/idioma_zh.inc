@@ -321,7 +321,7 @@
 { L"O visual do painel da Ilha. Troca na hora.", L"岛面板的外观，立即切换。" },
 { L"Premium", L"高级" },
 { L"Meia-noite", L"午夜" },
-{ L"Liso, cinza e discreto, como os apps da Apple", L"像 Apple 应用一样简洁低调的灰色" },
+{ L"Fundo fosco, contornos precisos e acento lima; sem brilho", L"哑光表面、利落轮廓和单一青柠色点缀，不加光晕" },
 { L"Manchas de cor, degradês e o brilho da Siri", L"色块、渐变和 Siri 光晕" },
 { L"Preto puro, só contornos e ícones vazados", L"纯黑、只有轮廓和镂空图标" },
 { L"Azul-marinho, ícones redondos e destaque cheio", L"海军蓝、圆形图标和实色强调" },

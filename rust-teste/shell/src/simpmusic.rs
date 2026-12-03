@@ -365,6 +365,10 @@ pub fn is_installed() -> bool {
         .any(|a| a.id.to_ascii_lowercase().contains("simpmusic") || a.name.eq_ignore_ascii_case("SimpMusic"))
 }
 
+pub fn has_items() -> bool {
+    !cache().lock().unwrap().items.is_empty()
+}
+
 pub fn items() -> Vec<SimpItem> {
     let now = unsafe { comum::windows::Win32::System::SystemInformation::GetTickCount64() };
     let mut c = cache().lock().unwrap();

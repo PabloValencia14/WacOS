@@ -120,7 +120,7 @@
 { L"O visual do painel da Ilha. Troca na hora.", L"Giao diện bảng Đảo. Đổi ngay." },
 { L"Premium", L"Cao cấp" },
 { L"Meia-noite", L"Nửa đêm" },
-{ L"Liso, cinza e discreto, como os apps da Apple", L"Phẳng, xám và kín đáo như ứng dụng Apple" },
+{ L"Fundo fosco, contornos precisos e acento lima; sem brilho", L"Bề mặt lì, đường nét rõ và một điểm nhấn xanh chanh. Không phát sáng" },
 { L"Manchas de cor, degradês e o brilho da Siri", L"Mảng màu, chuyển sắc và ánh Siri" },
 { L"Preto puro, só contornos e ícones vazados", L"Đen tuyền, chỉ viền và biểu tượng rỗng" },
 { L"Azul-marinho, ícones redondos e destaque cheio", L"Xanh hải quân, biểu tượng tròn và màu nhấn đặc" },

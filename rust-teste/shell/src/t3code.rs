@@ -1487,11 +1487,51 @@ fn runtime_endpoint() -> (String, u16) {
     (host, port)
 }
 
-fn dispatch_command(rpc_envelope: String) {
+fn output_with_timeout(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn dispatch_command(rpc_envelope: String, done: impl FnOnce(bool) + Send + 'static) {
     use std::io::Write;
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
-    std::thread::spawn(move || {
+    use std::sync::{Arc, Mutex};
+
+    type Completion = Box<dyn FnOnce(bool) + Send + 'static>;
+    let completion: Arc<Mutex<Option<Completion>>> = Arc::new(Mutex::new(Some(Box::new(done))));
+    let worker_completion = Arc::clone(&completion);
+    let worker = std::thread::Builder::new().spawn(move || {
+        let finish = |ok: bool| {
+            let callback = worker_completion
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(callback) = callback {
+                callback(ok);
+            }
+        };
         let (host, port) = runtime_endpoint();
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
         let t3_cmd = home
@@ -1507,50 +1547,67 @@ fn dispatch_command(rpc_envelope: String) {
         if let Some(h) = &home {
             t3_proc.current_dir(h);
         }
-        let token = t3_proc
-            .creation_flags(0x0800_0000)
-            .output()
-            .ok()
+        let token = output_with_timeout(
+            t3_proc.creation_flags(0x0800_0000),
+            std::time::Duration::from_secs(8),
+        )
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
         if token.is_empty() {
+            finish(false);
             return;
         }
         let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
         let ticket_url = format!("http://{host}:{port}/api/auth/websocket-ticket/rpc");
         let auth_hdr = format!("Authorization: Bearer {token}");
-        let ticket_raw = std::process::Command::new(format!("{sys}\\System32\\curl.exe"))
-            .args(["-s", "-X", "POST", "-H", &auth_hdr, &ticket_url])
-            .creation_flags(0x0800_0000)
-            .output()
-            .ok()
+        let mut ticket_request = std::process::Command::new(format!("{sys}\\System32\\curl.exe"));
+        ticket_request
+            .args(["-fsS", "--max-time", "5", "-X", "POST", "-H", &auth_hdr, &ticket_url])
+            .creation_flags(0x0800_0000);
+        let ticket_raw = output_with_timeout(&mut ticket_request, std::time::Duration::from_secs(7))
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
         let Some(ticket) = json_object_field(&ticket_raw, "ticket") else {
+            finish(false);
             return;
         };
         let ws_url = format!("ws://{host}:{port}/ws?orchestrationProtocol=2&wsTicket={ticket}");
         let ps = format!(
-            "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; $msg=[Console]::In.ReadToEnd(); $ws=New-Object System.Net.WebSockets.ClientWebSocket; $ct=[System.Threading.CancellationToken]::None; $ws.ConnectAsync([Uri]'{ws_url}',$ct).GetAwaiter().GetResult(); $b=[System.Text.Encoding]::UTF8.GetBytes($msg); $ws.SendAsync((New-Object System.ArraySegment[byte](,$b)),[System.Net.WebSockets.WebSocketMessageType]::Text,$true,$ct).GetAwaiter().GetResult(); $rb=New-Object byte[] 4096; $null=$ws.ReceiveAsync((New-Object System.ArraySegment[byte](,$rb)),$ct).GetAwaiter().GetResult(); $ws.Dispose()"
+            "$ErrorActionPreference='Stop'; [Console]::InputEncoding=[System.Text.Encoding]::UTF8; $msg=[Console]::In.ReadToEnd(); $ws=New-Object System.Net.WebSockets.ClientWebSocket; $cts=New-Object System.Threading.CancellationTokenSource; $cts.CancelAfter(8000); $ct=$cts.Token; try {{ [void]$ws.ConnectAsync([Uri]'{ws_url}',$ct).GetAwaiter().GetResult(); $b=[System.Text.Encoding]::UTF8.GetBytes($msg); [void]$ws.SendAsync((New-Object System.ArraySegment[byte](,$b)),[System.Net.WebSockets.WebSocketMessageType]::Text,$true,$ct).GetAwaiter().GetResult(); $rb=New-Object byte[] 1024; $sb=New-Object System.IO.MemoryStream; do {{ $seg=New-Object System.ArraySegment[byte](,$rb); $result=$ws.ReceiveAsync($seg,$ct).GetAwaiter().GetResult(); if ($result.MessageType -ne [System.Net.WebSockets.WebSocketMessageType]::Text) {{ throw 'Unexpected RPC response type' }}; $sb.Write($rb,0,$result.Count); if ($sb.Length -gt 1048576) {{ throw 'RPC response too large' }} }} while (-not $result.EndOfMessage); $reply=[System.Text.Encoding]::UTF8.GetString($sb.ToArray()) | ConvertFrom-Json; if ($reply._tag -ne 'Exit' -or $reply.requestId -ne '1' -or $reply.exit._tag -ne 'Success') {{ throw 'RPC response was not a matching success' }}; [Console]::Out.Write('OK') }} finally {{ $ws.Dispose(); $cts.Dispose(); if ($sb) {{ $sb.Dispose() }} }}"
         );
         let mut cmd = std::process::Command::new("powershell");
         cmd.args(["-NoProfile", "-Command", &ps])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(0x0800_0000);
-        if let Ok(mut child) = cmd.spawn() {
+        let success = if let Ok(mut child) = cmd.spawn() {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(rpc_envelope.as_bytes());
             }
-            let _ = child.wait();
-        }
+            child
+                .wait_with_output()
+                .map(|output| output.status.success() && output.stdout == b"OK")
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        finish(success);
     });
+    if worker.is_err() {
+        let callback = completion
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(callback) = callback {
+            callback(false);
+        }
+    }
 }
 
-pub fn respond_approval(thread_id: &str, request_id: &str, decision: &str) {
+pub fn respond_approval(thread_id: &str, request_id: &str, decision: &str, done: impl FnOnce(bool) + Send + 'static) {
     let cmd_id = format!("wacos-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let body = format!(
         "{{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"orchestration.dispatchCommand\",\"payload\":{{\"type\":\"runtime-request.respond\",\"commandId\":\"{}\",\"threadId\":\"{}\",\"requestId\":\"{}\",\"decision\":\"{}\"}},\"headers\":[]}}",
@@ -1559,10 +1616,10 @@ pub fn respond_approval(thread_id: &str, request_id: &str, decision: &str) {
         json_escape(request_id),
         json_escape(decision)
     );
-    dispatch_command(body);
+    dispatch_command(body, done);
 }
 
-pub fn respond_user_input(thread_id: &str, request_id: &str, question_id: &str, answer: &str) {
+pub fn respond_user_input(thread_id: &str, request_id: &str, question_id: &str, answer: &str, done: impl FnOnce(bool) + Send + 'static) {
     let cmd_id = format!("wacos-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let body = format!(
         "{{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"orchestration.dispatchCommand\",\"payload\":{{\"type\":\"runtime-request.respond\",\"commandId\":\"{}\",\"threadId\":\"{}\",\"requestId\":\"{}\",\"answers\":{{\"{}\":\"{}\"}}}},\"headers\":[]}}",
@@ -1572,7 +1629,7 @@ pub fn respond_user_input(thread_id: &str, request_id: &str, question_id: &str, 
         json_escape(question_id),
         json_escape(answer)
     );
-    dispatch_command(body);
+    dispatch_command(body, done);
 }
 
 pub fn focus_app() {

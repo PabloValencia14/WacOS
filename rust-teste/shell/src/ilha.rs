@@ -104,6 +104,7 @@ const TM_T3: usize = 147;
 const WM_IL_T3: u32 = WM_APP + 79;
 const WM_IL_FLOW: u32 = WM_APP + 80;
 const WM_IL_SIMP: u32 = WM_APP + 81;
+const WM_IL_T3_REPLY: u32 = WM_APP + 82;
 /// a pessoa falou por cima da resposta (voz::vigia_interrupcao): a Ilha já se calou e a gravação segue
 const WM_IL_INTERROMPE: u32 = WM_APP + 31;
 static SEM_OUVIR: AtomicBool = AtomicBool::new(false);
@@ -235,7 +236,8 @@ fn wmax() -> f32 {
     if ia().grande { WMAX0.max(panel_w() + 38.0 + 40.0) } else { WMAX0 }
 }
 fn hmax() -> f32 {
-    if ia().grande { HMAX0.max(s().bar_pt + 40.0 + panel_h() + 30.0) } else { HMAX0 }
+    let base = if ia().grande { HMAX0.max(s().bar_pt + 70.0 + expanded_panel_limit()) } else { HMAX0 };
+    if s().mode == Mode::T3Prompt { base.max(s().h.t + 40.0) } else { base }
 }
 const PILL_H: f32 = 22.0;
 const OPEN_W: f32 = 300.0;
@@ -245,6 +247,13 @@ const WING_ACT: f32 = 12.0;
 const WING_HUD: f32 = 18.0;
 const CLIP_MAX: usize = 20;
 const CLIP_ROWS: usize = 4;
+const CLIP_ROW_H: f32 = 23.0;
+const PANEL_TOP: f32 = 48.0;
+const PANEL_BOTTOM: f32 = 10.0;
+const FLOW_ROW_H: f32 = 58.0;
+const FLOW_FOOTER: f32 = 28.0;
+const FLOW_HISTORY_TOP: f32 = 56.0;
+const FLOW_ROW_GAP: f32 = 6.0;
 const CLIP_ARQS: char = '\u{1}';
 
 /// mola do SwiftUI (resposta, amortecimento), integrada por quadro: pode trocar de alvo no meio
@@ -403,6 +412,8 @@ enum HitId {
     T3PromptClose,
     SimpItem,
     FlowWing,
+    FlowPage,
+    T3Page,
     FlowItem,
     FlowFocus,
 }
@@ -534,6 +545,13 @@ struct S {
     t3_reply: String,
     t3_reply_focus: bool,
     t3_prompt_hidden: String,
+    t3_sending: Option<String>,
+    t3_reply_error: Option<String>,
+    panel_keyboard_from: Option<HWND>,
+    panel_key_hit: Option<(HitId, i32)>,
+    flow_scroll: usize,
+    flow_rows: usize,
+    flow_copy_feedback: Option<(i64, bool)>,
     flow: flow::Snapshot,
     flow_signal_energy: f64,
     flow_signal_phase: f64,
@@ -641,6 +659,13 @@ fn s() -> &'static mut S {
         t3_reply: String::new(),
         t3_reply_focus: false,
         t3_prompt_hidden: String::new(),
+        t3_sending: None,
+        t3_reply_error: None,
+        panel_keyboard_from: None,
+        panel_key_hit: None,
+        flow_scroll: 0,
+        flow_rows: 0,
+        flow_copy_feedback: None,
         flow: flow::Snapshot::default(),
         flow_signal_energy: 0.0,
         flow_signal_phase: 0.0,
@@ -1696,6 +1721,25 @@ fn t3_prompt_body_h(p: &t3code::PendingPrompt) -> f32 {
     }
     h + 16.0
 }
+fn notch_text(pt: &str, en: &str, es: &str) -> String {
+    if comum::idioma::code() == "es" { es.to_owned() } else { tr_pick(pt, en) }
+}
+
+fn send_t3_prompt(p: &t3code::PendingPrompt, answer: &str, approval: bool) {
+    if s().t3_sending.is_some() {
+        return;
+    }
+    s().t3_sending = Some(p.request_id.clone());
+    s().t3_reply_error = None;
+    let done = |ok| { post(WM_IL_T3_REPLY, usize::from(ok), 0); };
+    if approval {
+        t3code::respond_approval(&p.thread_id, &p.request_id, answer, done);
+    } else {
+        t3code::respond_user_input(&p.thread_id, &p.request_id, &p.question_id, answer, done);
+    }
+    paint();
+}
+
 fn t3_reply_focus_set(on: bool) {
     let st = s();
     if st.t3_reply_focus == on {
@@ -1770,13 +1814,89 @@ fn ia_corpo() -> f32 {
     let a = ia();
     IA_ROW + if a.fase == IaFase::Resposta && a.resp_h > 0.0 { a.resp_h + 12.0 } else { 0.0 }
 }
+fn expanded_panel_limit() -> f32 {
+    panel_h().max(392.0 * panel_z())
+}
+fn expanded_panel_gap() -> f32 {
+    if notch() { 4.0 } else { 6.0 }
+}
+fn compact_body_height() -> f32 {
+    let st = s();
+    match st.tab {
+        TAB_TIMER => if st.t_run { 98.0 } else { 92.0 },
+        TAB_CLIP if st.clips.is_empty() => 74.0,
+        TAB_CLIP => 12.0 + CLIP_ROW_H * st.clips.len().min(CLIP_ROWS) as f32,
+        TAB_FLOW => 36.0 + 35.0 * st.flow.recent.len().min(2) as f32
+            + if st.flow.recent.len() > 2 { FLOW_FOOTER } else { 0.0 },
+        TAB_T3 if st.t3.threads.is_empty() => 92.0,
+        TAB_T3 => 33.0 + 24.0 * st.t3.threads.len().min(3) as f32,
+        TAB_HOME => BODY_H + letra_h(),
+        _ => BODY_H,
+    }
+}
+fn expanded_panel_height() -> f32 {
+    let st = s();
+    let z = panel_z();
+    let chrome = expanded_panel_gap() + (PANEL_TOP + PANEL_BOTTOM) * z;
+    let max_content = (expanded_panel_limit() - chrome) / z;
+    let content = match st.tab {
+        TAB_HOME => {
+            let library = simpmusic::has_items();
+            if !st.m.has && !library {
+                80.0
+            } else if st.m.has {
+                let player = if z > PANEL_Z_MEDIO { 222.0 } else { 154.0 };
+                let library_h = if library { 60.0 } else { 0.0 };
+                let lyrics_h = if letra_h() > 0.0 { 20.0 } else { 0.0 };
+                player + library_h + lyrics_h + 64.0
+            } else {
+                222.0
+            }
+        }
+        TAB_TIMER => if st.t_run { 204.0 } else { 300.0 },
+        TAB_CLIP if st.clips.is_empty() => 80.0,
+        TAB_CLIP => CLIP_PANEL_HEADER + (CLIP_PANEL_ROW + CLIP_PANEL_GAP) * st.clips.len().min(6) as f32 - CLIP_PANEL_GAP,
+        TAB_SHELF => 136.0,
+        TAB_FLOW if st.flow.recent.is_empty() => 106.0,
+        TAB_FLOW => {
+            let pitch = FLOW_ROW_H + FLOW_ROW_GAP;
+            let total = st.flow.recent.len();
+            let need = FLOW_HISTORY_TOP + pitch * total as f32 - FLOW_ROW_GAP + 1.0;
+            if need <= max_content {
+                need
+            } else {
+                let rows = ((max_content - FLOW_HISTORY_TOP - FLOW_FOOTER + FLOW_ROW_GAP - 1.0) / pitch).floor().max(1.0);
+                FLOW_HISTORY_TOP + pitch * rows - FLOW_ROW_GAP + FLOW_FOOTER + 1.0
+            }
+        }
+        TAB_T3 => {
+            let selected = st.t3_sel.min(st.t3.threads.len().saturating_sub(1));
+            if let Some(thread) = st.t3.threads.get(selected) {
+                let deck = if st.t3.threads.len() > 1 { 80.0 } else { 0.0 };
+                let metadata = if !thread.branch.is_empty() || !thread.elapsed.is_empty() { 18.0 } else { 4.0 };
+                let section = |rows: usize, tail: f32| {
+                    if rows == 0 { 0.0 } else { 16.0 + 17.0 * rows.min(4) as f32 + tail }
+                };
+                2.0 + deck + 38.0 + 16.0 + metadata
+                    + section(thread.activity_feed.len(), 4.0)
+                    + section(thread.plan_steps.len(), 0.0)
+                    + 12.0
+            } else {
+                86.0
+            }
+        }
+        TAB_IA if ia().sub == SUB_CONTROLE => 274.0,
+        _ => return panel_h(),
+    };
+    (chrome + content.min(max_content) * z).ceil()
+}
 fn size_of(m: Mode) -> Size {
     let st = s();
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
     let t3w = if t3_active() { 30.0 } else { 0.0 };
     if m == Mode::Open && ia().grande {
         // o painel do assistente
-        let (pw, ph) = (panel_w(), panel_h());
+        let (pw, ph) = (panel_w(), expanded_panel_height());
         return if !notch() {
             let r = if liquid::golden() { 30.0 } else if liquid::leopard() { 12.0 } else { 24.0 };
             sz(pw, 28.0 + ph, r, r)
@@ -1817,6 +1937,7 @@ fn size_of(m: Mode) -> Size {
         };
     }
     let t3_idle = m == Mode::Idle && t3_active() && !st.flow.recording;
+    let body_h = if m == Mode::Open { compact_body_height() } else { BODY_H };
     if notch() {
         let h = st.bar_pt;
         if liquid::leopard() {
@@ -1827,7 +1948,7 @@ fn size_of(m: Mode) -> Size {
                 Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 0.0, 6.0),
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
-                Mode::Open => sz(OPEN_W, h + BODY_H + letra_h(), 0.0, 10.0),
+                Mode::Open => sz(OPEN_W, h + body_h, 0.0, 10.0),
                 Mode::Hidden | Mode::Ia | Mode::FlowLive | Mode::T3Prompt => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
             };
         }
@@ -1837,7 +1958,7 @@ fn size_of(m: Mode) -> Size {
             Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 6.0, 9.0),
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
-            Mode::Open => sz(OPEN_W + 38.0, h + BODY_H + letra_h(), 19.0, if visual_ilha() == 0 { 16.0 } else { 24.0 }), // com as orelhas
+            Mode::Open => sz(OPEN_W + 38.0, h + body_h, 19.0, if visual_ilha() == 0 { 16.0 } else { 24.0 }), // com as orelhas
             Mode::Hidden | Mode::Ia | Mode::FlowLive | Mode::T3Prompt => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
         };
     }
@@ -1857,7 +1978,7 @@ fn size_of(m: Mode) -> Size {
             } else {
                 24.0
             };
-            sz(OPEN_W, 28.0 + BODY_H + letra_h(), r, r)
+            sz(OPEN_W, 28.0 + body_h, r, r)
         }
         Mode::Hidden | Mode::Ia | Mode::FlowLive | Mode::T3Prompt => sz(90.0, 14.0, 7.0, 7.0),
     }
@@ -1994,6 +2115,9 @@ fn update() {
         if now - st.mode_at >= 90.0 {
             st.prev = st.mode;
         }
+        if m != Mode::Open && st.mode == Mode::Open {
+            panel_keyboard_close(true);
+        }
         st.mode = m;
         st.mode_at = now;
         st.hits.clear();
@@ -2003,10 +2127,14 @@ fn update() {
         }
         log!("ilha: {:?} -> {:?}", st.prev, m);
     }
+    let backing_before = hmax();
     let z = size_of(m);
     let a = if m == Mode::Hidden { 0.0 } else { 1.0 };
     let retarget = z.w != st.w.t || z.h != st.h.t || z.rt != st.rt.t || z.rb != st.rb.t || a != st.a.t;
     (st.w.t, st.h.t, st.rt.t, st.rb.t, st.a.t) = (z.w, z.h, z.rt, z.rb, a);
+    if m == Mode::T3Prompt && st.shown && hmax() != backing_before {
+        place();
+    }
     if m != Mode::Hidden && !st.shown {
         // vem do nada: nasce menor e transparente e cresce com a mola
         let z0 = size_of(Mode::Hidden);
@@ -2952,6 +3080,9 @@ fn is_sobrio() -> bool {
 fn painel_wacos_aberto() -> bool {
     s().mode == Mode::Open && visual_ilha() == 0
 }
+fn panel_continuo() -> bool {
+    s().mode == Mode::Open && matches!(visual_ilha(), 0 | 2)
+}
 fn acento_wacos() -> Cor {
     hexcor(0xb9e957, 1.0)
 }
@@ -3052,7 +3183,7 @@ fn add_hit(id: HitId, r: RectF, arg: i32) {
 }
 fn hover(id: HitId, arg: i32) -> bool {
     let st = s();
-    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo | HitId::T3Thread | HitId::T3PromptOpt | HitId::T3PromptApprove))
+    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo | HitId::T3Thread | HitId::T3PromptOpt | HitId::T3PromptApprove | HitId::FlowItem | HitId::FlowPage | HitId::T3Page))
 }
 fn layer_op(dc: &ID2D1DeviceContext, op: f32, mask: Option<ID2D1Geometry>, opb: Option<ID2D1Brush>, bounds: RectF) {
     let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, geometricMask: std::mem::ManuallyDrop::new(mask), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: op, opacityBrush: std::mem::ManuallyDrop::new(opb), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
@@ -3196,6 +3327,18 @@ unsafe fn draw_progress(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, tr: 
     }
 }
 const TAB_GLYPH: [u16; TAB_N] = [0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE99A, 0xE945, 0xE720];
+// A mesma seleção no cabeçalho compacto e no painel ampliado.
+unsafe fn panel_tab_surface(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, active: bool, hover: f32) {
+    if active || hover > 0.01 {
+        let c = if active {
+            hexcor(if painel_wacos_aberto() { 0x252c31 } else { 0x252525 }, 1.0)
+        } else {
+            col(1.0, 1.0, 1.0, 0.07 * hover.clamp(0.0, 1.0))
+        };
+        br.SetColor(&tinta(&c));
+        dc.FillRoundedRectangle(&comum::rr(r, 7.0, 7.0), br);
+    }
+}
 /// b = o corpo (no notch, sem as orelhas); o cabeçalho fica na faixa da barra de menus
 unsafe fn draw_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     draw_header_com(dc, br, b, true);
@@ -3221,16 +3364,8 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
         }
         let r = rf(x, cy - 9.0, x + 24.0, cy + 9.0);
         let on = st.tab == i;
-        if wacos {
-            if on {
-                br.SetColor(&tinta(&hexcor(0x20262b, 1.0)));
-                dc.FillRoundedRectangle(&comum::rr(r, 5.0, 5.0), br);
-                br.SetColor(&tinta(&acento_wacos()));
-                dc.FillRectangle(&rf(r.left + 4.0, r.bottom - 2.0, r.right - 4.0, r.bottom), br);
-            } else if hover(HitId::Tab, i as i32) {
-                br.SetColor(&tinta(&hexcor(0x1b2024, 1.0)));
-                dc.FillRoundedRectangle(&comum::rr(r, 5.0, 5.0), br);
-            }
+        if panel_continuo() {
+            panel_tab_surface(dc, br, r, on, if hover(HitId::Tab, i as i32) { 1.0 } else { 0.0 });
         } else if on && st.theme == Theme::Leopard {
             // o segmento escolhido em gel azul Aqua
             br.SetColor(&tinta(&col(0.16, 0.42, 0.92, 1.0)));
@@ -3278,10 +3413,6 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
         }
         sym(dc, br, "microphone.fill", rf(mr.left + 7.0, mr.top + 4.0, mr.right - 7.0, mr.bottom - 4.0), GRAY);
         add_hit(HitId::IaMic, mr, 0);
-    }
-    if wacos {
-        br.SetColor(&tinta(&hexcor(0x30373d, 1.0)));
-        dc.FillRectangle(&rf(b.left + 10.0, b.top + head_h() - 1.0, b.right - 10.0, b.top + head_h()), br);
     }
 }
 
@@ -3506,7 +3637,7 @@ unsafe fn draw_clip(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
         text(dc, br, &tr("O que você copiar aparece aqui"), &f.small_c, rf(l, y0 + 46.0, r, y0 + 62.0), GRAY);
         return;
     }
-    let row_h = 23.0;
+    let row_h = CLIP_ROW_H;
     let n = st.clips.len();
     st.clip_top = st.clip_top.min(n.saturating_sub(CLIP_ROWS));
     let rola = n > CLIP_ROWS;
@@ -3792,6 +3923,23 @@ unsafe fn draw_flow_wing(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, clo
     }
     add_hit(HitId::FlowWing, closed_box, 0);
 }
+fn flow_history_start(rows: usize) -> usize {
+    let st = s();
+    st.flow_rows = rows;
+    st.flow_scroll = st.flow_scroll.min(st.flow.recent.len().saturating_sub(rows));
+    st.flow_scroll
+}
+
+unsafe fn notch_pager(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, id: HitId, back: bool, forward: bool) {
+    for (delta, enabled, icon, x) in [(-1, back, "chevron.left", r.left + 11.0), (1, forward, "chevron.right", r.right - 11.0)] {
+        let button = around(x, (r.top + r.bottom) / 2.0, 22.0, 22.0);
+        if enabled {
+            chip(dc, br, button, 7.0, if hover(id, delta) { 1.0 } else { 0.0 });
+            add_hit(id, button, delta);
+        }
+        sym(dc, br, icon, around(x, (button.top + button.bottom) / 2.0, 6.0, 10.0), if enabled { WHITE } else { GRAY2 });
+    }
+}
 unsafe fn draw_flow(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, y0: f32) {
     let st = s();
     let f = fonts();
@@ -3819,7 +3967,8 @@ unsafe fn draw_flow(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
     add_hit(HitId::FlowFocus, btn, -1);
 
     let mut y = y0 + 24.0;
-    for (i, d) in st.flow.recent.iter().take(2).enumerate() {
+    let first = flow_history_start(2);
+    for (i, d) in st.flow.recent.iter().enumerate().skip(first).take(2) {
         let row = rf(l, y, r, y + 32.0);
         if hover(HitId::FlowItem, i as i32) {
             chip(dc, br, row, 8.0, 1.0);
@@ -3827,9 +3976,19 @@ unsafe fn draw_flow(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
         text(dc, br, &d.text, &f.small, rf(row.left + 8.0, row.top + 2.0, row.right - 46.0, row.top + 17.0), WHITE);
         let meta = format!("{}s · {}w", d.duration_secs.max(1), d.word_count);
         text(dc, br, &meta, &f.small_r, rf(row.right - 44.0, row.top + 2.0, row.right - 6.0, row.top + 17.0), hexcor(0xb9e957, 1.0));
-        text(dc, br, &d.app_name, &f.small, rf(row.left + 8.0, row.top + 16.0, row.right - 8.0, row.bottom - 1.0), GRAY);
+        let (detail, color) = match st.flow_copy_feedback {
+            Some((id, true)) if id == d.id => (notch_text("Copiado", "Copied", "Copiado"), GREEN),
+            Some((id, false)) if id == d.id => (notch_text("Tentar de novo", "Try again", "Reintentar"), ORANGE),
+            _ => (d.app_name.clone(), GRAY),
+        };
+        text(dc, br, &detail, &f.small, rf(row.left + 8.0, row.top + 16.0, row.right - 8.0, row.bottom - 1.0), color);
         add_hit(HitId::FlowItem, row, i as i32);
         y += 35.0;
+    }
+    if st.flow.recent.len() > 2 {
+        let page = format!("{}–{} / {}", first + 1, (first + 2).min(st.flow.recent.len()), st.flow.recent.len());
+        text(dc, br, &page, &f.small, rf(l, y, r - 54.0, y + 22.0), GRAY);
+        notch_pager(dc, br, rf(r - 47.0, y, r, y + 22.0), HitId::FlowPage, first > 0, first + 2 < st.flow.recent.len());
     }
 }
 unsafe fn draw_flow_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
@@ -3856,35 +4015,48 @@ unsafe fn draw_flow_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c
     text(dc, br, &tr_pick("Abrir Flow", "Open Flow"), &f.small_c, btn, WHITE);
     add_hit(HitId::FlowFocus, btn, -1);
 
-    let mut y = hdr.bottom + 10.0;
-    if st.flow.recent.is_empty() {
-        let box_ = rf(l, y, r, ca.bottom);
-        cartao(dc, br, box_, 14.0, false);
-        text(dc, br, &tr_pick("Nenhum ditado recente no Flow", "No recent dictations in Flow"), &f.sub_c, box_, GRAY);
+    let mut y = ca.top + FLOW_HISTORY_TOP;
+    let total = st.flow.recent.len();
+    if total == 0 {
+        flow_history_start(0);
+        text(dc, br, &notch_text("Nenhum ditado recente", "No recent dictations", "No hay dictados recientes"), &f.sub_c, rf(l, y, r, ca.bottom), GRAY);
         return;
     }
-    let row_h = 42.0;
-    for (i, d) in st.flow.recent.iter().enumerate() {
-        if y + row_h > ca.bottom {
-            break;
-        }
-        let card = rf(l, y, r, y + row_h);
+    let pitch = FLOW_ROW_H + FLOW_ROW_GAP;
+    let available = (ca.bottom - y).max(0.0);
+    let all_fit = pitch * total as f32 - FLOW_ROW_GAP <= available;
+    let rows = if all_fit { total } else { ((available - FLOW_FOOTER + FLOW_ROW_GAP) / pitch).floor().max(1.0) as usize };
+    let first = flow_history_start(rows);
+    let tf = fonte_painel(12.0, DWRITE_FONT_WEIGHT_NORMAL);
+    let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    for (i, d) in st.flow.recent.iter().enumerate().skip(first).take(rows) {
+        let card = rf(l, y, r, y + FLOW_ROW_H);
         let q = hover(HitId::FlowItem, i as i32);
-        cartao(dc, br, card, 12.0, q);
-        let stat = format!("{}:{:02} · {}w", d.duration_secs / 60, d.duration_secs % 60, d.word_count);
-        let pill = rf(card.right - 96.0, card.top + 10.0, card.right - 10.0, card.bottom - 10.0);
-        br.SetColor(&tinta(&hexcor(0xb9e957, 0.16)));
-        dc.FillRoundedRectangle(&comum::rr(pill, 10.0, 10.0), br);
-        text(dc, br, &stat, &f.small_c, pill, hexcor(0xb9e957, 1.0));
-        text(dc, br, &d.text, &f.title, rf(card.left + 12.0, card.top + 5.0, pill.left - 10.0, card.top + 23.0), WHITE);
-        let meta = if d.app_name.is_empty() {
-            tr_pick("Clique para copiar", "Click to copy")
-        } else {
-            format!("{} · {}", d.app_name, tr_pick("Clique para copiar", "Click to copy"))
+        if q || !panel_continuo() {
+            cartao(dc, br, card, 9.0, q);
+        }
+        let copy = rf(r - 98.0, y + 12.0, r - 10.0, y + 44.0);
+        let preview = d.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        text(dc, br, &preview, &tf, rf(l + 10.0, y + 2.0, copy.left - 10.0, y + 35.0), WHITE);
+        let secs = d.duration_secs.max(0);
+        let count = format!("{}:{:02} · {} {}", secs / 60, secs % 60, d.word_count, notch_text("palavras", "words", "palabras"));
+        let meta = if d.app_name.is_empty() { count } else { format!("{} · {}", d.app_name, count) };
+        text(dc, br, &meta, &f.small, rf(l + 10.0, y + 36.0, copy.left - 10.0, y + 54.0), GRAY);
+        let (label, ink) = match st.flow_copy_feedback {
+            Some((id, true)) if id == d.id => (notch_text("Copiado", "Copied", "Copiado"), GREEN),
+            Some((id, false)) if id == d.id => (notch_text("Tentar de novo", "Try again", "Reintentar"), ORANGE),
+            _ => (tr("Copiar"), WHITE),
         };
-        text(dc, br, &meta, &f.small, rf(card.left + 12.0, card.top + 23.0, pill.left - 10.0, card.bottom - 3.0), GRAY);
+        chip(dc, br, copy, 7.0, if q { 1.0 } else { 0.0 });
+        text(dc, br, &label, &f.small_c, copy, ink);
         add_hit(HitId::FlowItem, card, i as i32);
-        y += row_h + 6.0;
+        y += pitch;
+    }
+    if !all_fit {
+        let y = ca.bottom - 22.0;
+        let page = format!("{}–{} / {}", first + 1, (first + rows).min(total), total);
+        text(dc, br, &page, &f.small, rf(l + 10.0, y, r - 56.0, y + 22.0), GRAY);
+        notch_pager(dc, br, rf(r - 47.0, y, r, y + 22.0), HitId::FlowPage, first > 0, first + rows < total);
     }
 }
 const ANTIGRAVITY_SVG: &str = "M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z";
@@ -4253,6 +4425,13 @@ unsafe fn draw_t3_prompt(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: 
     } else {
         tr_pick("Pergunta do agente", "Needs input")
     };
+    let top_lbl = if st.t3_sending.is_some() {
+        notch_text("Enviando…", "Sending…", "Enviando…")
+    } else if st.t3_reply_error.as_deref() == Some(p.request_id.as_str()) {
+        notch_text("Não enviado. Tente de novo.", "Not sent. Try again.", "No se envió. Vuelve a intentarlo.")
+    } else {
+        top_lbl
+    };
     text(dc, br, &top_lbl, &fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l + 18.0, cy_top - 8.0, r - 76.0, cy_top + 8.0), ORANGE);
     if !elapsed.is_empty() {
         let mono = ui::format_face("Consolas", 11.0, DWRITE_FONT_WEIGHT_MEDIUM);
@@ -4387,7 +4566,7 @@ unsafe fn draw_t3_idle_strip(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let lbl = if amber {
         tr_pick("Aprovação", "Approval")
     } else {
-        tr_pick("Working", "Working")
+        notch_text("Em andamento", "Working", "En curso")
     };
     text(dc, br, &lbl, &fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(ix + 17.0, cy - 8.0, right_x - 48.0, cy + 8.0), col(1.0, 1.0, 1.0, 0.92));
 
@@ -4572,13 +4751,19 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
 
     // 1. ThreadCardDeck (si hay varios hilos activos, tarjetas horizontales seleccionables estilo T3Notch)
     if st.t3.threads.len() > 1 {
-        let cols = st.t3.threads.len().min(3);
-        let gap = 8.0;
-        let cw = ((r - l) - gap * (cols as f32 - 1.0)) / cols as f32;
-        let ch = 64.0;
         let sel = st.t3_sel.min(st.t3.threads.len() - 1);
-        for (i, th) in st.t3.threads.iter().take(cols).enumerate() {
-            let x0 = l + i as f32 * (cw + gap);
+        let first = (sel / 3) * 3;
+        let cols = (st.t3.threads.len() - first).min(3);
+        let gap = 8.0;
+        let many = st.t3.threads.len() > 3;
+        let nav_width = if many { 53.0 } else { 0.0 };
+        let cw = ((r - l - nav_width) - gap * (cols as f32 - 1.0)) / cols as f32;
+        if many {
+            notch_pager(dc, br, rf(r - 47.0, y + 21.0, r, y + 43.0), HitId::T3Page, first > 0, first + cols < st.t3.threads.len());
+        }
+        let ch = 64.0;
+        for (slot, (i, th)) in st.t3.threads.iter().enumerate().skip(first).take(cols).enumerate() {
+            let x0 = l + slot as f32 * (cw + gap);
             let card = rf(x0, y, x0 + cw, y + ch);
             let is_sel = i == sel;
             let q = hover(HitId::T3Thread, 100 + i as i32);
@@ -4590,8 +4775,10 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
             } else {
                 col(1.0, 1.0, 1.0, if is_sel { 0.45 } else { 0.08 })
             };
-            br.SetColor(&tinta(&stroke));
-            dc.DrawRoundedRectangle(&comum::rr(rf(card.left + 0.5, card.top + 0.5, card.right - 0.5, card.bottom - 0.5), 11.0, 11.0), br, if is_sel { 1.4 } else { 0.9 }, None);
+            if !panel_continuo() {
+                br.SetColor(&tinta(&stroke));
+                dc.DrawRoundedRectangle(&comum::rr(rf(card.left + 0.5, card.top + 0.5, card.right - 0.5, card.bottom - 0.5), 11.0, 11.0), br, if is_sel { 1.4 } else { 0.9 }, None);
+            }
 
             let top_lbl = if !th.model.is_empty() { th.model.as_str() } else { th.project_name.as_str() };
             text(dc, br, top_lbl, &fonte_painel(9.5, DWRITE_FONT_WEIGHT_MEDIUM), rf(card.left + 9.0, card.top + 6.0, card.right - 9.0, card.top + 19.0), col(1.0, 1.0, 1.0, 0.58));
@@ -4603,8 +4790,10 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
             add_hit(HitId::T3Thread, card, 100 + i as i32);
         }
         y += ch + 8.0;
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08)));
-        dc.FillRectangle(&rf(l, y, r, y + 1.0), br);
+        if !panel_continuo() {
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08)));
+            dc.FillRectangle(&rf(l, y, r, y + 1.0), br);
+        }
         y += 8.0;
     }
 
@@ -4624,7 +4813,11 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
     text(dc, br, &tr_pick("Abrir", "Open"), &f.small_c, btn, WHITE);
     add_hit(HitId::T3Focus, btn, -1);
 
-    let proj = if th.project_name.is_empty() { "T3 CODE".to_string() } else { th.project_name.to_uppercase() };
+    let mut proj = if th.project_name.is_empty() { "T3 CODE".to_string() } else { th.project_name.to_uppercase() };
+    if st.t3.threads.len() > 3 {
+        use std::fmt::Write as _;
+        let _ = write!(proj, "  ·  {}/{}  ↕", sel + 1, st.t3.threads.len());
+    }
     text(dc, br, &proj, &fonte_painel(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, pill.left - 8.0, y + 13.0), col(1.0, 1.0, 1.0, 0.42));
     text(dc, br, &th.title, &fonte_painel(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y + 13.0, pill.left - 8.0, y + 34.0), WHITE);
     y += 38.0;
@@ -6770,7 +6963,8 @@ unsafe fn draw_visualizer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r:
     }
     let tc = cor_da_capa_suave();
     let escuro = col(tc.r * 0.7, tc.g * 0.7, tc.b * 0.7, 1.0);
-    let refl = 19.0; // ~26 px na tela
+    let matte = panel_continuo();
+    let refl = if matte { 0.0 } else { 19.0 }; // ~26 px na tela
     let chao = r.bottom - refl - 2.0;
     let max_h = (chao - r.top).clamp(10.0, 86.0); // ~96 px no artboard; o painel tem mais altura, as barras crescem um pouco
     let gap = 3.0; // ~4 px
@@ -6797,7 +6991,7 @@ unsafe fn draw_visualizer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r:
         alturas[k] = h;
         let x = r.left + k as f32 * (bw + gap);
         let claro = clarear(tc, 0.25 + 0.35 * v); // mais clara nas barras altas (até ~45-60% de branco)
-        if painel_wacos_aberto() {
+        if matte {
             br.SetColor(&tinta(&clarear(tc, 0.24 + 0.3 * v)));
             barra(x, chao - h, chao, &br.cast().unwrap(), true);
         } else {
@@ -6811,7 +7005,7 @@ unsafe fn draw_visualizer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r:
         }
     }
     // o reflexo espelhado, 22% de opacidade, sumindo para baixo
-    if !painel_wacos_aberto() {
+    if !matte {
         if let Some(mask) = degrade(dc, pt(0.0, chao + 2.0), pt(0.0, chao + 2.0 + refl), &[(0.0, col(1.0, 1.0, 1.0, 0.22)), (1.0, col(1.0, 1.0, 1.0, 0.0))]) {
             layer_op(dc, 1.0, None, Some(mask.cast().unwrap()), rf(r.left, chao + 2.0, r.right, chao + 2.0 + refl));
             br.SetColor(&tinta(&clarear(tc, 0.3)));
@@ -6884,16 +7078,22 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let st = s();
     let f = fonts();
     let (l, r, tp) = (ca.left, ca.right, ca.top);
-    let ch = ca.bottom - ca.top;
-    let compact_h = ch < 300.0;
+    let compact_h = panel_z() <= PANEL_Z_MEDIO || !st.m.has;
     let has = st.m.has;
+    let simp = simpmusic::items();
+    if !has && simp.is_empty() {
+        let c = pt((l + r) / 2.0, (tp + ca.bottom) / 2.0);
+        sym(dc, br, "music.note", around(c.x, c.y - 12.0, 18.0, 22.0), GRAY);
+        text(dc, br, &tr("Nada tocando"), &f.sub_c, rf(l, c.y + 5.0, r, c.y + 25.0), GRAY);
+        return;
+    }
     let wacos = painel_wacos_aberto();
     let tc = if wacos { acento_wacos() } else { cor_da_capa_suave() };
     let claro = if wacos { hexcor(0xa6afb5, 1.0) } else { clarear(tc, 0.7) };
     // a capa e a sombra colorida embaixo dela
     let art_sz = if compact_h { 96.0 } else { 148.0 };
     let art = rf(l, tp + 4.0, l + art_sz, tp + 4.0 + art_sz);
-    if has && !wacos {
+    if has && !panel_continuo() {
         mancha(dc, pt((art.left + art.right) / 2.0, art.bottom - 2.0), art_sz * 0.56, art_sz * 0.23, col(tc.r, tc.g, tc.b, 0.62));
     }
     draw_art(dc, br, art, if compact_h { 12.0 } else { 16.0 });
@@ -6903,11 +7103,12 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let x = art.right + 18.0;
     // a etiqueta em pílula
     if has {
-        let et = format!("{} {}", tr("Tocando no"), nome_do_app_tocando()).to_uppercase();
+        let app = nome_do_app_tocando();
+        let et = if app.is_empty() { String::new() } else { format!("{} {}", tr("Tocando no"), app).to_uppercase() };
         let fe = fonte_painel(9.0, DWRITE_FONT_WEIGHT_BOLD);
         let ew = largura_texto(&et, &fe) + 16.0;
         let pr = rf(x, tp + if compact_h { 2.0 } else { 10.0 }, (x + ew).min(r), tp + if compact_h { 18.0 } else { 27.0 });
-        if wacos {
+        if wacos || et.is_empty() {
             text(dc, br, &et, &f.small, rf(pr.left, pr.top, pr.right, pr.bottom), acento_wacos());
         } else {
             br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.10)));
@@ -7001,7 +7202,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
             add_hit(id, rr, 0);
         }
     }
-    if has && !wacos {
+    if has && !panel_continuo() {
         mancha(dc, pt(cx, cy + 10.0), 40.0, 22.0, col(tc.r, tc.g, tc.b, 0.5)); // a sombra colorida do play
     }
     let play_r = if compact_h { 21.0 } else { 23.5 };
@@ -7055,7 +7256,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         br.SetColor(&tinta(&if wacos { acento_wacos() } else { WHITE }));
         dc.FillRoundedRectangle(&comum::rr(rf(vr.left, vr.top, kx.max(vr.left + 2.0 * esp), vr.bottom), esp, esp), br);
         let kr = 3.2 + 3.0 * q.max(0.0);
-        if !wacos {
+        if !panel_continuo() {
             mancha(dc, pt(kx, cy), kr * 2.4, kr * 2.4, col(1.0, 1.0, 1.0, 0.25 * q.clamp(0.0, 1.0)));
         }
         dc.FillEllipse(&ell(pt(kx, cy), kr, kr), br);
@@ -7067,7 +7268,6 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l, vt, r, vt + 18.0), col(1.0, 1.0, 1.0, 0.86));
         vt += 20.0;
     }
-    let simp = simpmusic::items();
     if !simp.is_empty() && ca.bottom - vt >= 52.0 {
         text(dc, br, "SimpMusic", &f.small, rf(l + 2.0, vt, r, vt + 14.0), GRAY);
         let row_t = vt + 16.0;
@@ -7810,27 +8010,31 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
         }
         l + 150.0
     };
-    let cur = secao_atual();
-    px_trilho(dc, br, b, top, header_r);
+    px_trilho(dc, br, b, top, header_r, assist || !panel_continuo());
     if eh < 1.0 {
         dc.PopLayer();
     }
     // a seção escolhida (entra deslizando um tiquinho, como a troca de aba)
-    let (cx0, cx1, cy1) = (b.left + 14.0, b.right - 14.0, b.bottom - 10.0);
+    let (cx0, cx1, cy1) = (b.left + 14.0, b.right - 14.0, b.bottom - PANEL_BOTTOM);
     // entra com mola (passa um tiquinho e volta) e um leve zoom
     let fixo = anim::reduce_motion() || st.foto.is_some();
+    let continuo = panel_continuo();
     let ms = (t - 60.0).min(anim::now() - st.tab_at);
     let e = if fixo { 1.0 } else { anim::spring((ms.max(0.0) / 1000.0) as f32, 0.46, 0.6) };
     let opv = if fixo { 1.0 } else { (ms / 170.0).clamp(0.0, 1.0) as f32 };
     let anima = !fixo && ms < 900.0;
     if anima {
         let cxm = (b.left + b.right) / 2.0;
-        let z = 0.965 + 0.035 * e;
-        dc.SetTransform(&mat::mul(&mat::mul(&mat::scale(z, z, cxm, top + 50.0), &mat::trans(0.0, (1.0 - e) * 18.0)), &old));
+        if continuo {
+            let offset = 4.0 * (1.0 - anim::ease_out(opv));
+            dc.SetTransform(&mat::mul(&mat::trans(0.0, offset), &old));
+        } else {
+            let z = 0.965 + 0.035 * e;
+            dc.SetTransform(&mat::mul(&mat::mul(&mat::scale(z, z, cxm, top + 50.0), &mat::trans(0.0, (1.0 - e) * 18.0)), &old));
+        }
         layer_op(dc, opv, None, None, INF);
     }
-    let _ = cur;
-    let ca = rf(cx0, top + 48.0, cx1, cy1);
+    let ca = rf(cx0, top + PANEL_TOP, cx1, cy1);
     let (cw, ch) = (ca.right - ca.left, ca.bottom - ca.top);
     // as abas de sempre, maiores
     let aba = |fun: unsafe fn(&ID2D1DeviceContext, &ID2D1SolidColorBrush, RectF, f32), altura: f32| {
@@ -7886,7 +8090,7 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
     if eh < 1.0 {
         dc.PopLayer();
     }
-    let top0 = b.top + head_h() + if notch() { 4.0 } else { 6.0 };
+    let top0 = b.top + head_h() + expanded_panel_gap();
     let z = panel_z();
     let d = rf(0.0, 0.0, (b.right - b.left) / z, (b.bottom - top0) / z);
     escalado(dc, z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
@@ -8080,9 +8284,14 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             let et = anim::ease_out(((anim::now() - st.tab_at) / 220.0).clamp(0.0, 1.0) as f32);
             let e = eb.min(et);
             if e < 1.0 {
-                let k = 0.96 + 0.04 * eb;
-                let c = pt((b.left + b.right) / 2.0, y0);
-                dc.SetTransform(&mat::mul(&mat::mul(&mat::scale(k, k, c.x, c.y), &mat::trans(st.tab_dir * (1.0 - et) * 22.0, -(1.0 - eb) * 8.0)), &old));
+                if panel_continuo() {
+                    let offset = 4.0 * (1.0 - e);
+                    dc.SetTransform(&mat::mul(&mat::trans(0.0, offset), &old));
+                } else {
+                    let k = 0.96 + 0.04 * eb;
+                    let c = pt((b.left + b.right) / 2.0, y0);
+                    dc.SetTransform(&mat::mul(&mat::mul(&mat::scale(k, k, c.x, c.y), &mat::trans(st.tab_dir * (1.0 - et) * 22.0, -(1.0 - eb) * 8.0)), &old));
+                }
                 layer_op(dc, e, None, None, INF);
             }
             match st.tab {
@@ -8172,10 +8381,23 @@ fn set_region() {
         SetWindowRgn(st.wnd, CreateRectRgn(r.left, r.top, r.right, r.bottom), false);
     }
 }
+fn retarget_open_height() -> bool {
+    let st = s();
+    if st.mode != Mode::Open || st.foto.is_some() {
+        return false;
+    }
+    let h = size_of(Mode::Open).h;
+    let changed = st.h.t != h;
+    st.h.t = h;
+    changed
+}
 fn paint() {
     let st = s();
     if (st.wnd.0.is_null() && st.foto.is_none()) || !st.shown {
         return;
+    }
+    if !st.running && retarget_open_height() {
+        start_frames();
     }
     let k = sc();
     if let Some(fp) = st.foto {
@@ -8326,6 +8548,13 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
         40.0
     };
     layer(st.mode, anim::ease_out(((t - delay) / 200.0).clamp(0.0, 1.0) as f32), t);
+    if st.mode == Mode::Open {
+        if let Some(hit) = st.hits.iter().find(|h| Some((h.id, h.arg)) == st.panel_key_hit) {
+            br.SetColor(&tinta(&if wacos_open { acento_wacos() } else { WHITE }));
+            let r = rf(hit.r.left + 0.8, hit.r.top + 0.8, hit.r.right - 0.8, hit.r.bottom - 0.8);
+            dc.DrawRoundedRectangle(&comum::rr(r, 6.0, 6.0), &br, 1.4, None);
+        }
+    }
     let line = if leo_notch && !wacos_open { outline(p, st.rb.x.max(0.0)) } else { None };
     if let Some(l) = &line {
         br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.22)));
@@ -8368,7 +8597,7 @@ fn frame() {
         resp = 0.2;
         damp = 1.0;
     }
-    let mut moving = false;
+    let mut moving = retarget_open_height();
     moving |= st.w.step(dt, resp, damp, 0.05);
     moving |= st.h.step(dt, resp, damp, 0.05);
     moving |= st.rt.step(dt, resp, damp, 0.05);
@@ -8425,8 +8654,94 @@ fn activate(aumid: &str) {
 /// aberta só por passar o ponteiro (sem clique dentro): fecha quando o ponteiro sai, como antes (issue #565, 02/12/2026:
 /// com o Chat sem fechar por saída, a ilha aberta de passagem ficava aberta)
 static DE_PASSAGEM: AtomicBool = AtomicBool::new(false);
+fn panel_keyboard_open() {
+    let st = s();
+    if st.panel_keyboard_from.is_some() || st.mode != Mode::Open || ia().digitando {
+        return;
+    }
+    unsafe {
+        let old = GetForegroundWindow();
+        let ex = GetWindowLongPtrW(st.wnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(st.wnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
+        let _ = SetForegroundWindow(st.wnd);
+        let _ = SetFocus(st.wnd);
+        if GetFocus() == st.wnd {
+            st.panel_keyboard_from = Some(old);
+        } else {
+            SetWindowLongPtrW(st.wnd, GWL_EXSTYLE, ex);
+        }
+    }
+}
+
+fn panel_keyboard_close(restore: bool) {
+    let st = s();
+    st.panel_key_hit = None;
+    if let Some(old) = st.panel_keyboard_from.take() {
+        unsafe {
+            let ex = GetWindowLongPtrW(st.wnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(st.wnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
+            if restore && GetForegroundWindow() == st.wnd && !old.0.is_null() && old != st.wnd {
+                let _ = SetForegroundWindow(old);
+            }
+        }
+    }
+}
+
+fn panel_key(vk: u32) -> bool {
+    let st = s();
+    if st.mode != Mode::Open || st.panel_keyboard_from.is_none() || ia().digitando {
+        return false;
+    }
+    if vk == VK_ESCAPE.0 as u32 {
+        close();
+        return true;
+    }
+    if vk == VK_LEFT.0 as u32 || vk == VK_RIGHT.0 as u32 {
+        let wide = ia().grande;
+        let nav_bottom = box_of(Mode::Open).top + head_h() + expanded_panel_gap() + PANEL_TOP * panel_z();
+        let tabs: Vec<_> = st.hits.iter().copied().filter(|h| {
+            if wide { h.id == HitId::Painel && h.r.top < nav_bottom } else { h.id == HitId::Tab }
+        }).collect();
+        if tabs.is_empty() {
+            return false;
+        }
+        let current = if ia().grande { secao_atual().map(|i| i as i32) } else { Some(st.tab as i32) };
+        let idx = tabs.iter().position(|h| Some(h.arg) == current).unwrap_or(0);
+        let step = if vk == VK_RIGHT.0 as u32 { 1 } else { tabs.len() - 1 };
+        let next = tabs[(idx + step) % tabs.len()];
+        if next.id == HitId::Painel { ir_secao(next.arg as usize); } else { set_tab(next.arg as usize); }
+        s().panel_key_hit = Some((next.id, next.arg));
+        return true;
+    }
+    if vk == VK_TAB.0 as u32 {
+        let choices: Vec<_> = st.hits.iter().filter(|h| !matches!(h.id, HitId::Seek | HitId::Roda | HitId::AppVol | HitId::CcBrilho | HitId::CcVolume | HitId::AjSlider | HitId::VzBarra | HitId::None)).collect();
+        if choices.is_empty() {
+            return false;
+        }
+        let reverse = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let pos = choices.iter().position(|h| Some((h.id, h.arg)) == st.panel_key_hit);
+        let i = match (pos, reverse) {
+            (Some(i), true) => (i + choices.len() - 1) % choices.len(),
+            (Some(i), false) => (i + 1) % choices.len(),
+            (None, true) => choices.len() - 1,
+            (None, false) => 0,
+        };
+        st.panel_key_hit = Some((choices[i].id, choices[i].arg));
+        paint();
+        return true;
+    }
+    if vk == VK_RETURN.0 as u32 || vk == VK_SPACE.0 as u32 {
+        if let Some(hit) = st.hits.iter().find(|h| Some((h.id, h.arg)) == st.panel_key_hit).copied() {
+            click_hit(hit, pt((hit.r.left + hit.r.right) / 2.0, (hit.r.top + hit.r.bottom) / 2.0));
+            return true;
+        }
+    }
+    false
+}
+
 fn close() {
     escrita_fim();
+    panel_keyboard_close(true);
     let st = s();
     st.open_on = false;
     DE_PASSAGEM.store(false, Ordering::Relaxed);
@@ -8446,6 +8761,21 @@ fn set_tab(t: usize) {
     start_frames();
     update_timers();
 }
+fn scroll_flow(delta: i32) {
+    let st = s();
+    let max = st.flow.recent.len().saturating_sub(st.flow_rows.max(1));
+    st.flow_scroll = (st.flow_scroll.min(max) as i32 + delta).clamp(0, max as i32) as usize;
+    paint();
+}
+
+fn scroll_t3(delta: i32) {
+    let st = s();
+    let max = st.t3.threads.len().saturating_sub(1);
+    st.t3_sel = (st.t3_sel.min(max) as i32 + delta).clamp(0, max as i32) as usize;
+    update();
+    paint();
+}
+
 fn click_hit(h: Hit, p: Ponto) {
     let st = s();
     // a lista de IA/modelo aberta fecha com qualquer outro clique
@@ -8679,11 +9009,7 @@ fn click_hit(h: Hit, p: Ponto) {
         HitId::T3PromptOpt => {
             if let Some(p) = t3_active_prompt() {
                 if let Some(opt) = p.options.get(h.arg.max(0) as usize) {
-                    t3code::respond_user_input(&p.thread_id, &p.request_id, &p.question_id, &opt.label);
-                    s().t3_prompt_hidden = p.request_id;
-                    s().t3_reply.clear();
-                    t3_reply_focus_set(false);
-                    update();
+                    send_t3_prompt(&p, &opt.label, false);
                 }
             }
         }
@@ -8695,10 +9021,7 @@ fn click_hit(h: Hit, p: Ponto) {
                     2 => "decline",
                     _ => "cancel",
                 };
-                t3code::respond_approval(&p.thread_id, &p.request_id, dec);
-                s().t3_prompt_hidden = p.request_id;
-                t3_reply_focus_set(false);
-                update();
+                send_t3_prompt(&p, dec, true);
             }
         }
         HitId::T3PromptInput => {
@@ -8709,11 +9032,7 @@ fn click_hit(h: Hit, p: Ponto) {
             if let Some(p) = t3_active_prompt() {
                 let ans = s().t3_reply.trim().to_string();
                 if !ans.is_empty() {
-                    t3code::respond_user_input(&p.thread_id, &p.request_id, &p.question_id, &ans);
-                    s().t3_prompt_hidden = p.request_id;
-                    s().t3_reply.clear();
-                    t3_reply_focus_set(false);
-                    update();
+                    send_t3_prompt(&p, &ans, false);
                 }
             }
         }
@@ -8731,6 +9050,7 @@ fn click_hit(h: Hit, p: Ponto) {
                 t3code::focus_app();
             } else {
                 s().t3_sel = idx;
+                update();
             }
         }
         HitId::T3Thread | HitId::T3Focus => {
@@ -8752,23 +9072,13 @@ fn click_hit(h: Hit, p: Ponto) {
             flow::focus_app();
         }
         HitId::FlowItem => {
-            if let Some(d) = st.flow.recent.get(h.arg.max(0) as usize).cloned() {
-                if flow::copy_text(&d.text) {
-                    show_peek(
-                        Peek {
-                            title: tr_pick("Ditado copiado", "Dictation copied"),
-                            sub: d.text,
-                            glyph: 0xE8C8,
-                            sym: "flow.logo".into(),
-                            color: hexcor(0xb9e957, 1.0),
-                            click: Some(Box::new(|| flow::focus_app())),
-                            ola: false,
-                        },
-                        2500,
-                    );
-                }
+            if let Some(d) = st.flow.recent.get(h.arg.max(0) as usize) {
+                let ok = flow::copy_text(&d.text);
+                st.flow_copy_feedback = Some((d.id, ok));
             }
         }
+        HitId::FlowPage => scroll_flow(h.arg * s().flow_rows.max(1) as i32),
+        HitId::T3Page => scroll_t3(h.arg * 3),
         HitId::T3Wing => {
             set_tab(TAB_T3);
             st.open_on = true;
@@ -8925,6 +9235,22 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_IL_SIMP => {
             update();
+            return LRESULT(0);
+        }
+        WM_IL_T3_REPLY => {
+            if let Some(request) = st.t3_sending.take() {
+                if wp.0 != 0 {
+                    st.t3_prompt_hidden = request;
+                    st.t3_reply.clear();
+                    t3_reply_focus_set(false);
+                    update();
+                } else {
+                    st.t3_reply_error = Some(request);
+                }
+                if !st.running {
+                    paint();
+                }
+            }
             return LRESULT(0);
         }
         WM_IL_T3 => {
@@ -9468,11 +9794,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     if let Some(p) = t3_active_prompt() {
                         let ans = st.t3_reply.trim().to_string();
                         if !ans.is_empty() {
-                            t3code::respond_user_input(&p.thread_id, &p.request_id, &p.question_id, &ans);
-                            st.t3_prompt_hidden = p.request_id;
-                            st.t3_reply.clear();
-                            t3_reply_focus_set(false);
-                            update();
+                            send_t3_prompt(&p, &ans, false);
                         }
                     }
                     return LRESULT(0);
@@ -9481,6 +9803,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     paint();
                     return LRESULT(0);
                 }
+            }
+            if panel_key(wp.0 as u32) {
+                return LRESULT(0);
             }
             // o campo de escrever do painel: Ctrl/Alt+A/C/X/V, setas, Home/End, Delete (ilha_painel.rs)
             if px_tecla(h, wp.0 as u32) {
@@ -9515,6 +9840,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
         }
         WM_ACTIVATE => {
+            if wp.0 & 0xFFFF == 0 && st.panel_keyboard_from.is_some() {
+                panel_keyboard_close(false);
+            }
             if wp.0 & 0xFFFF == 0 && st.t3_reply_focus {
                 t3_reply_focus_set(false);
                 if !st.running {
@@ -9531,6 +9859,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_MOUSEWHEEL => {
             if px_roda(wp, l) {
+                return LRESULT(0);
+            }
+            if st.mode == Mode::Open && matches!(st.tab, TAB_FLOW | TAB_T3) {
+                let delta = -(((wp.0 >> 16) as u16 as i16) as i32 / 120);
+                if delta != 0 {
+                    if st.tab == TAB_FLOW { scroll_flow(delta); } else if ia().grande { scroll_t3(delta); }
+                }
                 return LRESULT(0);
             }
             if st.mode == Mode::Open && st.tab == TAB_IA {
@@ -9689,7 +10024,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             if pressed != HitId::None {
                 match hit_at(p) {
-                    Some(ht) if ht.id == pressed && ht.arg == parg => click_hit(ht, p),
+                    Some(ht) if ht.id == pressed && ht.arg == parg => {
+                        st.panel_key_hit = None;
+                        click_hit(ht, p);
+                        if matches!(ht.id, HitId::Tab | HitId::Painel) {
+                            panel_keyboard_open();
+                        }
+                    }
                     _ => {
                         if !st.running {
                             paint();
@@ -9724,6 +10065,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
                 st.open_on = true;
                 update();
+                panel_keyboard_open();
             }
             return LRESULT(0);
         }
@@ -9834,7 +10176,7 @@ fn vidro() -> &'static mut Vidro {
 }
 fn usa_vidro() -> bool {
     let v = vidro();
-    v.on && v.ok && s().theme != Theme::Leopard && s().foto.is_none()
+    v.on && v.ok && s().theme != Theme::Leopard && s().foto.is_none() && !painel_wacos_aberto()
 }
 fn vidro_cria(hi: HINSTANCE) {
     let v = vidro();
@@ -10363,6 +10705,12 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
             }
         }
         _ => {}
+    }
+    if ia().grande && st.tab == TAB_HOME {
+        let _ = simpmusic::items();
+    }
+    if ia().grande && shell::setting("ilha_tamanho", "grande") == "medio" {
+        ia().panel_z = PANEL_Z_MEDIO;
     }
     st.foto = Some((((tela_w - wmax()) / 2.0) * k, 0.0)); // o painel grande alarga a janela
     st.bars = [0.55, 0.8, 0.4, 0.65];
