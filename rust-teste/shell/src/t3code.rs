@@ -33,6 +33,7 @@ const SQLITE_OPEN_READONLY: i32 = 0x0000_0001;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivityEntry {
+    pub kind: String,
     pub verb: String,
     pub detail: String,
     pub running: bool,
@@ -634,13 +635,7 @@ fn elapsed_since_iso(iso: &str) -> String {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let secs = (now - start).max(0);
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m {:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
-    }
+    format!("{}:{:02}", secs / 60, secs % 60)
 }
 
 fn parse_plan_summary(payload: &str) -> (usize, usize, String, Vec<PlanStep>) {
@@ -705,14 +700,14 @@ fn unwrap_shell_command(raw: &str) -> String {
 fn turn_item_entry(kind: &str, status: &str, payload: &str) -> ActivityEntry {
     let running = status == "running" || status == "in_progress" || status == "started";
     let title = json_object_field(payload, "title").unwrap_or_default();
-    let (verb, detail) = match kind {
+    let (akind, verb, detail) = match kind {
         "command_execution" => {
             let cmd = json_object_field(payload, "input")
                 .or_else(|| json_object_field(payload, "command"))
                 .map(|c| unwrap_shell_command(&c))
                 .filter(|c| !c.is_empty())
                 .unwrap_or_else(|| title.clone());
-            (if running { "Running" } else { "Ran command" }.to_string(), cmd)
+            ("command", if running { "Running" } else { "Ran command" }.to_string(), cmd)
         }
         "file_change" => {
             let path = json_object_field(payload, "fileName")
@@ -720,15 +715,15 @@ fn turn_item_entry(kind: &str, status: &str, payload: &str) -> ActivityEntry {
                 .or_else(|| json_object_field(payload, "filePath"))
                 .unwrap_or_else(|| title.clone());
             let short = path.rsplit(['\\', '/']).take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/");
-            (if running { "Editing" } else { "Edited" }.to_string(), short)
+            ("fileChange", if running { "Editing" } else { "Edited" }.to_string(), short)
         }
         "file_search" => {
             let pat = json_object_field(payload, "pattern").unwrap_or_else(|| title.clone());
-            ("Searched".to_string(), pat)
+            ("search", "Searched".to_string(), pat)
         }
         "web_search" => {
             let pat = json_object_field(payload, "query").unwrap_or_else(|| title.clone());
-            ("Searched".to_string(), pat)
+            ("search", "Searched".to_string(), pat)
         }
         "dynamic_tool" | "mcp_tool_call" => {
             let name = json_object_field(payload, "toolName")
@@ -745,16 +740,23 @@ fn turn_item_entry(kind: &str, status: &str, payload: &str) -> ActivityEntry {
                 arg
             };
             if name.contains("read") || name.contains("search") || name.contains("grep") {
-                ("Searched".to_string(), if short_arg.is_empty() { name } else { short_arg })
+                ("search", "Searched".to_string(), if short_arg.is_empty() { name } else { short_arg })
+            } else if name.contains("image") {
+                ("image", "Viewed".to_string(), if short_arg.is_empty() { name } else { short_arg })
             } else {
-                (if running { "Running" } else { "Called" }.to_string(), if short_arg.is_empty() { name } else { format!("{name}: {short_arg}") })
+                ("tool", if running { "Running" } else { "Called" }.to_string(), if short_arg.is_empty() { name } else { format!("{name}: {short_arg}") })
             }
         }
-        "approval_request" => ("Approval".to_string(), json_object_field(payload, "prompt").unwrap_or(title)),
-        "user_input_request" => ("Question".to_string(), title),
-        _ => (kind.replace('_', " "), title),
+        "approval_request" => ("other", "Approval".to_string(), json_object_field(payload, "prompt").unwrap_or(title)),
+        "user_input_request" => ("other", "Question".to_string(), title),
+        _ => ("other", kind.replace('_', " "), title),
     };
-    ActivityEntry { verb, detail, running }
+    ActivityEntry {
+        kind: akind.to_string(),
+        verb,
+        detail,
+        running,
+    }
 }
 
 fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
@@ -819,7 +821,7 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
     let mut active_run_ids: HashMap<String, String> = HashMap::new();
     if let Some(st) = db.prepare(
         "SELECT r.thread_id, r.status, COALESCE(t.title, ''), COALESCE(p.title, ''), r.payload_json, \
-                COALESCE(r.provider, ''), COALESCE(r.requested_at, ''), r.run_id \
+                COALESCE(r.provider, ''), COALESCE(r.requested_at, ''), r.run_id, COALESCE(p.workspace_root, '') \
          FROM orchestration_v2_projection_runs r \
          LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id \
          LEFT JOIN projection_projects p ON p.project_id = t.project_id \
@@ -837,6 +839,7 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
             let provider = st.col_str(5);
             let req_at = st.col_str(6);
             let run_id = st.col_str(7);
+            let ws_root = st.col_str(8);
             if tid.is_empty() {
                 continue;
             }
@@ -857,7 +860,9 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
                     }
                 }
                 if t.branch.is_empty() {
-                    t.branch = json_object_field(&payload, "branch").unwrap_or_default();
+                    t.branch = json_object_field(&payload, "branch").unwrap_or_else(|| {
+                        ws_root.rsplit(['\\', '/']).next().unwrap_or("").to_string()
+                    });
                 }
                 if t.model.is_empty() {
                     t.model = json_model_from_run(&payload);

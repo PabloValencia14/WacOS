@@ -1726,11 +1726,13 @@ fn size_of(m: Mode) -> Size {
             sz(IA_W + 24.0, st.bar_pt + ia_corpo(), 12.0, 20.0)
         };
     }
+    let t3_idle = m == Mode::Idle && t3_active() && !st.flow.recording;
     if notch() {
         let h = st.bar_pt;
         if liquid::leopard() {
             // o HUD do 10.5 pendurado reto da barra, cantos de painel 6/10
             return match m {
+                Mode::Idle if t3_idle => sz(NOTCH_W + 2.0 * 74.0 + pv, h, 0.0, 6.0),
                 Mode::Idle => sz(NOTCH_W + pv + t3w, h, 0.0, 6.0),
                 Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 0.0, 6.0),
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
@@ -1740,6 +1742,7 @@ fn size_of(m: Mode) -> Size {
             };
         }
         return match m {
+            Mode::Idle if t3_idle => sz(NOTCH_W + 2.0 * 74.0 + pv, h, 6.0, 11.0),
             Mode::Idle => sz(NOTCH_W + pv + t3w, h, 6.0, 9.0),
             Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 6.0, 9.0),
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
@@ -1749,6 +1752,7 @@ fn size_of(m: Mode) -> Size {
         };
     }
     match m {
+        Mode::Idle if t3_idle => sz(236.0 + pv, PILL_H, 11.0, 11.0),
         Mode::Idle => sz(112.0 + pv + t3w, PILL_H, 11.0, 11.0),
         Mode::Media | Mode::Timer => sz(150.0 + pv + t3w, PILL_H, 11.0, 11.0),
         Mode::Hud => sz(176.0, PILL_H, 11.0, 11.0),
@@ -2902,8 +2906,31 @@ unsafe fn glyph(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, g: u16, tf: 
     br.SetColor(&tinta(&c));
     dc.DrawText(&[g], tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 }
+unsafe fn draw_flow_logo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF) {
+    const BARS: [(f32, f32, f32); 5] = [
+        (24.0, 64.0, 136.0),
+        (70.0, 124.0, 76.0),
+        (116.0, 88.0, 112.0),
+        (162.0, 124.0, 76.0),
+        (208.0, 64.0, 136.0),
+    ];
+    let s = (r.right - r.left).min(r.bottom - r.top);
+    let ox = (r.left + r.right - s) / 2.0;
+    let oy = (r.top + r.bottom - s) / 2.0;
+    let sc = s / 256.0;
+    let w = (24.0 * sc).max(1.2);
+    let rx = w / 2.0;
+    for (x, y, h) in BARS {
+        let rr = rf(ox + x * sc, oy + y * sc, ox + x * sc + w, oy + (y + h) * sc);
+        dc.FillRoundedRectangle(&comum::rr(rr, rx, rx), br);
+    }
+}
 unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, r: RectF, c: Cor) {
     br.SetColor(&tinta(&c));
+    if name == "flow.logo" {
+        draw_flow_logo(dc, br, r);
+        return;
+    }
     simbolo::draw(&dc.cast().unwrap(), name, r, &br.cast().unwrap());
 }
 fn around(cx: f32, cy: f32, w: f32, h: f32) -> RectF {
@@ -3126,10 +3153,13 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
             chip(dc, br, r, chip_r(18.0), if on { 1.0 } else { 0.0 });
         }
         // os símbolos SF das abas (01/12/2026: no lugar dos glifos da fonte do Windows); o glifo fica de reserva
-        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "bolt.fill", "mic.fill"];
+        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "bolt.fill", "flow.logo"];
         let icon_color = if on && wacos { acento_wacos() } else if on { WHITE } else { GRAY };
         br.SetColor(&tinta(&icon_color));
-        if !simbolo::draw(&dc.cast().unwrap(), TAB_SYM[i], around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 11.0), &br.cast().unwrap()) {
+        let sym_r = around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 11.0);
+        if TAB_SYM[i] == "flow.logo" {
+            draw_flow_logo(dc, br, sym_r);
+        } else if !simbolo::draw(&dc.cast().unwrap(), TAB_SYM[i], sym_r, &br.cast().unwrap()) {
             glyph(dc, br, *g, &f.icon_s, r, icon_color);
         }
         if i == TAB_T3 && t3_active() {
@@ -3718,7 +3748,7 @@ unsafe fn draw_flow_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c
     let (l, r) = (ca.left, ca.right);
     let hdr = rf(l, ca.top, r, ca.top + 46.0);
     cartao(dc, br, hdr, 14.0, false);
-    quadradinho(dc, br, rf(hdr.left + 10.0, hdr.top + 9.0, hdr.left + 38.0, hdr.top + 37.0), SECAO_COR[19], "mic.fill");
+    quadradinho(dc, br, rf(hdr.left + 10.0, hdr.top + 9.0, hdr.left + 38.0, hdr.top + 37.0), SECAO_COR[19], "flow.logo");
     text(dc, br, "Flow", &fonte_painel(16.0, DWRITE_FONT_WEIGHT_BOLD), rf(hdr.left + 48.0, hdr.top + 5.0, hdr.right - 130.0, hdr.top + 25.0), WHITE);
     let sub = if st.flow.recording {
         tr_pick("Gravando ditado agora…", "Recording dictation now…")
@@ -3766,6 +3796,39 @@ unsafe fn draw_flow_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c
         add_hit(HitId::FlowItem, card, i as i32);
         y += row_h + 6.0;
     }
+}
+unsafe fn draw_t3_idle_strip(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, closed_box: RectF, left_x: f32, right_x: f32, cy: f32) {
+    let st = s();
+    let f = fonts();
+    let amber = st.t3.pending_requests > 0;
+    let c = if amber { ORANGE } else { col(0.22, 0.78, 0.98, 1.0) };
+    let pulse = t3_pulse();
+
+    let ix = left_x + 2.0;
+    sym(dc, br, "bolt.fill", around(ix + 6.0, cy, 11.0, 12.0), col(1.0, 1.0, 1.0, 0.92));
+    let dot = pt(ix + 11.0, cy + 4.0);
+    br.SetColor(&tinta(&col(c.r, c.g, c.b, 0.35 * pulse)));
+    dc.FillEllipse(&ell(dot, 3.6, 3.6), br);
+    br.SetColor(&tinta(&c));
+    dc.FillEllipse(&ell(dot, 2.2, 2.2), br);
+
+    let lbl = if amber {
+        tr_pick("Aprovação", "Approval")
+    } else {
+        tr_pick("Working", "Working")
+    };
+    text(dc, br, &lbl, &fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(ix + 17.0, cy - 8.0, right_x - 48.0, cy + 8.0), col(1.0, 1.0, 1.0, 0.92));
+
+    let sel = st.t3_sel.min(st.t3.threads.len().saturating_sub(1));
+    let elapsed = st.t3.threads.get(sel).map(|t| t.elapsed.as_str()).unwrap_or("");
+    if !elapsed.is_empty() {
+        let mono = ui::format_face("Consolas", 11.0, DWRITE_FONT_WEIGHT_MEDIUM);
+        let _ = mono.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        let _ = mono.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        text(dc, br, elapsed, &mono, rf(right_x - 52.0, cy - 8.0, right_x, cy + 8.0), col(1.0, 1.0, 1.0, 0.75));
+    }
+    let _ = f;
+    add_hit(HitId::T3Wing, closed_box, 0);
 }
 unsafe fn draw_t3_wing(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, closed_box: RectF, right_x: f32, cy: f32) {
     if !t3_active() {
@@ -3975,25 +4038,49 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
         y += 4.0;
     }
 
-    // ActivityFeed
+    // ActivityFeed (con icono por tipo estilo T3Notch)
     if !th.activity_feed.is_empty() && ca.bottom - y >= 36.0 {
         text(dc, br, &tr_pick("Atividade", "Activity"), &fonte_painel(9.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, r, y + 14.0), col(1.0, 1.0, 1.0, 0.42));
         y += 16.0;
         let mono = ui::format_face("Consolas", 10.5, DWRITE_FONT_WEIGHT_NORMAL);
         for e in th.activity_feed.iter().take(4) {
-            if y + 16.0 > ca.bottom {
+            if y + 17.0 > ca.bottom {
                 break;
             }
-            let verb_c = if e.running { col(0.22, 0.78, 0.98, 1.0) } else { col(1.0, 1.0, 1.0, 0.58) };
-            let det_c = if e.running { WHITE } else { col(1.0, 1.0, 1.0, 0.65) };
-            text(dc, br, &e.verb, &fonte_painel(10.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l + 4.0, y, l + 94.0, y + 15.0), verb_c);
-            text(dc, br, &e.detail, &mono, rf(l + 98.0, y, r, y + 15.0), det_c);
-            y += 16.0;
+            let cyan = col(0.22, 0.78, 0.98, 1.0);
+            let icon_r = rf(l + 2.0, y + 1.5, l + 15.0, y + 14.5);
+            let (sym_name, fb_glyph): (&str, u16) = match e.kind.as_str() {
+                "command" => ("terminal", 0xE756),
+                "fileChange" => ("pencil", 0xE70F),
+                "search" => ("magnifyingglass", 0xE721),
+                "image" => ("photo.fill", 0xEB9F),
+                _ => ("wrench", 0xE90F),
+            };
+            if e.running && e.kind == "command" {
+                br.SetColor(&tinta(&cyan));
+                dc.FillRoundedRectangle(&comum::rr(icon_r, 3.0, 3.0), br);
+                let ic = hexcor(0x0b1014, 1.0);
+                br.SetColor(&tinta(&ic));
+                if !simbolo::draw(&dc.cast().unwrap(), sym_name, around(l + 8.5, y + 8.0, 9.0, 9.0), &br.cast().unwrap()) {
+                    glyph(dc, br, fb_glyph, &f.small_c, icon_r, ic);
+                }
+            } else {
+                let ic = if e.running { cyan } else { col(1.0, 1.0, 1.0, 0.36) };
+                br.SetColor(&tinta(&ic));
+                if !simbolo::draw(&dc.cast().unwrap(), sym_name, around(l + 8.5, y + 8.0, 11.0, 11.0), &br.cast().unwrap()) {
+                    glyph(dc, br, fb_glyph, &f.small_c, icon_r, ic);
+                }
+            }
+            let verb_c = if e.running { col(1.0, 1.0, 1.0, 0.92) } else { col(1.0, 1.0, 1.0, 0.56) };
+            let det_c = if e.running { col(1.0, 1.0, 1.0, 0.78) } else { col(1.0, 1.0, 1.0, 0.44) };
+            text(dc, br, &e.verb, &fonte_painel(10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l + 20.0, y, l + 104.0, y + 16.0), verb_c);
+            text(dc, br, &e.detail, &mono, rf(l + 108.0, y, r, y + 16.0), det_c);
+            y += 17.0;
         }
         y += 4.0;
     }
 
-    // TaskListView (plan)
+    // TaskListView (plan: check verde + tachado cuando completado)
     if !th.plan_steps.is_empty() && ca.bottom - y >= 34.0 {
         let tasks_hdr = if th.plan_total > 0 {
             format!("{} ({}/{})", tr_pick("Tarefas", "Tasks"), th.plan_done, th.plan_total)
@@ -4002,33 +4089,39 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
         };
         text(dc, br, &tasks_hdr, &fonte_painel(9.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, r, y + 14.0), col(1.0, 1.0, 1.0, 0.42));
         y += 16.0;
+        let tf_step = fonte_painel(10.5, DWRITE_FONT_WEIGHT_NORMAL);
         for step in th.plan_steps.iter().take(4) {
-            if y + 16.0 > ca.bottom {
+            if y + 17.0 > ca.bottom {
                 break;
             }
-            let cy_s = y + 7.5;
-            let dot = pt(l + 8.0, cy_s);
+            let cy_s = y + 8.0;
+            let dot = pt(l + 8.5, cy_s);
             let done = step.status == "completed";
             let in_prog = step.status == "in_progress";
             if done {
                 br.SetColor(&tinta(&hexcor(0x22c55e, 1.0)));
-                dc.FillEllipse(&ell(dot, 4.5, 4.5), br);
+                dc.FillEllipse(&ell(dot, 5.5, 5.5), br);
+                br.SetColor(&tinta(&hexcor(0x0a0d0a, 1.0)));
+                dc.DrawLine(pt(dot.x - 2.6, dot.y + 0.2), pt(dot.x - 0.6, dot.y + 2.2), br, 1.4, None);
+                dc.DrawLine(pt(dot.x - 0.6, dot.y + 2.2), pt(dot.x + 2.8, dot.y - 1.8), br, 1.4, None);
             } else if in_prog {
                 br.SetColor(&tinta(&col(0.22, 0.78, 0.98, 1.0)));
-                dc.DrawEllipse(&ell(dot, 4.2, 4.2), br, 1.4, None);
+                dc.DrawEllipse(&ell(dot, 4.8, 4.8), br, 1.4, None);
             } else {
                 br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.28)));
-                dc.DrawEllipse(&ell(dot, 4.0, 4.0), br, 1.0, None);
+                dc.DrawEllipse(&ell(dot, 4.6, 4.6), br, 1.0, None);
             }
-            text(
-                dc,
-                br,
-                &step.text,
-                &fonte_painel(10.5, DWRITE_FONT_WEIGHT_NORMAL),
-                rf(l + 20.0, y, r, y + 15.0),
-                if done { col(1.0, 1.0, 1.0, 0.42) } else { WHITE },
-            );
-            y += 16.0;
+            let tx0 = l + 21.0;
+            let txt_c = if done { col(1.0, 1.0, 1.0, 0.42) } else { WHITE };
+            text(dc, br, &step.text, &tf_step, rf(tx0, y, r, y + 16.0), txt_c);
+            if done {
+                let sw = largura_texto(&step.text, &tf_step).min(r - tx0);
+                if sw > 4.0 {
+                    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.42)));
+                    dc.DrawLine(pt(tx0, cy_s), pt(tx0 + sw, cy_s), br, 1.0, None);
+                }
+            }
+            y += 17.0;
         }
     }
 }
@@ -6459,7 +6552,7 @@ const SECOES: [(&str, &str, usize, usize); 20] = [
     ("Guia", "info.circle.fill", TAB_IA, SUB_GUIA),
     ("Ajustes da Ilha", "gearshape.fill", TAB_IA, SUB_AJUSTES),
     ("T3 Code", "bolt.fill", TAB_T3, 0),
-    ("Flow", "mic.fill", TAB_FLOW, 0),
+    ("Flow", "flow.logo", TAB_FLOW, 0),
 ];
 fn secao_visivel(i: usize) -> bool {
     let (_, _, tab, sub) = SECOES[i];
@@ -7220,6 +7313,9 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             }
             if st.flow.recording {
                 draw_flow_wing(dc, br, closed_box, wing_r, cy);
+            } else if t3_active() {
+                let lx = wing_l + if ia().mascote { 22.0 } else { 0.0 };
+                draw_t3_idle_strip(dc, br, closed_box, lx, wing_r, cy);
             } else {
                 draw_t3_wing(dc, br, closed_box, wing_r, cy);
             }
@@ -7339,7 +7435,11 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             dc.FillEllipse(&ell(pt((ic.left + ic.right) / 2.0, icy), 16.0, 16.0), br);
             // as espiadas em símbolos SF (download, timer, T3 Code); o resto continua no glifo
             let ic_center = around((ic.left + ic.right) / 2.0, icy, 15.0, 15.0);
-            let drew_sym = if !st.peek.sym.is_empty() {
+            let drew_sym = if st.peek.sym == "flow.logo" {
+                br.SetColor(&tinta(&pc_));
+                draw_flow_logo(dc, br, ic_center);
+                true
+            } else if !st.peek.sym.is_empty() {
                 br.SetColor(&tinta(&pc_));
                 simbolo::draw(&dc.cast().unwrap(), st.peek.sym, ic_center, &br.cast().unwrap())
             } else {
@@ -8010,7 +8110,7 @@ fn click_hit(h: Hit, p: Ponto) {
                             title: tr_pick("Ditado copiado", "Dictation copied"),
                             sub: d.text,
                             glyph: 0xE8C8,
-                            sym: "mic.fill".into(),
+                            sym: "flow.logo".into(),
                             color: hexcor(0xb9e957, 1.0),
                             click: Some(Box::new(|| flow::focus_app())),
                             ola: false,
@@ -8162,7 +8262,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                             title: format!("Flow · {} {}", n.word_count, tr_pick("palavras", "words")),
                             sub: n.text,
                             glyph: 0xE720,
-                            sym: "mic.fill".into(),
+                            sym: "flow.logo".into(),
                             color: hexcor(0xb9e957, 1.0),
                             click: Some(Box::new(|| flow::focus_app())),
                             ola: false,
