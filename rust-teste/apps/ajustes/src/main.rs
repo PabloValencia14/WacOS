@@ -232,6 +232,7 @@ pub fn modo_foto() -> bool {
 static SETTINGS: Global<BTreeMap<String, String>> = Global::new(BTreeMap::new());
 static SETTINGS_PATH: Global<String> = Global::new(String::new());
 static SLIDE: Global<(bool, u32, String)> = Global::new((false, 0, String::new())); // arrastando, último envio, chave pendente
+static AJUSTES_ERRO_AVISADO: AtomicBool = AtomicBool::new(false);
 fn load_settings() {
     // sem conseguir abrir (arquivo trocado naquele instante), fica o que já estava lido
     if modo_foto() {
@@ -291,7 +292,21 @@ pub fn set_setting(k: &str, v: &str) {
     }
     load_settings(); // o Shell também grava aqui: parte do arquivo atual
     SETTINGS.get().insert(k.into(), v.into());
-    let _ = ajustes::gravar(std::path::Path::new(SETTINGS_PATH.get().as_str()), SETTINGS.get()); // atômico
+    let caminho = std::path::Path::new(SETTINGS_PATH.get().as_str());
+    match ajustes::atualizar(caminho, |m| {
+        m.insert(k.into(), v.into());
+    }) {
+        Ok(()) => {
+            AJUSTES_ERRO_AVISADO.store(false, Ordering::Relaxed);
+            load_settings();
+        }
+        Err(e) => {
+            if !AJUSTES_ERRO_AVISADO.swap(true, Ordering::Relaxed) {
+                let msg = format!("{}\n\n{e}", tr("Não foi possível salvar os ajustes."));
+                app2d::message_box(&msg, &tr("Ajustes"), MB_OK | MB_ICONERROR);
+            }
+        }
+    }
     // avisa o Shell; a mudança vai junto (este app pode estar num contêiner que desvia o %APPDATA%)
     if let Some(sh) = paginas2::shell_msg_window() {
         let kv = wz(&format!("{k}={v}"));
