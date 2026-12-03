@@ -357,7 +357,7 @@
 { L"O visual do painel da Ilha. Troca na hora.", L"The look of the Island panel. Changes right away." },
 { L"Premium", L"Premium" },
 { L"Meia-noite", L"Midnight" },
-{ L"Liso, cinza e discreto, como os apps da Apple", L"Flat, gray and quiet, like Apple's apps" },
+{ L"Fundo fosco, contornos precisos e acento lima; sem brilho", L"Matte surfaces, precise edges, and one lime accent. No glow." },
 { L"Manchas de cor, degradês e o brilho da Siri", L"Color blobs, gradients and the Siri glow" },
 { L"Preto puro, só contornos e ícones vazados", L"Pure black, outlines only and hollow icons" },
 { L"Azul-marinho, ícones redondos e destaque cheio", L"Navy blue, round icons and solid accent" },

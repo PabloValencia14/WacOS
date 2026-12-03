@@ -156,7 +156,7 @@
 { L"O visual do painel da Ilha. Troca na hora.", L"Вид панели Острова. Меняется сразу." },
 { L"Premium", L"Премиум" },
 { L"Meia-noite", L"Полночь" },
-{ L"Liso, cinza e discreto, como os apps da Apple", L"Плоский, серый и сдержанный, как приложения Apple" },
+{ L"Fundo fosco, contornos precisos e acento lima; sem brilho", L"Матовые поверхности, чёткие контуры и один лаймовый акцент. Без свечения" },
 { L"Manchas de cor, degradês e o brilho da Siri", L"Цветные пятна, градиенты и свечение Siri" },
 { L"Preto puro, só contornos e ícones vazados", L"Чистый чёрный, только контуры и полые значки" },
 { L"Azul-marinho, ícones redondos e destaque cheio", L"Тёмно-синий, круглые значки и сплошной акцент" },
