@@ -1488,12 +1488,27 @@ fn runtime_endpoint() -> (String, u16) {
 }
 
 fn dispatch_command(body: String) {
+    use std::io::Write;
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
     std::thread::spawn(move || {
         let (host, port) = runtime_endpoint();
         let url = format!("http://{host}:{port}/api/orchestration/dispatch");
-        let token = std::process::Command::new("cmd")
-            .args(["/C", "t3", "auth", "session", "issue", "--token-only"])
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let t3_cmd = home
+            .as_ref()
+            .map(|h| h.join(".t3").join("bin").join("t3.cmd"))
+            .filter(|p| p.exists());
+        let mut t3_proc = std::process::Command::new("cmd");
+        if let Some(cmd_path) = &t3_cmd {
+            t3_proc.args(["/C", &cmd_path.to_string_lossy(), "auth", "session", "issue", "--token-only"]);
+        } else {
+            t3_proc.args(["/C", "t3", "auth", "session", "issue", "--token-only"]);
+        }
+        if let Some(h) = &home {
+            t3_proc.current_dir(h);
+        }
+        let token = t3_proc
             .creation_flags(0x0800_0000)
             .output()
             .ok()
@@ -1502,14 +1517,23 @@ fn dispatch_command(body: String) {
             .unwrap_or_default();
         let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
         let mut cmd = std::process::Command::new(format!("{sys}\\System32\\curl.exe"));
-        cmd.args(["-s", "-X", "POST", "-H", "Content-Type: application/json"]);
+        cmd.args(["-s", "-X", "POST", "-H", "Content-Type: application/json; charset=utf-8"]);
         let auth_hdr;
         if !token.is_empty() {
             auth_hdr = format!("Authorization: Bearer {token}");
             cmd.args(["-H", &auth_hdr]);
         }
-        cmd.args(["-d", &body, &url]).creation_flags(0x0800_0000);
-        let _ = cmd.output();
+        cmd.args(["--data-binary", "@-", &url])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(body.as_bytes());
+            }
+            let _ = child.wait();
+        }
     });
 }
 
