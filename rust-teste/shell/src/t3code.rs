@@ -944,7 +944,7 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, q_pa
     let src = if ti_payload.contains("\"questions\"") { ti_payload } else { q_payload };
     let q_slice = src
         .find("\"questions\"")
-        .map(|i| &src[i..])
+        .and_then(|i| src[i..].find('{').map(|j| &src[i + j..]))
         .unwrap_or(src);
     let qid = json_object_field(q_slice, "id").unwrap_or_else(|| "q1".into());
     let header = json_object_field(q_slice, "header").unwrap_or_else(|| "Question".into());
@@ -953,19 +953,38 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, q_pa
         .or_else(|| json_object_field(q_payload, "prompt"))
         .unwrap_or_else(|| header.clone());
     let mut options = Vec::new();
-    if let Some(oi) = q_slice.find("\"options\"") {
-        let mut rest = &q_slice[oi..];
-        while let Some(li) = rest.find("\"label\":\"") {
-            let sub = &rest[li..];
-            let label = json_object_field(sub, "label").unwrap_or_default();
-            let mut desc = json_object_field(sub, "description").unwrap_or_default();
-            if desc == label {
-                desc.clear();
+    if let Some(opts_raw) = json_object_field(q_slice, "options") {
+        let ob = opts_raw.as_bytes();
+        let mut oi = 0usize;
+        skip_ws(ob, &mut oi);
+        if ob.get(oi) == Some(&b'[') {
+            oi += 1;
+            while oi < ob.len() && options.len() < 5 {
+                skip_ws(ob, &mut oi);
+                if matches!(ob.get(oi), None | Some(b']')) {
+                    break;
+                }
+                if ob.get(oi) == Some(&b',') {
+                    oi += 1;
+                    continue;
+                }
+                if ob.get(oi) == Some(&b'{') {
+                    let obj_str = &opts_raw[oi..];
+                    let label = json_object_field(obj_str, "label").unwrap_or_default();
+                    let mut desc = json_object_field(obj_str, "description").unwrap_or_default();
+                    if desc == label {
+                        desc.clear();
+                    }
+                    if !label.is_empty() {
+                        options.push(PromptOption { label, description: desc });
+                    }
+                    if skip_json_val(ob, &mut oi).is_none() {
+                        break;
+                    }
+                } else if skip_json_val(ob, &mut oi).is_none() {
+                    break;
+                }
             }
-            if !label.is_empty() && options.len() < 5 {
-                options.push(PromptOption { label, description: desc });
-            }
-            rest = &sub[9..];
         }
     }
     PendingPrompt {
