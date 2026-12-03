@@ -3882,9 +3882,34 @@ unsafe fn draw_provider_logo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let m = model.to_ascii_lowercase();
     let cx = (r.left + r.right) / 2.0;
     let cy = (r.top + r.bottom) / 2.0;
-    let rad = ((r.right - r.left).min(r.bottom - r.top)) * 0.44;
+    let s = (r.right - r.left).min(r.bottom - r.top);
+    let rad = s * 0.44;
+    if p.contains("antigravity") || (!p.contains("codex") && !p.contains("claude") && !p.contains("opencode") && !p.contains("cursor") && !p.contains("grok") && m.contains("gemini")) {
+        // Logo de Antigravity: delta / A estilizada ascendente con puente curvo
+        if let Ok(g) = ui::d2d().CreatePathGeometry() {
+            if let Ok(sk) = g.Open() {
+                let top = pt(cx, cy - rad * 0.96);
+                let bl = pt(cx - rad * 0.86, cy + rad * 0.88);
+                let br_pt = pt(cx + rad * 0.86, cy + rad * 0.88);
+                let arch_l = pt(cx - rad * 0.36, cy + rad * 0.24);
+                let arch_m = pt(cx, cy - rad * 0.08);
+                let arch_r = pt(cx + rad * 0.36, cy + rad * 0.24);
+                sk.BeginFigure(bl, D2D1_FIGURE_BEGIN_FILLED);
+                sk.AddLine(top);
+                sk.AddLine(br_pt);
+                sk.AddLine(arch_r);
+                sk.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: arch_m, point2: arch_l });
+                sk.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sk.Close().is_ok() {
+                    br.SetColor(&tinta(&WHITE));
+                    dc.FillGeometry(&g, br, None);
+                    return;
+                }
+            }
+        }
+    }
     if p.contains("codex") || p.contains("openai") || m.starts_with("gpt") {
-        // Anillo hexagonal de 6 segmentos estilo OpenAI/Codex
+        // Logo de Codex/OpenAI: 6 pétalos hexagonales
         br.SetColor(&tinta(&WHITE));
         let sw = (rad * 0.24).max(1.1);
         for i in 0..6 {
@@ -3900,7 +3925,7 @@ unsafe fn draw_provider_logo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         return;
     }
     if p.contains("claude") || p.contains("anthropic") || m.contains("claude") {
-        // Estrella radial Claude (#D97757)
+        // Logo de Claude (#D97757): estrella radial
         br.SetColor(&tinta(&hexcor(0xd97757, 1.0)));
         let sw = (rad * 0.24).max(1.1);
         for i in 0..8 {
@@ -3915,14 +3940,36 @@ unsafe fn draw_provider_logo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         }
         return;
     }
-    if p.contains("antigravity") || m.contains("gemini") {
-        // Estrella de 4 puntas estilo Gemini (#60A5FA)
-        let c = hexcor(0x60a5fa, 1.0);
-        br.SetColor(&tinta(&c));
-        let sw = (rad * 0.34).max(1.4);
-        dc.DrawLine(pt(cx, cy - rad), pt(cx, cy + rad), br, sw, None);
-        dc.DrawLine(pt(cx - rad, cy), pt(cx + rad, cy), br, sw, None);
-        dc.FillEllipse(&ell(pt(cx, cy), rad * 0.32, rad * 0.32), br);
+    if p.contains("opencode") {
+        // Logo de OpenCode: marco exterior #F1ECEC + bloque interior #4B4646
+        let outer = rf(cx - rad * 0.78, cy - rad * 0.94, cx + rad * 0.78, cy + rad * 0.94);
+        let inner = rf(cx - rad * 0.38, cy - rad * 0.30, cx + rad * 0.38, cy + rad * 0.52);
+        br.SetColor(&tinta(&hexcor(0x4b4646, 1.0)));
+        dc.FillRectangle(&inner, br);
+        br.SetColor(&tinta(&hexcor(0xf1ecec, 1.0)));
+        dc.DrawRectangle(&outer, br, (rad * 0.28).max(1.2), None);
+        return;
+    }
+    if p.contains("cursor") {
+        // Logo de Cursor: cubo isométrico claro (#EDECEC)
+        br.SetColor(&tinta(&hexcor(0xedecec, 1.0)));
+        let sw = (rad * 0.22).max(1.0);
+        let top = pt(cx, cy - rad * 0.9);
+        let r_pt = pt(cx + rad * 0.8, cy - rad * 0.4);
+        let br_pt = pt(cx + rad * 0.8, cy + rad * 0.45);
+        let bot = pt(cx, cy + rad * 0.9);
+        let bl_pt = pt(cx - rad * 0.8, cy + rad * 0.45);
+        let l_pt = pt(cx - rad * 0.8, cy - rad * 0.4);
+        for (a, b) in [(top, r_pt), (r_pt, br_pt), (br_pt, bot), (bot, bl_pt), (bl_pt, l_pt), (l_pt, top), (pt(cx, cy), top), (pt(cx, cy), br_pt), (pt(cx, cy), bl_pt)] {
+            dc.DrawLine(a, b, br, sw, None);
+        }
+        return;
+    }
+    if p.contains("grok") || p.contains("xai") {
+        br.SetColor(&tinta(&hexcor(0xf5f5f5, 1.0)));
+        let sw = (rad * 0.26).max(1.1);
+        dc.DrawEllipse(&ell(pt(cx, cy), rad * 0.82, rad * 0.82), br, sw, None);
+        dc.DrawLine(pt(cx - rad * 0.65, cy + rad * 0.65), pt(cx + rad * 0.78, cy - rad * 0.78), br, sw, None);
         return;
     }
     sym(dc, br, "sparkles", r, col(1.0, 1.0, 1.0, 0.90));
