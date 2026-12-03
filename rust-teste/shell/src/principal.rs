@@ -31,7 +31,7 @@ use crate::revelar;
 use crate::ponteiro;
 use crate::jogo;
 use crate::seletor;
-use crate::{abrir, alertas, atalhos, barras, bloqueio, missioncontrol, quicklook, widgets, atualizacao, boot, brilho, cantos, dashboard, dialogs, encaixe, espacos, genio, indice, instalados, janelas, palco, limites, menus, migrar, notarapida, pastas, progresso, siri, som, sombras, memoria, tempo};
+use crate::{abrir, alertas, atalhos, barras, bloqueio, missioncontrol, quicklook, widgets, atualizacao, boot, brilho, cantos, cantos_tela, dashboard, dialogs, encaixe, espacos, genio, indice, instalados, janelas, palco, limites, menus, migrar, notarapida, pastas, progresso, siri, som, sombras, memoria, tempo};
 use crate::{anim, apps, backdrop, central, dock, ilha, launchpad, leve, liquid, log, menubar, mesa, notificacoes, sentinela, shell, spotlight, tray, ui};
 
 const KEY_MARK: usize = 0x5348_4C4C; // teclas que nós mesmos injetamos
@@ -1113,6 +1113,7 @@ fn restore() {
         return;
     }
     tray::stop();
+    cantos_tela::stop();
     menus::stop();
     dialogs::stop();
     janelas::stop();
@@ -1462,6 +1463,7 @@ fn ajustes_mudaram() {
     ensure_key_thread(SWAP_LEFT_MODS.load(Ordering::Relaxed) || MAC_SPACE_KEYS.load(Ordering::Relaxed));
     let u = ULT.get().get_or_insert_with(|| Ultimos { liquid: theme_now(), theme: theme_now(), all: "?".into(), baixo: "?".into(), ocultar: "?".into(), altura: "?".into(), logo: "?".into(), lang: idioma::current() as i32 });
     shell::load_settings();
+    cantos_tela::settings_changed();
     backdrop::reload();
     anim::REDUCE_MOTION.store(shell::setting("reduzir_movimento", "0") == "1", Ordering::Relaxed);
     ilha::reload();
@@ -1789,6 +1791,13 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     if m == reload {
         ajustes_mudaram();
         return LRESULT(0);
+    }
+    if m == cantos_tela::refresh_message() {
+        cantos_tela::handle_refresh_message();
+        return LRESULT(0);
+    }
+    if m == WM_DISPLAYCHANGE || m == WM_DPICHANGED {
+        cantos_tela::request_refresh();
     }
     let shk = WM_SHELLHOOK.load(Ordering::Relaxed);
     if shk != 0 && m == shk {
@@ -2179,6 +2188,7 @@ pub fn rodar(args: &[String]) -> i32 {
         SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_barra_windows), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         secondary_taskbars_off();
         apply_work_area();
+        cantos_tela::start();
         WM_SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::Relaxed);
         let _ = RegisterShellHookWindow(g_msg);
         let _ = RegisterHotKey(g_msg, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12.0 as u32);

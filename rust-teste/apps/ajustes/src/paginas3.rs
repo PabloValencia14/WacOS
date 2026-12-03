@@ -430,6 +430,80 @@ pub fn telas() -> Page {
     }
     p.groups.push(g0(vec![link_v("Escala", || open_uri("ms-settings:display"), 0, 0, || cf!(tr("%d%%"), (sys::scale_factor() * 100.0).round() as i32))]));
     p.groups.push(plain(buttons(vec![("Avançado…", f0(|| open_uri("ms-settings:display-advanced"))), ("Night Shift…", f0(|| open_uri("ms-settings:nightlight")))])));
+
+    let rounded = g(vec![
+        toggle(
+            "Cantos arredondados da tela",
+            || setting("cantos_tela", "0") == "1",
+            |on| set_setting("cantos_tela", if on { "1" } else { "0" }),
+            "Um raio de 0 px desativa o arredondamento.",
+        ),
+        def(
+            slider("Raio global dos cantos", 0.0, 32.0, || num_setting("cantos_tela_raio", 16.0), set_num("cantos_tela_raio"), "0 px", "32 px"),
+            16.0,
+        ),
+    ], "Cantos arredondados", "");
+    p.groups.push(rounded);
+
+    let mut monitors = Vec::<(String, String)>::new();
+    unsafe extern "system" fn rounded_monitor_cb(hm: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let monitors = &mut *(data.0 as *mut Vec<(String, String)>);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(hm, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+            return TRUE;
+        }
+        let device = from_w(&info.szDevice);
+        let mut display = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        let friendly = if EnumDisplayDevicesW(PCWSTR(info.szDevice.as_ptr()), 0, &mut display, 0).as_bool() && display.DeviceString[0] != 0 {
+            from_w(&display.DeviceString)
+        } else {
+            device.clone()
+        };
+        monitors.push((device.clone(), format!("{friendly} ({device})")));
+        TRUE
+    }
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(rounded_monitor_cb), LPARAM(&mut monitors as *mut _ as isize));
+    }
+    monitors.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    if !monitors.is_empty() {
+        let mut rows = Vec::new();
+        for (device, label) in monitors {
+            let device_get = device.clone();
+            let device_set = device.clone();
+            let mut options = vec!["Padrão global".to_string(), "Desativado (0 px)".to_string()];
+            options.extend((1..=32).map(|radius| format!("{radius} px")));
+            let mut row = popup_v(&label, options, move || {
+                let raw = setting("cantos_tela_raios", "");
+                raw.split(';')
+                    .filter_map(|pair| pair.split_once('='))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case(&device_get))
+                    .and_then(|(_, value)| value.trim().parse::<i32>().ok())
+                    .map(|radius| radius.clamp(0, 32) + 1)
+                    .unwrap_or(0)
+            }, move |index| {
+                let raw = setting("cantos_tela_raios", "");
+                let mut overrides: Vec<(String, String)> = raw
+                    .split(';')
+                    .filter_map(|pair| pair.split_once('='))
+                    .filter_map(|(name, value)| {
+                        let name = name.trim();
+                        if name.is_empty() || name.eq_ignore_ascii_case(&device_set) { None } else { Some((name.to_string(), value.trim().to_string())) }
+                    })
+                    .collect();
+                if index > 0 {
+                    overrides.push((device_set.clone(), (index - 1).to_string()));
+                }
+                overrides.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+                let serialized = overrides.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join(";");
+                set_setting("cantos_tela_raios", &serialized);
+            });
+            row.detail = "Raio dos cantos neste monitor".into();
+            rows.push(row);
+        }
+        p.groups.push(g(rows, "Raio por monitor", ""));
+    }
     p
 }
 
