@@ -141,6 +141,7 @@
 { L"Normal", L"Normal" },
 { L"Tamanho ao abrir", L"Size when open" },
 { L"Design do painel", L"Expanded panel design" },
+{ L"Tema do painel", L"Panel theme" },
 { L"Limpo (utilitários)", L"Clean (utilities)" },
 { L"Sóbrio (grafite mate)", L"Sober (matte graphite)" },
 { L"Assistente (com mascote e IA)", L"Assistant (with mascot & AI)" },

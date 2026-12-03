@@ -540,6 +540,14 @@ pub fn ilha_dinamica() -> Page {
         }, |i| {
             set_setting("ilha_painel_estilo", match i { 1 => "sobrio", 2 => "assistente", _ => "limpo" })
         }));
+        // Os temas continuam disponíveis mesmo quando o painel compacto não tem a página Temas.
+        ilha.push(popup("Tema do painel", &["Apple", "Premium", "Grafite", "Meia-noite", "Claro"], || match setting("ilha_visual", "apple").as_str() {
+            "premium" => 1,
+            "grafite" => 2,
+            "meianoite" => 3,
+            "claro" => 4,
+            _ => 0,
+        }, |i| set_setting("ilha_visual", match i { 1 => "premium", 2 => "grafite", 3 => "meianoite", 4 => "claro", _ => "apple" })));
         ilha.push(toggle("Abrir ao passar o ponteiro", is1("ilha_passar", "1"), flag_set_rb("ilha_passar"), ""));
         // issue #468: o fundo de vidro (já existia no WacOS em C++)
         ilha.push(toggle("Fundo de vidro", is1("ilha_vidro", "0"), flag_set_rb("ilha_vidro"), "O fundo da ilha fica translúcido, com o desfoque do que está atrás, em vez de preto."));

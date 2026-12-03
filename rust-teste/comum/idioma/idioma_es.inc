@@ -1,4 +1,13 @@
 // Traduções que entraram no main depois do ponto do porte (4d4a898..88055ba), lidas pelo build.rs junto com src/comum
+{ L"Tamanho ao abrir", L"Tamaño al abrir" },
+{ L"Médio (painel compacto)", L"Mediano (panel compacto)" },
+{ L"Grande (painel com barra lateral)", L"Grande (panel con barra lateral)" },
+{ L"Design do painel", L"Diseño del panel" },
+{ L"Limpo (utilitários)", L"Limpio (utilidades)" },
+{ L"Sóbrio (grafite mate)", L"Sobrio (grafito mate)" },
+{ L"Assistente (com mascote e IA)", L"Asistente (con mascota e IA)" },
+{ L"Tema do painel", L"Tema del panel" },
+{ L"Grafite", L"Grafito" },
 { L"Altura da barra de menus", L"Altura de la barra de menús" },
 { L"Menor", L"Menor" },
 { L"Maior", L"Mayor" },
