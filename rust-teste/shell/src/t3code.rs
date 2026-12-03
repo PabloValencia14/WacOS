@@ -32,12 +32,36 @@ const SQLITE_DONE: i32 = 101;
 const SQLITE_OPEN_READONLY: i32 = 0x0000_0001;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityEntry {
+    pub kind: String,
+    pub verb: String,
+    pub detail: String,
+    pub running: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanStep {
+    pub status: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveThread {
     pub thread_id: String,
     pub title: String,
     pub project_name: String,
+    pub provider: String,
     pub run_status: String,
+    pub started_hhmm: String,
+    pub elapsed: String,
+    pub branch: String,
     pub activity: String,
+    pub last_action: String,
+    pub activity_feed: Vec<ActivityEntry>,
+    pub plan_done: usize,
+    pub plan_total: usize,
+    pub current_step: String,
+    pub plan_steps: Vec<PlanStep>,
     pub subagent_count: usize,
     pub pending_requests: usize,
     pub pending_kind: String,
@@ -129,6 +153,7 @@ type FnPrepareV2 = unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut *mut c
 type FnStep = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnFinalize = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnBindInt64 = unsafe extern "C" fn(*mut c_void, i32, i64) -> i32;
+type FnBindText = unsafe extern "C" fn(*mut c_void, i32, *const u8, i32, isize) -> i32;
 type FnColText = unsafe extern "C" fn(*mut c_void, i32) -> *const u8;
 type FnColBytes = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type FnColInt64 = unsafe extern "C" fn(*mut c_void, i32) -> i64;
@@ -142,6 +167,7 @@ struct SqliteApi {
     step: FnStep,
     finalize: FnFinalize,
     bind_int64: FnBindInt64,
+    bind_text: FnBindText,
     col_text: FnColText,
     col_bytes: FnColBytes,
     col_int64: FnColInt64,
@@ -169,6 +195,8 @@ fn sqlite_api() -> Option<&'static SqliteApi> {
                 std::mem::transmute(GetProcAddress(lib, s!("sqlite3_finalize"))?);
             let bind_int64: FnBindInt64 =
                 std::mem::transmute(GetProcAddress(lib, s!("sqlite3_bind_int64"))?);
+            let bind_text: FnBindText =
+                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_bind_text"))?);
             let col_text: FnColText =
                 std::mem::transmute(GetProcAddress(lib, s!("sqlite3_column_text"))?);
             let col_bytes: FnColBytes =
@@ -184,6 +212,7 @@ fn sqlite_api() -> Option<&'static SqliteApi> {
                 step,
                 finalize,
                 bind_int64,
+                bind_text,
                 col_text,
                 col_bytes,
                 col_int64,
@@ -252,6 +281,10 @@ struct Stmt<'a> {
 impl Stmt<'_> {
     fn bind_i64(&self, idx: i32, v: i64) -> bool {
         unsafe { (self.api.bind_int64)(self.raw, idx, v) == SQLITE_OK }
+    }
+
+    fn bind_str(&self, idx: i32, v: &str) -> bool {
+        unsafe { (self.api.bind_text)(self.raw, idx, v.as_ptr(), v.len() as i32, -1) == SQLITE_OK }
     }
 
     fn step_row(&self) -> bool {
@@ -573,6 +606,168 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
         );
     };
 
+fn parse_iso_utc_epoch_secs(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let hh: i64 = s.get(11..13)?.parse().ok()?;
+    let mm: i64 = s.get(14..16)?.parse().ok()?;
+    let ss: i64 = s.get(17..19)?.parse().ok()?;
+    let (y_adj, m_adj) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj - era * 400;
+    let doy = (153 * m_adj + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+fn elapsed_since_iso(iso: &str) -> String {
+    let Some(start) = parse_iso_utc_epoch_secs(iso) else {
+        return String::new();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let secs = (now - start).max(0);
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+fn parse_plan_summary(payload: &str) -> (usize, usize, String, Vec<PlanStep>) {
+    let mut total = 0usize;
+    let mut done = 0usize;
+    let mut current = String::new();
+    let mut steps = Vec::new();
+    let mut pos = 0usize;
+    while let Some(idx) = payload[pos..].find("\"status\":\"") {
+        let rest = &payload[pos + idx + 10..];
+        let Some(end) = rest.find('"') else { break };
+        let status = &rest[..end];
+        if matches!(status, "completed" | "in_progress" | "pending") {
+            total += 1;
+            if status == "completed" {
+                done += 1;
+            }
+            let win_start = (pos + idx).saturating_sub(240);
+            let win_end = (pos + idx + 240).min(payload.len());
+            let slice = &payload[win_start..win_end];
+            let step_txt = json_object_field(slice, "step")
+                .or_else(|| json_object_field(slice, "title"))
+                .unwrap_or_default();
+            if current.is_empty() && status == "in_progress" && !step_txt.is_empty() {
+                current = step_txt.clone();
+            }
+            if !step_txt.is_empty() && steps.len() < 4 {
+                steps.push(PlanStep {
+                    status: status.to_string(),
+                    text: step_txt,
+                });
+            }
+        }
+        pos += idx + 10 + end;
+    }
+    (done, total, current, steps)
+}
+
+fn unwrap_shell_command(raw: &str) -> String {
+    let mut s = raw.trim();
+    for prefix in [
+        "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\"",
+        "\"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe\"",
+        "pwsh.exe",
+        "pwsh",
+        "powershell.exe",
+        "powershell",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    for flag in ["-NoProfile", "-NonInteractive", "-Command", "-c"] {
+        if let Some(rest) = s.strip_prefix(flag) {
+            s = rest.trim();
+        }
+    }
+    s.trim_matches(|c| c == '"' || c == '\'').lines().next().unwrap_or("").trim().to_string()
+}
+
+fn turn_item_entry(kind: &str, status: &str, payload: &str) -> ActivityEntry {
+    let running = status == "running" || status == "in_progress" || status == "started";
+    let title = json_object_field(payload, "title").unwrap_or_default();
+    let (akind, verb, detail) = match kind {
+        "command_execution" => {
+            let cmd = json_object_field(payload, "input")
+                .or_else(|| json_object_field(payload, "command"))
+                .map(|c| unwrap_shell_command(&c))
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| title.clone());
+            ("command", if running { "Running" } else { "Ran command" }.to_string(), cmd)
+        }
+        "file_change" => {
+            let path = json_object_field(payload, "fileName")
+                .or_else(|| json_object_field(payload, "path"))
+                .or_else(|| json_object_field(payload, "filePath"))
+                .unwrap_or_else(|| title.clone());
+            let short = path.rsplit(['\\', '/']).take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/");
+            ("fileChange", if running { "Editing" } else { "Edited" }.to_string(), short)
+        }
+        "file_search" => {
+            let pat = json_object_field(payload, "pattern").unwrap_or_else(|| title.clone());
+            ("search", "Searched".to_string(), pat)
+        }
+        "web_search" => {
+            let pat = json_object_field(payload, "query").unwrap_or_else(|| title.clone());
+            ("search", "Searched".to_string(), pat)
+        }
+        "dynamic_tool" | "mcp_tool_call" => {
+            let name = json_object_field(payload, "toolName")
+                .or_else(|| json_object_field(payload, "name"))
+                .unwrap_or_else(|| "tool".into());
+            let arg = json_object_field(payload, "viewedImagePath")
+                .or_else(|| json_object_field(payload, "path"))
+                .or_else(|| json_object_field(payload, "query"))
+                .or_else(|| json_object_field(payload, "input"))
+                .unwrap_or_else(|| title.clone());
+            let short_arg = if arg.contains('\\') || arg.contains('/') {
+                arg.rsplit(['\\', '/']).take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/")
+            } else {
+                arg
+            };
+            if name.contains("read") || name.contains("search") || name.contains("grep") {
+                ("search", "Searched".to_string(), if short_arg.is_empty() { name } else { short_arg })
+            } else if name.contains("image") {
+                ("image", "Viewed".to_string(), if short_arg.is_empty() { name } else { short_arg })
+            } else {
+                ("tool", if running { "Running" } else { "Called" }.to_string(), if short_arg.is_empty() { name } else { format!("{name}: {short_arg}") })
+            }
+        }
+        "approval_request" => ("other", "Approval".to_string(), json_object_field(payload, "prompt").unwrap_or(title)),
+        "user_input_request" => ("other", "Question".to_string(), title),
+        _ => ("other", kind.replace('_', " "), title),
+    };
+    ActivityEntry {
+        kind: akind.to_string(),
+        verb,
+        detail,
+        running,
+    }
+}
+
+fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
+    let e = turn_item_entry(kind, status, payload);
+    if e.detail.is_empty() {
+        e.verb
+    } else {
+        format!("{} {}", e.verb, e.detail)
+    }
+}
+
     let mut threads_map: HashMap<String, ActiveThread> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let ensure_thread = |map: &mut HashMap<String, ActiveThread>,
@@ -591,8 +786,18 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
                     thread_id: tid.to_string(),
                     title: if title.is_empty() { "T3 Code".to_string() } else { title.to_string() },
                     project_name: project.to_string(),
+                    provider: String::new(),
                     run_status: String::new(),
+                    started_hhmm: String::new(),
+                    elapsed: String::new(),
+                    branch: String::new(),
                     activity: String::new(),
+                    last_action: String::new(),
+                    activity_feed: Vec::new(),
+                    plan_done: 0,
+                    plan_total: 0,
+                    current_step: String::new(),
+                    plan_steps: Vec::new(),
                     subagent_count: 0,
                     pending_requests: 0,
                     pending_kind: String::new(),
@@ -613,8 +818,10 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
 
     // 1. Execuções ativas
     let mut active_runs = 0usize;
+    let mut active_run_ids: HashMap<String, String> = HashMap::new();
     if let Some(st) = db.prepare(
-        "SELECT r.thread_id, r.status, COALESCE(t.title, ''), COALESCE(p.title, ''), r.payload_json \
+        "SELECT r.thread_id, r.status, COALESCE(t.title, ''), COALESCE(p.title, ''), r.payload_json, \
+                COALESCE(r.provider, ''), COALESCE(r.requested_at, ''), r.run_id, COALESCE(p.workspace_root, '') \
          FROM orchestration_v2_projection_runs r \
          LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id \
          LEFT JOIN projection_projects p ON p.project_id = t.project_id \
@@ -629,14 +836,33 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
             let title = st.col_str(2);
             let project = st.col_str(3);
             let payload = st.col_str(4);
+            let provider = st.col_str(5);
+            let req_at = st.col_str(6);
+            let run_id = st.col_str(7);
+            let ws_root = st.col_str(8);
             if tid.is_empty() {
                 continue;
             }
             active_runs += 1;
+            active_run_ids.entry(tid.clone()).or_insert(run_id);
             ensure_thread(&mut threads_map, &mut order, &tid, &title, &project);
             if let Some(t) = threads_map.get_mut(&tid) {
                 if t.run_status.is_empty() {
                     t.run_status = status;
+                }
+                if t.provider.is_empty() && !provider.is_empty() {
+                    t.provider = provider;
+                }
+                if t.elapsed.is_empty() && !req_at.is_empty() {
+                    t.elapsed = elapsed_since_iso(&req_at);
+                    if req_at.len() >= 16 {
+                        t.started_hhmm = req_at[11..16].to_string();
+                    }
+                }
+                if t.branch.is_empty() {
+                    t.branch = json_object_field(&payload, "branch").unwrap_or_else(|| {
+                        ws_root.rsplit(['\\', '/']).next().unwrap_or("").to_string()
+                    });
                 }
                 if t.model.is_empty() {
                     t.model = json_model_from_run(&payload);
@@ -723,6 +949,47 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
         }
     }
 
+    // 3c. Enriquecer solo los hilos activos con plan en curso y última acción (estilo T3Notch)
+    for tid in &order {
+        if let Some(t) = threads_map.get_mut(tid) {
+            if let Some(st) = db.prepare(
+                "SELECT COALESCE(payload_json, '') FROM orchestration_v2_projection_plans \
+                 WHERE thread_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            ) {
+                let _ = st.bind_str(1, tid);
+                if st.step_row() {
+                    let (done, total, cur, steps) = parse_plan_summary(&st.col_str(0));
+                    t.plan_done = done;
+                    t.plan_total = total;
+                    t.current_step = cur;
+                    t.plan_steps = steps;
+                }
+            }
+            if let Some(st) = db.prepare(
+                "SELECT COALESCE(type, ''), COALESCE(status, ''), COALESCE(payload_json, '') \
+                 FROM orchestration_v2_projection_turn_items \
+                 WHERE thread_id = ?1 \
+                   AND type IN ('command_execution', 'file_change', 'dynamic_tool', 'file_search', 'web_search', 'mcp_tool_call', 'approval_request', 'user_input_request') \
+                 ORDER BY ordinal DESC LIMIT 4",
+            ) {
+                let _ = st.bind_str(1, tid);
+                let mut feed = Vec::new();
+                while st.step_row() {
+                    let k = st.col_str(0);
+                    let s_ = st.col_str(1);
+                    let p = st.col_str(2);
+                    if t.last_action.is_empty() {
+                        t.last_action = format_turn_item_action(&k, &s_, &p);
+                    }
+                    feed.push(turn_item_entry(&k, &s_, &p));
+                }
+                feed.reverse();
+                t.activity_feed = feed;
+            }
+        }
+    }
+    let _ = active_run_ids;
+
     let mut threads: Vec<ActiveThread> = order
         .into_iter()
         .filter_map(|id| threads_map.remove(&id))
@@ -734,41 +1001,6 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
             std::cmp::Reverse(t.subagent_count),
         )
     });
-
-    // 3c. Hilos recientes (si hay menos de 4 activos, completa con los últimos hilos del usuario)
-    if threads.len() < 4 {
-        if let Some(st) = db.prepare(
-            "SELECT t.thread_id, COALESCE(t.title, ''), COALESCE(p.title, ''), COALESCE(t.payload_json, '') \
-             FROM orchestration_v2_projection_threads t \
-             LEFT JOIN projection_projects p ON p.project_id = t.project_id \
-             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL \
-               AND t.thread_id NOT LIKE 'thread:delegated-task:%' \
-             ORDER BY t.updated_at DESC LIMIT 6",
-        ) {
-            while st.step_row() && threads.len() < 4 {
-                let tid = st.col_str(0);
-                let title = st.col_str(1);
-                let project = st.col_str(2);
-                let payload = st.col_str(3);
-                if tid.is_empty() || threads.iter().any(|x| x.thread_id == tid) || json_object_field(&payload, "relationshipToParent").as_deref() == Some("subagent") {
-                    continue;
-                }
-                threads.push(ActiveThread {
-                    thread_id: tid,
-                    title: if title.is_empty() { "T3 Code".into() } else { title },
-                    project_name: if project.is_empty() { "T3 Code".into() } else { project },
-                    run_status: "idle".into(),
-                    activity: String::new(),
-                    subagent_count: 0,
-                    pending_requests: 0,
-                    pending_kind: String::new(),
-                    model: json_model_from_run(&payload),
-                    is_delegated: false,
-                    is_recent: true,
-                });
-            }
-        }
-    }
 
     // 4. Eventos incrementais v2 (notificações de conclusão, falha ou aprovação/entrada)
     let mut notices = Vec::new();
