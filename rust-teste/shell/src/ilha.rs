@@ -45,6 +45,9 @@ use crate::som;
 use crate::mesa;
 use crate::{anim, apps, central, liquid, log, menubar, shell, tray, ui};
 
+#[path = "flow.rs"]
+mod flow;
+
 const WM_IL_FRAME: u32 = WM_APP + 1;
 const WM_IL_MEDIA: u32 = WM_APP + 2;
 const WM_IL_CAPS: u32 = WM_APP + 3;
@@ -93,6 +96,7 @@ const TM_SAIDA: usize = 143;
 const TM_CONT: usize = 145;
 /// a escuta do nome conferida a cada 5 s: com a IA parada e o nome ligado, se a escuta morreu, liga de novo (issue #561)
 const TM_PALAVRA: usize = 146;
+const WM_IL_FLOW: u32 = WM_APP + 80;
 /// a pessoa falou por cima da resposta (voz::vigia_interrupcao): a Ilha já se calou e a gravação segue
 const WM_IL_INTERROMPE: u32 = WM_APP + 31;
 static SEM_OUVIR: AtomicBool = AtomicBool::new(false);
@@ -171,6 +175,7 @@ enum Mode {
     Peek,
     Open,
     Ia,
+    FlowLive,
 }
 const TAB_HOME: usize = 0;
 const TAB_TIMER: usize = 1;
@@ -178,7 +183,8 @@ const TAB_CLIP: usize = 2;
 const TAB_SHELF: usize = 3;
 const TAB_STATS: usize = 4;
 const TAB_IA: usize = 5; // só com a IA ligada (ilha_ia)
-const TAB_N: usize = 6;
+const TAB_FLOW: usize = 6;
+const TAB_N: usize = 7;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hud {
     Vol,
@@ -198,18 +204,29 @@ enum Theme {
 // medidas em pt
 const WMAX0: f32 = 470.0;
 const HMAX0: f32 = 210.0;
-/// o painel do assistente (a ilha aberta "grande", do tamanho do app do vídeo): desenhado em 660 x 400 pt e ampliado 1,35x
-const PANEL_Z: f32 = 1.35;
+/// o painel do assistente (a ilha aberta "médio" em 1,0x ou "grande" em 1,35x, sobre a base 660 x 400 pt)
+const PANEL_Z_MEDIO: f32 = 1.0;
+const PANEL_Z_GRANDE: f32 = 1.35;
 const PANEL_W0: f32 = 660.0;
 const PANEL_H0: f32 = 400.0;
-const PANEL_W: f32 = PANEL_W0 * PANEL_Z;
-const PANEL_H: f32 = PANEL_H0 * PANEL_Z + 6.0;
-/// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; com a ilha grande (ilha_tamanho), cresce para o painel
+fn panel_z() -> f32 {
+    if ia().panel_z > 0.0 { ia().panel_z } else { PANEL_Z_GRANDE }
+}
+fn panel_h_scale() -> f32 {
+    if (panel_z() - PANEL_Z_MEDIO).abs() < 0.01 { 0.75 } else { 1.0 }
+}
+fn panel_w() -> f32 {
+    PANEL_W0 * panel_z()
+}
+fn panel_h() -> f32 {
+    PANEL_H0 * panel_z() * panel_h_scale() + 6.0
+}
+/// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; com a ilha média/grande (ilha_tamanho), cresce para o painel
 fn wmax() -> f32 {
-    if ia().grande { WMAX0.max(PANEL_W + 38.0 + 40.0) } else { WMAX0 }
+    if ia().grande { WMAX0.max(panel_w() + 38.0 + 40.0) } else { WMAX0 }
 }
 fn hmax() -> f32 {
-    if ia().grande { HMAX0.max(s().bar_pt + 40.0 + PANEL_H + 30.0) } else { HMAX0 }
+    if ia().grande { HMAX0.max(s().bar_pt + 40.0 + panel_h() + 30.0) } else { HMAX0 }
 }
 const PILL_H: f32 = 22.0;
 const OPEN_W: f32 = 300.0;
@@ -252,6 +269,7 @@ struct Peek {
     title: String,
     sub: String,
     glyph: u16,
+    sym: &'static str,
     color: Cor,
     click: Option<Box<dyn Fn()>>,
     /// o "olá" escrito à mão de quando o PC liga (issue #8)
@@ -366,6 +384,9 @@ enum HitId {
     CcBrilho,
     CcVolume,
     CcMudo,
+    FlowWing,
+    FlowItem,
+    FlowFocus,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -489,6 +510,11 @@ struct S {
     flash_clip: i32,
     theme: Theme,
     ola_tentativas: i32,
+    flow: flow::Snapshot,
+    flow_signal_energy: f64,
+    flow_signal_phase: f64,
+    flow_signal_last: f64,
+    painel_estilo: String,
     /// modo foto: onde a janela estaria (px)
     foto: Option<(f32, f32)>,
 }
@@ -585,6 +611,11 @@ fn s() -> &'static mut S {
         flash_clip: -1,
         theme: Theme::Sequoia,
         ola_tentativas: 0,
+        flow: flow::Snapshot::default(),
+        flow_signal_energy: 0.0,
+        flow_signal_phase: 0.0,
+        flow_signal_last: 0.0,
+        painel_estilo: "limpo".into(),
         foto: None,
     })
 }
@@ -1596,6 +1627,8 @@ fn want() -> Mode {
     }
     if !st.on || st.full {
         Mode::Hidden
+    } else if st.flow.live.state != flow::LiveState::Idle && !st.open_on {
+        Mode::FlowLive
     } else if st.peek_on {
         Mode::Peek
     } else if st.hud_on {
@@ -1630,15 +1663,28 @@ fn ia_corpo() -> f32 {
 fn size_of(m: Mode) -> Size {
     let st = s();
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
+    let t3w = 0.0f32;
     if m == Mode::Open && ia().grande {
         // o painel do assistente
+        let (pw, ph) = (panel_w(), panel_h());
         return if !notch() {
             let r = if liquid::golden() { 30.0 } else if liquid::leopard() { 12.0 } else { 24.0 };
-            sz(PANEL_W, 28.0 + PANEL_H, r, r)
+            sz(pw, 28.0 + ph, r, r)
         } else if liquid::leopard() {
-            sz(PANEL_W, st.bar_pt + PANEL_H, 0.0, 10.0)
+            sz(pw, st.bar_pt + ph, 0.0, 10.0)
         } else {
-            sz(PANEL_W + 38.0, st.bar_pt + PANEL_H, 19.0, 24.0)
+            sz(pw + 38.0, st.bar_pt + ph, 19.0, 24.0)
+        };
+    }
+    if m == Mode::FlowLive {
+        let has_prev = !st.flow.live.preview.trim().is_empty();
+        let body_h = if has_prev { 86.0 } else { 52.0 };
+        return if !notch() {
+            sz(344.0, body_h, 24.0, 24.0)
+        } else if liquid::leopard() {
+            sz(344.0, st.bar_pt + body_h, 0.0, 10.0)
+        } else {
+            sz(344.0 + 24.0, st.bar_pt + body_h, 12.0, 22.0)
         };
     }
     if m == Mode::Ia {
@@ -1655,30 +1701,32 @@ fn size_of(m: Mode) -> Size {
         if liquid::leopard() {
             // o HUD do 10.5 pendurado reto da barra, cantos de painel 6/10
             return match m {
-                Mode::Idle => sz(NOTCH_W + pv, h, 0.0, 6.0),
-                Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 0.0, 6.0),
+                Mode::Idle => sz(NOTCH_W + pv + t3w, h, 0.0, 6.0),
+                Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 0.0, 6.0),
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
                 Mode::Open => sz(OPEN_W, h + BODY_H + letra_h(), 0.0, 10.0),
-                Mode::Hidden | Mode::Ia => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
+                Mode::Hidden | Mode::Ia | Mode::FlowLive => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
             };
         }
         return match m {
-            Mode::Idle => sz(NOTCH_W + pv, h, 6.0, 9.0),
-            Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 6.0, 9.0),
+            Mode::Idle => sz(NOTCH_W + pv + t3w, h, 6.0, 9.0),
+            Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 6.0, 9.0),
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
-            Mode::Open => sz(OPEN_W + 38.0, h + BODY_H + letra_h(), 19.0, 24.0), // com as orelhas (19 em cima, 24 embaixo)
-            Mode::Hidden | Mode::Ia => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
+            Mode::Open => sz(OPEN_W + 38.0, h + BODY_H + letra_h(), 19.0, if visual_ilha() == 0 { 16.0 } else { 24.0 }), // com as orelhas
+            Mode::Hidden | Mode::Ia | Mode::FlowLive => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
         };
     }
     match m {
-        Mode::Idle => sz(112.0 + pv, PILL_H, 11.0, 11.0),
-        Mode::Media | Mode::Timer => sz(150.0 + pv, PILL_H, 11.0, 11.0),
+        Mode::Idle => sz(112.0 + pv + t3w, PILL_H, 11.0, 11.0),
+        Mode::Media | Mode::Timer => sz(150.0 + pv + t3w, PILL_H, 11.0, 11.0),
         Mode::Hud => sz(176.0, PILL_H, 11.0, 11.0),
         Mode::Peek => sz(320.0, 54.0, 20.0, 20.0),
         Mode::Open => {
-            let r = if liquid::golden() {
+            let r = if visual_ilha() == 0 {
+                16.0
+            } else if liquid::golden() {
                 30.0
             } else if liquid::leopard() {
                 12.0
@@ -1687,7 +1735,7 @@ fn size_of(m: Mode) -> Size {
             };
             sz(OPEN_W, 28.0 + BODY_H + letra_h(), r, r)
         }
-        Mode::Hidden | Mode::Ia => sz(90.0, 14.0, 7.0, 7.0),
+        Mode::Hidden | Mode::Ia | Mode::FlowLive => sz(90.0, 14.0, 7.0, 7.0),
     }
 }
 fn update_timers() {
@@ -1719,6 +1767,7 @@ fn update_timers() {
         // a IA: barrinhas e pontinhos a 30 q/s só enquanto ouve, pensa ou fala
         let a = ia();
         let mut tick = st.shown && st.mode == Mode::Ia && (matches!(a.fase, IaFase::Ouvindo | IaFase::Pensando) || (a.fase == IaFase::Resposta && (!a.fim_marcado || a.mascote)));
+        tick = tick || (st.shown && st.mode == Mode::FlowLive && st.flow.live.state != flow::LiveState::Idle);
         // a prévia das expressões, o cursor piscando e a conversa no painel
         tick = tick || (st.shown && st.mode == Mode::Open && st.tab == TAB_IA && a.mascote && a.sub == SUB_PERSONALIZAR);
         tick = tick || (st.shown && st.mode == Mode::Open && (a.digitando || (a.no_painel && a.fase != IaFase::Nada)));
@@ -1822,8 +1871,8 @@ fn update() {
     }
     let now = anim::now();
     if m != st.mode {
-        let big = matches!(m, Mode::Open | Mode::Peek | Mode::Ia);
-        let was_big = matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia);
+        let big = matches!(m, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive);
+        let was_big = matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive);
         st.spring_kind = if big {
             1
         } else if was_big {
@@ -1995,8 +2044,9 @@ struct Ia {
     linhas: usize,
     /// o humor extra da resposta (rindo de uma piada, carinho com um obrigado, bravo com xingamento)
     emocao: Option<Humor>,
-    /// ilha_tamanho=grande: a ilha aberta vira o painel do assistente
+    /// ilha_tamanho=medio/grande: a ilha aberta vira o painel do assistente
     grande: bool,
+    panel_z: f32,
     /// a conversa começou no painel (escrevendo ou no microfone dele): fica nele, sem a barra da IA
     no_painel: bool,
     /// o campo de escrever do painel tem o teclado
@@ -2785,6 +2835,12 @@ fn ia_pergunta(q: String) {
 fn fonts() -> Fonts {
     s().fonts.clone().unwrap()
 }
+fn painel_wacos_aberto() -> bool {
+    s().mode == Mode::Open && visual_ilha() == 0
+}
+fn acento_wacos() -> Cor {
+    hexcor(0xb9e957, 1.0)
+}
 unsafe fn text(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, t: &str, tf: &IDWriteTextFormat, r: RectF, c: Cor) {
     if t.is_empty() {
         return;
@@ -2796,8 +2852,31 @@ unsafe fn glyph(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, g: u16, tf: 
     br.SetColor(&tinta(&c));
     dc.DrawText(&[g], tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 }
+unsafe fn draw_flow_logo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF) {
+    const BARS: [(f32, f32, f32); 5] = [
+        (24.0, 64.0, 136.0),
+        (70.0, 124.0, 76.0),
+        (116.0, 88.0, 112.0),
+        (162.0, 124.0, 76.0),
+        (208.0, 64.0, 136.0),
+    ];
+    let s = (r.right - r.left).min(r.bottom - r.top);
+    let ox = (r.left + r.right - s) / 2.0;
+    let oy = (r.top + r.bottom - s) / 2.0;
+    let sc = s / 256.0;
+    let w = (24.0 * sc).max(1.2);
+    let rx = w / 2.0;
+    for (x, y, h) in BARS {
+        let rr = rf(ox + x * sc, oy + y * sc, ox + x * sc + w, oy + (y + h) * sc);
+        dc.FillRoundedRectangle(&comum::rr(rr, rx, rx), br);
+    }
+}
 unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, r: RectF, c: Cor) {
     br.SetColor(&tinta(&c));
+    if name == "flow.logo" {
+        draw_flow_logo(dc, br, r);
+        return;
+    }
     simbolo::draw(&dc.cast().unwrap(), name, r, &br.cast().unwrap());
 }
 fn around(cx: f32, cy: f32, w: f32, h: f32) -> RectF {
@@ -2917,6 +2996,17 @@ fn accent() -> Cor {
 }
 /// ficha/botão de fundo: level 0 repouso, 1 ponteiro, 2 apertado
 unsafe fn chip(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, rad: f32, level: f32) {
+    if painel_wacos_aberto() {
+        let rr = rad.min(6.0).min((r.bottom - r.top) / 2.0);
+        let fill = if level >= 2.0 { 0x30373c } else if level >= 1.0 { 0x22282d } else { 0x171c20 };
+        br.SetColor(&tinta(&hexcor(fill, 1.0)));
+        dc.FillRoundedRectangle(&comum::rr(r, rr, rr), br);
+        if level >= 1.0 {
+            br.SetColor(&tinta(&hexcor(0x41494f, 1.0)));
+            dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), rr, rr), br, 0.8, None);
+        }
+        return;
+    }
     let a = if level >= 2.0 {
         0.22
     } else if level >= 1.0 {
@@ -2961,7 +3051,7 @@ unsafe fn draw_progress(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, tr: 
         dc.FillRoundedRectangle(&comum::rr(rf(fill.left, fill.top, fill.right, (fill.top + fill.bottom) / 2.0), r / 2.0, r / 2.0), br);
     }
 }
-const TAB_GLYPH: [u16; TAB_N] = [0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE99A];
+const TAB_GLYPH: [u16; TAB_N] = [0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE99A, 0xE720];
 /// b = o corpo (no notch, sem as orelhas); o cabeçalho fica na faixa da barra de menus
 unsafe fn draw_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     draw_header_com(dc, br, b, true);
@@ -2969,6 +3059,7 @@ unsafe fn draw_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
 unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, abas: bool) {
     let st = s();
     let f = fonts();
+    let wacos = painel_wacos_aberto();
     let cy = b.top + head_h() / 2.0 + if notch() { 0.0 } else { 2.0 };
     let mut x = b.left + 12.0;
     for (i, g) in TAB_GLYPH.iter().enumerate() {
@@ -2978,9 +3069,22 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
         if i == TAB_IA && !ia().on {
             continue;
         }
+        if i == TAB_FLOW && !st.flow.available && !st.flow.running && st.tab != TAB_FLOW {
+            continue;
+        }
         let r = rf(x, cy - 9.0, x + 24.0, cy + 9.0);
         let on = st.tab == i;
-        if on && st.theme == Theme::Leopard {
+        if wacos {
+            if on {
+                br.SetColor(&tinta(&hexcor(0x20262b, 1.0)));
+                dc.FillRoundedRectangle(&comum::rr(r, 5.0, 5.0), br);
+                br.SetColor(&tinta(&acento_wacos()));
+                dc.FillRectangle(&rf(r.left + 4.0, r.bottom - 2.0, r.right - 4.0, r.bottom), br);
+            } else if hover(HitId::Tab, i as i32) {
+                br.SetColor(&tinta(&hexcor(0x1b2024, 1.0)));
+                dc.FillRoundedRectangle(&comum::rr(r, 5.0, 5.0), br);
+            }
+        } else if on && st.theme == Theme::Leopard {
             // o segmento escolhido em gel azul Aqua
             br.SetColor(&tinta(&col(0.16, 0.42, 0.92, 1.0)));
             dc.FillRoundedRectangle(&comum::rr(r, 5.0, 5.0), br);
@@ -2992,10 +3096,18 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
             chip(dc, br, r, chip_r(18.0), if on { 1.0 } else { 0.0 });
         }
         // os símbolos SF das abas (01/12/2026: no lugar dos glifos da fonte do Windows); o glifo fica de reserva
-        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles"];
-        br.SetColor(&tinta(&if on { WHITE } else { GRAY }));
-        if !simbolo::draw(&dc.cast().unwrap(), TAB_SYM[i], around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 11.0), &br.cast().unwrap()) {
-            glyph(dc, br, *g, &f.icon_s, r, if on { WHITE } else { GRAY });
+        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "flow.logo"];
+        let icon_color = if on && wacos { acento_wacos() } else if on { WHITE } else { GRAY };
+        br.SetColor(&tinta(&icon_color));
+        let sym_r = around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 11.0);
+        if TAB_SYM[i] == "flow.logo" {
+            draw_flow_logo(dc, br, sym_r);
+        } else if !simbolo::draw(&dc.cast().unwrap(), TAB_SYM[i], sym_r, &br.cast().unwrap()) {
+            glyph(dc, br, *g, &f.icon_s, r, icon_color);
+        }
+        if i == TAB_FLOW && st.flow.recording {
+            br.SetColor(&tinta(&hexcor(0xff7464, 1.0)));
+            dc.FillEllipse(&ell(pt(r.right - 4.0, r.top + 3.5), 2.5, 2.5), br);
         }
         add_hit(HitId::Tab, r, i as i32);
         x += 27.0;
@@ -3014,6 +3126,10 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
         }
         sym(dc, br, "microphone.fill", rf(mr.left + 7.0, mr.top + 4.0, mr.right - 7.0, mr.bottom - 4.0), GRAY);
         add_hit(HitId::IaMic, mr, 0);
+    }
+    if wacos {
+        br.SetColor(&tinta(&hexcor(0x30373d, 1.0)));
+        dc.FillRectangle(&rf(b.left + 10.0, b.top + head_h() - 1.0, b.right - 10.0, b.top + head_h()), br);
     }
 }
 
@@ -3131,7 +3247,7 @@ unsafe fn draw_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
     }
 }
 unsafe fn ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, rad: f32, f: f32, stroke: f32) {
-    br.SetColor(&tinta(&col(1.0, 0.62, 0.04, 0.22)));
+    br.SetColor(&tinta(&if painel_wacos_aberto() { hexcor(0x30373d, 1.0) } else { col(1.0, 0.62, 0.04, 0.22) }));
     dc.DrawEllipse(&ell(c, rad, rad), br, stroke, None);
     if f <= 0.001 {
         return;
@@ -3145,7 +3261,7 @@ unsafe fn ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, rad
     sk.EndFigure(D2D1_FIGURE_END_OPEN);
     let _ = sk.Close();
     let ss = ui::d2d().CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() }, None).ok();
-    br.SetColor(&tinta(&ORANGE));
+    br.SetColor(&tinta(&if painel_wacos_aberto() { acento_wacos() } else { ORANGE }));
     dc.DrawGeometry(&g, br, stroke, ss.as_ref());
 }
 unsafe fn draw_timer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, y0: f32) {
@@ -3344,6 +3460,252 @@ unsafe fn spark(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, d: &VecDeque
     br.SetColor(&tinta(&c));
     for i in 1..d.len() {
         dc.DrawLine(pt(x0 + (i - 1) as f32 * step, y(d[i - 1])), pt(x0 + i as f32 * step, y(d[i])), br, 1.3, None);
+    }
+}
+fn t3_pulse() -> f32 {
+    if anim::reduce_motion() || s().foto.is_some() {
+        1.0
+    } else {
+        0.55 + 0.45 * ((anim::now() / 1000.0) as f32 * 4.2).sin()
+    }
+}
+// Port of Flow.Windows/VoiceSignal.cs: same envelope, two strands and palette.
+unsafe fn draw_flow_signal(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, left: f32, cy: f32, width: f32, live: &flow::LiveBubble) {
+    let st = s();
+    let now = anim::now();
+    let dt = if st.flow_signal_last == 0.0 { 0.001 } else { ((now - st.flow_signal_last) / 1000.0).clamp(0.001, 0.1) };
+    st.flow_signal_last = now;
+    let processing = live.state == flow::LiveState::Processing;
+    let clock_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let fresh = live.timestamp_ms != 0 && clock_ms.saturating_sub(live.timestamp_ms) < 240;
+    let target = if processing || !fresh { 0.0 } else { ((live.level_milli as f64 / 1000.0).sqrt() * 1.65).min(1.0) };
+    let tau = if target > st.flow_signal_energy { 0.045 } else { 0.18 };
+    st.flow_signal_energy += (target - st.flow_signal_energy) * (1.0 - (-dt / tau).exp());
+    let mut animation = BOOL(1);
+    let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut animation as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    let reduced = !animation.as_bool();
+    if !reduced { st.flow_signal_phase += dt * if processing { 2.1 } else { 3.3 + 4.5 * st.flow_signal_energy }; }
+    let energy = st.flow_signal_energy;
+    let phase = st.flow_signal_phase;
+    let spread = if processing { 1.0 + energy * 4.0 } else { 1.3 + energy * if reduced { 4.0 } else { 11.0 } };
+    let count = ((width as f64 / 5.1) as usize).max(10);
+    let rt = dc.cast::<ID2D1RenderTarget>().ok();
+    let halos: Vec<Option<ID2D1RadialGradientBrush>> = (0..16).map(|i| {
+        let t = i as f32 / 15.0;
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: hexcor(0xb9e957, (t * 100.0).floor() / 255.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: hexcor(0xb9e957, 0.0) }];
+        let rt = rt.as_ref()?;
+        let gs = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+        let prop = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: pt(0.0, 0.0), gradientOriginOffset: pt(0.0, 0.0), radiusX: 1.0, radiusY: 1.0 };
+        rt.CreateRadialGradientBrush(&prop, None, &gs).ok()
+    }).collect();
+    for i in 0..count {
+        let u = (i as f64 + 0.5) / count as f64;
+        let x = left + 3.0 + u as f32 * (width - 6.0);
+        let envelope = (std::f64::consts::PI * u).sin().powf(0.65);
+        let wave = u * std::f64::consts::TAU * 2.8 - phase;
+        let variation = 0.72 + 0.28 * (u * 12.0 + phase * 0.36).sin();
+        let travel = 0.5 + 0.5 * (u * std::f64::consts::TAU * 1.7 - phase * 1.25).cos();
+        for strand in 0..2 {
+            let angle = wave + strand as f64 * (std::f64::consts::PI + 0.28);
+            let depth = 0.5 + 0.5 * angle.cos();
+            let y = cy + (angle.sin() * spread * envelope * variation + if strand == 0 { -0.35 } else { 0.35 }) as f32;
+            let intensity = if processing { 0.19 + 0.58 * travel.powi(4) } else { (0.26 + 0.74 * depth) * (0.68 + 0.32 * travel) * (0.68 + 0.32 * energy) };
+            let shade = (intensity * 15.0).round().clamp(0.0, 15.0) as usize;
+            let t = shade as f32 / 15.0;
+            let mut size = (1.1 + depth * (0.75 + 1.25 * energy)) as f32;
+            if strand != 0 { size *= 0.73; }
+            if shade >= 6 {
+                if let Some(halo) = &halos[shade] {
+                    halo.SetCenter(pt(x, y));
+                    halo.SetRadiusX(size * 2.3);
+                    halo.SetRadiusY(size * 2.3);
+                    dc.FillEllipse(&ell(pt(x, y), size * 2.3, size * 2.3), halo);
+                }
+            }
+            let color = if strand == 0 { let base = hexcor(0xb9e957, 1.0); let k = t * t * 0.86; col(base.r + (1.0 - base.r) * k, base.g + (1.0 - base.g) * k, base.b + (1.0 - base.b) * k, 0.18 + t * 0.82) } else { hexcor(0x78d99d, 0.10 + t * 0.80) };
+            br.SetColor(&color);
+            dc.FillRoundedRectangle(&comum::rr(rf(x - size / 2.0, y - size / 2.0, x + size / 2.0, y + size / 2.0), 0.35, 0.35), br);
+        }
+    }
+}
+unsafe fn draw_flow_live(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let f = fonts();
+    let live = &st.flow.live;
+    let top = b.top + if notch() { st.bar_pt } else { 0.0 };
+    let (l, r) = (b.left + 16.0, b.right - 16.0);
+    let cy = top + 25.0;
+
+    let (dot_col, status_txt) = match live.state {
+        flow::LiveState::Recording => (
+            hexcor(0xf2f2f4, 1.0),
+            if live.elapsed.is_empty() { "0:00".to_string() } else { live.elapsed.clone() },
+        ),
+        flow::LiveState::Processing => (
+            hexcor(0xf0be59, 1.0),
+            if live.elapsed.is_empty() { tr_pick("Transcrevendo", "Transcribing") } else { live.elapsed.clone() },
+        ),
+        flow::LiveState::Success => (hexcor(0x78d99d, 1.0), "[OK]".to_string()),
+        flow::LiveState::Idle => (hexcor(0xb9e957, 1.0), String::new()),
+    };
+
+    let pulse = ((anim::now() / 800.0) % 2.0) as f32;
+    let pulse = if pulse <= 1.0 { pulse } else { 2.0 - pulse };
+    let dot_pt = pt(l + 6.0, cy);
+    let ring = 7.0 * (1.0 + 0.8 * pulse);
+    br.SetColor(&col(dot_col.r, dot_col.g, dot_col.b, 0.4 - 0.35 * pulse));
+    dc.FillRectangle(&rf(dot_pt.x - ring, cy - ring, dot_pt.x + ring, cy + ring), br);
+    br.SetColor(&tinta(&dot_col));
+    dc.FillRectangle(&rf(dot_pt.x - 4.0, cy - 4.0, dot_pt.x + 4.0, cy + 4.0), br);
+
+    let ink = hexcor(0xf1f4e8, 1.0);
+    let right_w = if live.state == flow::LiveState::Processing { 96.0 } else { 54.0 };
+    text(dc, br, &status_txt, &f.small_r, rf(r - right_w, cy - 9.0, r, cy + 9.0), ink);
+
+    let wave_l = l + 22.0;
+    let wave_r = r - right_w - 10.0;
+    let wave_w = (wave_r - wave_l).max(20.0);
+    match live.state {
+        flow::LiveState::Recording | flow::LiveState::Processing => {
+            let width = (if live.state == flow::LiveState::Processing { 124.0_f32 } else { 224.0 }).min(wave_w);
+            draw_flow_signal(dc, br, wave_l + (wave_w - width) / 2.0, cy, width, live);
+        }
+        flow::LiveState::Success => {
+            text(dc, br, &tr_pick("Ditado pronto", "Dictation ready"), &f.small, rf(wave_l, cy - 9.0, wave_r, cy + 9.0), hexcor(0xb9e957, 1.0));
+        }
+        flow::LiveState::Idle => {}
+    }
+
+    let prev = live.preview.trim();
+    if !prev.is_empty() && b.bottom - (top + 48.0) >= 18.0 {
+        let shown = if prev.chars().count() > 110 {
+            let tail: String = prev.chars().rev().take(107).collect::<String>().chars().rev().collect();
+            format!("...{tail}")
+        } else {
+            prev.to_string()
+        };
+        let tf = fonte_painel(11.5, DWRITE_FONT_WEIGHT_NORMAL);
+        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        text(dc, br, &shown, &tf, rf(l, top + 46.0, r, b.bottom - 8.0), ink);
+    }
+}
+
+
+unsafe fn draw_flow_wing(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, closed_box: RectF, right_x: f32, cy: f32) {
+    let st = s();
+    if !st.flow.recording {
+        return;
+    }
+    let rec = hexcor(0xff7464, 1.0);
+    let lime = hexcor(0xb9e957, 1.0);
+    let p = t3_pulse();
+    let dot = pt(closed_box.left + 12.0, cy);
+    br.SetColor(&tinta(&col(rec.r, rec.g, rec.b, 0.30 * p)));
+    dc.FillEllipse(&ell(dot, 5.2, 5.2), br);
+    br.SetColor(&tinta(&rec));
+    dc.FillEllipse(&ell(dot, 2.8, 2.8), br);
+    let t = (anim::now() / 180.0) as f32;
+    for i in 0..3 {
+        let h = 4.0 + 5.5 * (0.5 + 0.5 * (t + i as f32 * 1.1).sin());
+        let bx = right_x - 16.0 + i as f32 * 4.0;
+        br.SetColor(&tinta(&lime));
+        dc.FillRoundedRectangle(&comum::rr(rf(bx, cy - h / 2.0, bx + 2.2, cy + h / 2.0), 1.1, 1.1), br);
+    }
+    add_hit(HitId::FlowWing, closed_box, 0);
+}
+unsafe fn draw_flow(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, y0: f32) {
+    let st = s();
+    let f = fonts();
+    let (l, r) = (b.left + 12.0, b.right - 12.0);
+    let status_c = if st.flow.recording {
+        hexcor(0xff7464, 1.0)
+    } else if st.flow.running {
+        hexcor(0xb9e957, 1.0)
+    } else {
+        GRAY
+    };
+    br.SetColor(&tinta(&status_c));
+    dc.FillEllipse(&ell(pt(l + 5.0, y0 + 9.0), 3.4, 3.4), br);
+    let label = if st.flow.recording {
+        tr_pick("Flow · Gravando", "Flow · Recording")
+    } else if st.flow.running {
+        format!("Flow · {}", st.flow.total_dictations)
+    } else {
+        tr_pick("Flow · Offline", "Flow · Offline")
+    };
+    let btn = rf(r - 58.0, y0, r, y0 + 18.0);
+    text(dc, br, &label, &f.small, rf(l + 14.0, y0, btn.left - 6.0, y0 + 18.0), WHITE);
+    chip(dc, br, btn, chip_r(18.0), if hover(HitId::FlowFocus, -1) { 1.0 } else { 0.0 });
+    text(dc, br, &tr_pick("Abrir", "Open"), &f.small_c, btn, WHITE);
+    add_hit(HitId::FlowFocus, btn, -1);
+
+    let mut y = y0 + 24.0;
+    for (i, d) in st.flow.recent.iter().take(2).enumerate() {
+        let row = rf(l, y, r, y + 32.0);
+        if hover(HitId::FlowItem, i as i32) {
+            chip(dc, br, row, 8.0, 1.0);
+        }
+        text(dc, br, &d.text, &f.small, rf(row.left + 8.0, row.top + 2.0, row.right - 46.0, row.top + 17.0), WHITE);
+        let meta = format!("{}s · {}w", d.duration_secs.max(1), d.word_count);
+        text(dc, br, &meta, &f.small_r, rf(row.right - 44.0, row.top + 2.0, row.right - 6.0, row.top + 17.0), hexcor(0xb9e957, 1.0));
+        text(dc, br, &d.app_name, &f.small, rf(row.left + 8.0, row.top + 16.0, row.right - 8.0, row.bottom - 1.0), GRAY);
+        add_hit(HitId::FlowItem, row, i as i32);
+        y += 35.0;
+    }
+}
+unsafe fn draw_flow_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
+    let st = s();
+    let f = fonts();
+    let (l, r) = (ca.left, ca.right);
+    let hdr = rf(l, ca.top, r, ca.top + 46.0);
+    cartao(dc, br, hdr, 14.0, false);
+    quadradinho(dc, br, rf(hdr.left + 10.0, hdr.top + 9.0, hdr.left + 38.0, hdr.top + 37.0), SECAO_COR[18], "flow.logo");
+    text(dc, br, "Flow", &fonte_painel(16.0, DWRITE_FONT_WEIGHT_BOLD), rf(hdr.left + 48.0, hdr.top + 5.0, hdr.right - 130.0, hdr.top + 25.0), WHITE);
+    let sub = if st.flow.recording {
+        tr_pick("Gravando ditado agora…", "Recording dictation now…")
+    } else if st.flow.running {
+        format!("{} {}", st.flow.total_dictations, tr_pick("ditados salvos", "saved dictations"))
+    } else if st.flow.available {
+        format!("{} · {} {}", tr_pick("Pronto", "Ready"), st.flow.total_dictations, tr_pick("ditados", "dictations"))
+    } else {
+        tr_pick("Flow não encontrado", "Flow not found")
+    };
+    let sub_c = if st.flow.recording { hexcor(0xff7464, 1.0) } else if st.flow.running { hexcor(0xb9e957, 1.0) } else { GRAY };
+    text(dc, br, &sub, &f.small, rf(hdr.left + 48.0, hdr.top + 24.0, hdr.right - 130.0, hdr.top + 40.0), sub_c);
+    let btn = rf(hdr.right - 122.0, hdr.top + 10.0, hdr.right - 10.0, hdr.top + 36.0);
+    chip(dc, br, btn, 13.0, if hover(HitId::FlowFocus, -1) { 1.0 } else { 0.0 });
+    text(dc, br, &tr_pick("Abrir Flow", "Open Flow"), &f.small_c, btn, WHITE);
+    add_hit(HitId::FlowFocus, btn, -1);
+
+    let mut y = hdr.bottom + 10.0;
+    if st.flow.recent.is_empty() {
+        let box_ = rf(l, y, r, ca.bottom);
+        cartao(dc, br, box_, 14.0, false);
+        text(dc, br, &tr_pick("Nenhum ditado recente no Flow", "No recent dictations in Flow"), &f.sub_c, box_, GRAY);
+        return;
+    }
+    let row_h = 42.0;
+    for (i, d) in st.flow.recent.iter().enumerate() {
+        if y + row_h > ca.bottom {
+            break;
+        }
+        let card = rf(l, y, r, y + row_h);
+        let q = hover(HitId::FlowItem, i as i32);
+        cartao(dc, br, card, 12.0, q);
+        let stat = format!("{}:{:02} · {}w", d.duration_secs / 60, d.duration_secs % 60, d.word_count);
+        let pill = rf(card.right - 96.0, card.top + 10.0, card.right - 10.0, card.bottom - 10.0);
+        br.SetColor(&tinta(&hexcor(0xb9e957, 0.16)));
+        dc.FillRoundedRectangle(&comum::rr(pill, 10.0, 10.0), br);
+        text(dc, br, &stat, &f.small_c, pill, hexcor(0xb9e957, 1.0));
+        text(dc, br, &d.text, &f.title, rf(card.left + 12.0, card.top + 5.0, pill.left - 10.0, card.top + 23.0), WHITE);
+        let meta = if d.app_name.is_empty() {
+            tr_pick("Clique para copiar", "Click to copy")
+        } else {
+            format!("{} · {}", d.app_name, tr_pick("Clique para copiar", "Click to copy"))
+        };
+        text(dc, br, &meta, &f.small, rf(card.left + 12.0, card.top + 23.0, pill.left - 10.0, card.bottom - 3.0), GRAY);
+        add_hit(HitId::FlowItem, card, i as i32);
+        y += row_h + 6.0;
     }
 }
 unsafe fn draw_stats(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, y0: f32) {
@@ -5018,7 +5380,12 @@ fn sessoes_do_app(aumid: &str, mut f: impl FnMut(&ISimpleAudioVolume, &str)) -> 
                     let _ = CloseHandle(ph);
                 }
             }
-            if nome.chars().count() >= 3 && alvo.contains(&nome.to_lowercase()) {
+            let pkg_match = c2.GetSessionIdentifier().ok().map(|sid| {
+                let s_low = sid.to_string().unwrap_or_default().to_lowercase();
+                let pkg = alvo.split('!').next().unwrap_or(&alvo);
+                !pkg.is_empty() && s_low.contains(pkg)
+            }).unwrap_or(false);
+            if (nome.chars().count() >= 3 && alvo.contains(&nome.to_lowercase())) || pkg_match {
                 if let Ok(sv) = c.cast::<ISimpleAudioVolume>() {
                     f(&sv, &nome);
                     achou += 1;
@@ -5140,7 +5507,7 @@ fn app_vol_do_ponto(p: Ponto) {
 // ---- o visual premium do painel (aprovado pelo usuário em 01/12/2026, artboards "Início" e "Música"): ícones em
 // quadradinhos com degradê, manchas de cor no fundo, o campo com a borda da Siri, cartões e a música tingida pela capa
 /// as cores dos quadradinhos de cada seção (de cima para baixo), na ordem de SECOES
-const SECAO_COR: [(u32, u32); 18] = [
+const SECAO_COR: [(u32, u32); 19] = [
     (0xff9f5a, 0xff6a3d),
     (0x5aa9ff, 0x2f6bff),
     (0xff7ab8, 0xe0438f),
@@ -5159,6 +5526,7 @@ const SECAO_COR: [(u32, u32); 18] = [
     (0xb18cff, 0x7a4dff),
     (0x5aa9ff, 0x2f6bff),
     (0x8e8e9a, 0x5b5b66),
+    (0xb9e957, 0x2a7348),
 ];
 const fn hexcor(h: u32, a: f32) -> Cor {
     col(((h >> 16) & 255) as f32 / 255.0, ((h >> 8) & 255) as f32 / 255.0, (h & 255) as f32 / 255.0, a)
@@ -5201,6 +5569,13 @@ unsafe fn quadradinho(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: Rec
     let meio = col((a.r + b.r) / 2.0, (a.g + b.g) / 2.0, (a.b + b.b) / 2.0, 1.0);
     let c = pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
     match visual_ilha() {
+        0 if painel_wacos_aberto() => {
+            br.SetColor(&tinta(&hexcor(0x171c20, 1.0)));
+            dc.FillRoundedRectangle(&comum::rr(r, w * 0.2, w * 0.2), br);
+            br.SetColor(&tinta(&hexcor(0x30373d, 1.0)));
+            dc.DrawRoundedRectangle(&comum::rr(r, w * 0.2, w * 0.2), br, 0.8, None);
+            sym(dc, br, simb, around(c.x, c.y, w * 0.58, w * 0.58), acento_wacos());
+        }
         1 => {
             match degrade(dc, pt(r.left, r.top), pt(r.right, r.bottom), &[(0.0, a), (1.0, b)]) {
                 Some(g) => dc.FillRoundedRectangle(&comum::rr(r, w * 0.29, w * 0.29), &g),
@@ -5355,23 +5730,30 @@ unsafe fn draw_visualizer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r:
         alturas[k] = h;
         let x = r.left + k as f32 * (bw + gap);
         let claro = clarear(tc, 0.25 + 0.35 * v); // mais clara nas barras altas (até ~45-60% de branco)
-        match degrade(dc, pt(0.0, chao), pt(0.0, chao - h), &[(0.0, escuro), (1.0, claro)]) {
-            Some(g) => barra(x, chao - h, chao, &g.cast().unwrap(), true),
-            None => {
-                br.SetColor(&tinta(&claro));
-                barra(x, chao - h, chao, &br.cast().unwrap(), true);
+        if painel_wacos_aberto() {
+            br.SetColor(&tinta(&clarear(tc, 0.24 + 0.3 * v)));
+            barra(x, chao - h, chao, &br.cast().unwrap(), true);
+        } else {
+            match degrade(dc, pt(0.0, chao), pt(0.0, chao - h), &[(0.0, escuro), (1.0, claro)]) {
+                Some(g) => barra(x, chao - h, chao, &g.cast().unwrap(), true),
+                None => {
+                    br.SetColor(&tinta(&claro));
+                    barra(x, chao - h, chao, &br.cast().unwrap(), true);
+                }
             }
         }
     }
     // o reflexo espelhado, 22% de opacidade, sumindo para baixo
-    if let Some(mask) = degrade(dc, pt(0.0, chao + 2.0), pt(0.0, chao + 2.0 + refl), &[(0.0, col(1.0, 1.0, 1.0, 0.22)), (1.0, col(1.0, 1.0, 1.0, 0.0))]) {
-        layer_op(dc, 1.0, None, Some(mask.cast().unwrap()), rf(r.left, chao + 2.0, r.right, chao + 2.0 + refl));
-        br.SetColor(&tinta(&clarear(tc, 0.3)));
-        for k in 0..N {
-            let x = r.left + k as f32 * (bw + gap);
-            barra(x, chao + 2.0, chao + 2.0 + alturas[k] / max_h * refl, &br.cast().unwrap(), false);
+    if !painel_wacos_aberto() {
+        if let Some(mask) = degrade(dc, pt(0.0, chao + 2.0), pt(0.0, chao + 2.0 + refl), &[(0.0, col(1.0, 1.0, 1.0, 0.22)), (1.0, col(1.0, 1.0, 1.0, 0.0))]) {
+            layer_op(dc, 1.0, None, Some(mask.cast().unwrap()), rf(r.left, chao + 2.0, r.right, chao + 2.0 + refl));
+            br.SetColor(&tinta(&clarear(tc, 0.3)));
+            for k in 0..N {
+                let x = r.left + k as f32 * (bw + gap);
+                barra(x, chao + 2.0, chao + 2.0 + alturas[k] / max_h * refl, &br.cast().unwrap(), false);
+            }
+            dc.PopLayer();
         }
-        dc.PopLayer();
     }
 }
 
@@ -5379,8 +5761,9 @@ unsafe fn draw_visualizer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r:
 fn nome_do_app_tocando() -> String {
     // os conhecidos pelo nome de sempre (o AUMID do Chrome é "Chrome.UserData.Profile1", o do Edge "MSEdge"...)
     let aumid = s().m.aumid.to_lowercase();
-    const CONHECIDOS: [(&str, &str); 12] = [
+    const CONHECIDOS: [(&str, &str); 13] = [
         ("spotify", "Spotify"),
+        ("simpmusic", "SimpMusic"),
         ("msedge", "Edge"),
         ("chrome", "Chrome"),
         ("firefox", "Firefox"),
@@ -5417,30 +5800,38 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let st = s();
     let f = fonts();
     let (l, r, tp) = (ca.left, ca.right, ca.top);
+    let ch = ca.bottom - ca.top;
+    let compact_h = ch < 300.0;
     let has = st.m.has;
-    let tc = cor_da_capa_suave();
-    let claro = clarear(tc, 0.7);
+    let wacos = painel_wacos_aberto();
+    let tc = if wacos { acento_wacos() } else { cor_da_capa_suave() };
+    let claro = if wacos { hexcor(0xa6afb5, 1.0) } else { clarear(tc, 0.7) };
     // a capa e a sombra colorida embaixo dela
-    let art = rf(l, tp + 4.0, l + 148.0, tp + 152.0);
-    if has {
-        mancha(dc, pt((art.left + art.right) / 2.0, art.bottom - 2.0), 84.0, 34.0, col(tc.r, tc.g, tc.b, 0.62));
+    let art_sz = if compact_h { 108.0 } else { 148.0 };
+    let art = rf(l, tp + 4.0, l + art_sz, tp + 4.0 + art_sz);
+    if has && !wacos {
+        mancha(dc, pt((art.left + art.right) / 2.0, art.bottom - 2.0), art_sz * 0.56, art_sz * 0.23, col(tc.r, tc.g, tc.b, 0.62));
     }
-    draw_art(dc, br, art, 16.0);
+    draw_art(dc, br, art, if compact_h { 12.0 } else { 16.0 });
     if has {
         add_hit(HitId::Art, art, 0);
     }
-    let x = art.right + 20.0;
+    let x = art.right + 18.0;
     // a etiqueta em pílula
     if has {
         let et = format!("{} {}", tr("Tocando no"), nome_do_app_tocando()).to_uppercase();
         let fe = fonte_painel(9.0, DWRITE_FONT_WEIGHT_BOLD);
         let ew = largura_texto(&et, &fe) + 16.0;
-        let pr = rf(x, tp + 10.0, (x + ew).min(r), tp + 27.0);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.10)));
-        dc.FillRoundedRectangle(&comum::rr(pr, 7.5, 7.5), br);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.12)));
-        dc.DrawRoundedRectangle(&comum::rr(pr, 7.5, 7.5), br, 0.8, None);
-        text(dc, br, &et, &fe, rf(pr.left + 8.0, pr.top, pr.right - 4.0, pr.bottom), clarear(tc, 0.8));
+        let pr = rf(x, tp + if compact_h { 2.0 } else { 10.0 }, (x + ew).min(r), tp + if compact_h { 18.0 } else { 27.0 });
+        if wacos {
+            text(dc, br, &et, &f.small, rf(pr.left, pr.top, pr.right, pr.bottom), acento_wacos());
+        } else {
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.10)));
+            dc.FillRoundedRectangle(&comum::rr(pr, 7.5, 7.5), br);
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.12)));
+            dc.DrawRoundedRectangle(&comum::rr(pr, 7.5, 7.5), br, 0.8, None);
+            text(dc, br, &et, &fe, rf(pr.left + 8.0, pr.top, pr.right - 4.0, pr.bottom), clarear(tc, 0.8));
+        }
     }
     text(dc, br, &if has { st.m.title.clone() } else { tr("Nada tocando") }, &fonte_painel(22.0, DWRITE_FONT_WEIGHT_EXTRA_BOLD), rf(x, tp + 32.0, r, tp + 62.0), WHITE);
     if has {
@@ -5450,33 +5841,49 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let len = if st.m.len > 1.0 { st.m.len } else { crate::letra::duracao() };
     let tl = has && len > 1.0;
     let pos = if has { (st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len.max(0.0)) } else { 0.0 };
-    let ty = tp + 106.0;
+    let ty = tp + if compact_h { 78.0 } else { 106.0 };
     let trk = rf(x, ty - 1.8, r, ty + 1.8);
-    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.16)));
+    br.SetColor(&tinta(&if wacos { hexcor(0x343b40, 1.0) } else { col(1.0, 1.0, 1.0, 0.16) }));
     dc.FillRoundedRectangle(&comum::rr(trk, 1.8, 1.8), br);
     if tl {
         let fr = (pos / len) as f32;
         let kx = trk.left + (trk.right - trk.left) * fr;
-        if let Some(g) = degrade(dc, pt(trk.left, 0.0), pt(trk.right, 0.0), &[(0.0, WHITE), (1.0, clarear(tc, 0.8))]) {
+        if wacos {
+            br.SetColor(&tinta(&acento_wacos()));
+            dc.FillRoundedRectangle(&comum::rr(rf(trk.left, trk.top, kx, trk.bottom), 1.8, 1.8), br);
+        } else if let Some(g) = degrade(dc, pt(trk.left, 0.0), pt(trk.right, 0.0), &[(0.0, WHITE), (1.0, clarear(tc, 0.8))]) {
             dc.FillRoundedRectangle(&comum::rr(rf(trk.left, trk.top, kx, trk.bottom), 1.8, 1.8), &g);
         }
         let quente = hover(HitId::Seek, 0);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.25)));
-        dc.FillEllipse(&ell(pt(kx, ty), 8.0, 8.0), br);
-        br.SetColor(&tinta(&WHITE));
-        dc.FillEllipse(&ell(pt(kx, ty), if quente { 5.6 } else { 4.8 }, if quente { 5.6 } else { 4.8 }), br);
+        if wacos {
+            br.SetColor(&tinta(&acento_wacos()));
+            dc.FillEllipse(&ell(pt(kx, ty), if quente { 5.4 } else { 4.6 }, if quente { 5.4 } else { 4.6 }), br);
+        } else {
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.25)));
+            dc.FillEllipse(&ell(pt(kx, ty), 8.0, 8.0), br);
+            br.SetColor(&tinta(&WHITE));
+            dc.FillEllipse(&ell(pt(kx, ty), if quente { 5.6 } else { 4.8 }, if quente { 5.6 } else { 4.8 }), br);
+        }
         add_hit(HitId::Seek, rf(trk.left, ty - 8.0, trk.right, ty + 8.0), 0);
-        text(dc, br, &clock_floor(pos), &f.small, rf(x, ty + 7.0, x + 80.0, ty + 21.0), clarear(tc, 0.6));
-        text(dc, br, &format!("−{}", clock_floor(len - pos)), &f.small_r, rf(r - 80.0, ty + 7.0, r, ty + 21.0), clarear(tc, 0.6));
+        let tempo = if wacos { hexcor(0x9aa3a9, 1.0) } else { clarear(tc, 0.6) };
+        text(dc, br, &clock_floor(pos), &f.small, rf(x, ty + 7.0, x + 80.0, ty + 21.0), tempo);
+        text(dc, br, &format!("−{}", clock_floor(len - pos)), &f.small_r, rf(r - 80.0, ty + 7.0, r, ty + 21.0), tempo);
     }
     // os botões: a letra à esquerda, anterior / play grande / próxima no meio, o volume à direita
-    let cy = art.bottom + 36.0;
+    let cy = art.bottom + if compact_h { 24.0 } else { 36.0 };
     let cx = (l + r) / 2.0 - 30.0;
     let ink = if has { WHITE } else { GRAY2 };
     let lr_ = around(l + 16.0, cy, 32.0, 32.0);
-    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if hover(HitId::Shuf, 0) { 0.14 } else { 0.08 })));
-    dc.FillEllipse(&ell(pt(l + 16.0, cy), 16.0, 16.0), br);
-    sym(dc, br, "captions.bubble.fill", around(l + 16.0, cy, 14.0, 13.0), if has && st.letra_on && crate::letra::tem() { tc } else { clarear(tc, 0.85) });
+    if wacos {
+        if hover(HitId::Shuf, 0) {
+            chip(dc, br, around(l + 16.0, cy, 32.0, 32.0), 6.0, 1.0);
+        }
+        sym(dc, br, "captions.bubble.fill", around(l + 16.0, cy, 14.0, 13.0), if has && st.letra_on && crate::letra::tem() { acento_wacos() } else { hexcor(0x9aa3a9, 1.0) });
+    } else {
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if hover(HitId::Shuf, 0) { 0.14 } else { 0.08 })));
+        dc.FillEllipse(&ell(pt(l + 16.0, cy), 16.0, 16.0), br);
+        sym(dc, br, "captions.bubble.fill", around(l + 16.0, cy, 14.0, 13.0), if has && st.letra_on && crate::letra::tem() { tc } else { clarear(tc, 0.85) });
+    }
     if has {
         add_hit(HitId::Shuf, lr_, 0);
     }
@@ -5499,12 +5906,19 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
             add_hit(id, rr, 0);
         }
     }
-    if has {
+    if has && !wacos {
         mancha(dc, pt(cx, cy + 10.0), 40.0, 22.0, col(tc.r, tc.g, tc.b, 0.5)); // a sombra colorida do play
     }
-    br.SetColor(&tinta(&if has { col(1.0, 1.0, 1.0, if hover(HitId::Play, 0) || st.press_hit == HitId::Play { 0.88 } else { 1.0 }) } else { col(1.0, 1.0, 1.0, 0.25) }));
+    let play_fill = if wacos {
+        if !has { hexcor(0x30373d, 1.0) } else if hover(HitId::Play, 0) || st.press_hit == HitId::Play { hexcor(0xc9f274, 1.0) } else { acento_wacos() }
+    } else if has {
+        col(1.0, 1.0, 1.0, if hover(HitId::Play, 0) || st.press_hit == HitId::Play { 0.88 } else { 1.0 })
+    } else {
+        col(1.0, 1.0, 1.0, 0.25)
+    };
+    br.SetColor(&tinta(&play_fill));
     dc.FillEllipse(&ell(pt(cx, cy), 23.5, 23.5), br);
-    let escuro = col(tc.r * 0.15, tc.g * 0.12, tc.b * 0.12, 1.0);
+    let escuro = if wacos { if has { hexcor(0x111417, 1.0) } else { hexcor(0xa6afb5, 1.0) } } else { col(tc.r * 0.15, tc.g * 0.12, tc.b * 0.12, 1.0) };
     if st.m.playing {
         sym(dc, br, "pause.fill", around(cx, cy, 15.0, 18.0), escuro);
     } else {
@@ -5529,7 +5943,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
             chip(dc, br, ic, 6.0, 1.0);
         }
         let s_ = if mudo || v < 0.01 { "speaker.slash.fill" } else if v < 0.34 { "speaker.wave.1.fill" } else if v < 0.67 { "speaker.wave.2.fill" } else { "speaker.wave.3.fill" };
-        sym(dc, br, s_, around((ic.left + ic.right) / 2.0, cy, 14.0, 11.0), clarear(tc, 0.85));
+        sym(dc, br, s_, around((ic.left + ic.right) / 2.0, cy, 14.0, 11.0), if wacos { hexcor(0xa6afb5, 1.0) } else { clarear(tc, 0.85) });
         add_hit(HitId::AppMute, ic, 0);
         let vr = rf(r - 100.0, cy - 1.8, r, cy + 1.8);
         px().vol_barra = xf_rect(vr);
@@ -5539,23 +5953,27 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         let vv = mola_k(K_VOL + 1, v, 0.28, 0.8, 0.002, None).clamp(0.0, 1.0);
         let esp = 1.8 + 1.2 * q.max(0.0);
         let vr = rf(vr.left, cy - esp, vr.right, cy + esp);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.16)));
+        br.SetColor(&tinta(&if wacos { hexcor(0x343b40, 1.0) } else { col(1.0, 1.0, 1.0, 0.16) }));
         dc.FillRoundedRectangle(&comum::rr(vr, esp, esp), br);
         let kx = vr.left + (vr.right - vr.left) * vv;
-        br.SetColor(&tinta(&WHITE));
+        br.SetColor(&tinta(&if wacos { acento_wacos() } else { WHITE }));
         dc.FillRoundedRectangle(&comum::rr(rf(vr.left, vr.top, kx.max(vr.left + 2.0 * esp), vr.bottom), esp, esp), br);
         let kr = 3.2 + 3.0 * q.max(0.0);
-        mancha(dc, pt(kx, cy), kr * 2.4, kr * 2.4, col(1.0, 1.0, 1.0, 0.25 * q.clamp(0.0, 1.0)));
+        if !wacos {
+            mancha(dc, pt(kx, cy), kr * 2.4, kr * 2.4, col(1.0, 1.0, 1.0, 0.25 * q.clamp(0.0, 1.0)));
+        }
         dc.FillEllipse(&ell(pt(kx, cy), kr, kr), br);
         add_hit(HitId::AppVol, rf(vr.left - 6.0, cy - 11.0, vr.right + 6.0, cy + 11.0), 0);
     }
-    // a letra (se ligada) e o visualizador embaixo
-    let mut vt = cy + 32.0;
+    // a letra (se ligada), biblioteca SimpMusic e visualizador embaixo
+    let mut vt = cy + if compact_h { 26.0 } else { 32.0 };
     if has && letra_h() > 0.0 {
         text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l, vt, r, vt + 18.0), col(1.0, 1.0, 1.0, 0.86));
         vt += 20.0;
     }
-    draw_visualizer(dc, br, rf(l, vt, r, ca.bottom));
+    if ca.bottom - vt >= 18.0 {
+        draw_visualizer(dc, br, rf(l, vt, r, ca.bottom));
+    }
 }
 
 
@@ -5563,7 +5981,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
 // ---- o painel (ilha_tamanho=grande, pedido de 01/12/2026: "a ilha se expanda igual à do vídeo"): a ilha aberta vira o
 // app do assistente, com a barra lateral (mascote, nome, estado, nível e as seções) e a seção escolhida à direita. Cada
 // seção é uma aba ou lista que já existe, desenhada maior (hitxf leva os cliques junto com a escala).
-const SECOES: [(&str, &str, usize, usize); 18] = [
+const SECOES: [(&str, &str, usize, usize); 19] = [
     ("Início", "sparkles", TAB_IA, SUB_INICIO),
     ("Conversa", "captions.bubble.fill", TAB_IA, 0),
     ("Memória", "pin.fill", TAB_IA, SUB_MEMORIA),
@@ -5582,22 +6000,25 @@ const SECOES: [(&str, &str, usize, usize); 18] = [
     ("Temas", "circle.lefthalf.filled", TAB_IA, SUB_TEMAS),
     ("Guia", "info.circle.fill", TAB_IA, SUB_GUIA),
     ("Ajustes da Ilha", "gearshape.fill", TAB_IA, SUB_AJUSTES),
+    ("Flow", "flow.logo", TAB_FLOW, 0),
 ];
 fn secao_visivel(i: usize) -> bool {
     let (_, _, tab, sub) = SECOES[i];
     if px_pagina_oculta(i) {
         return false; // escondida nos Ajustes da Ilha
     }
+    if tab == TAB_FLOW {
+        let st = s();
+        return st.flow.available || st.flow.running || st.tab == TAB_FLOW;
+    }
     if tab != TAB_IA {
         return true;
     }
-    if sub == SUB_AJUSTES {
+    if sub == SUB_AJUSTES || sub == SUB_CONTROLE {
         return true;
     }
-    if sub == SUB_CONTROLE || sub == SUB_VOZES || sub == SUB_TEMAS || sub == SUB_GUIA {
-        return true;
-    }
-    if sub == SUB_PERSONALIZAR { ia().mascote } else { ia().on }
+    let assist = ia().on || s().painel_estilo == "assistente";
+    if sub == SUB_PERSONALIZAR { assist && ia().mascote } else { assist }
 }
 fn secao_atual() -> Option<usize> {
     let (tab, sub) = (s().tab, ia().sub);
@@ -5790,18 +6211,27 @@ unsafe fn draw_entrada(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: Re
     let ouv = a.fase == IaFase::Ouvindo && a.no_painel;
     let viva = a.no_painel && matches!(a.fase, IaFase::Ouvindo | IaFase::Pensando) && !anim::reduce_motion();
     let v = visual_ilha();
-    br.SetColor(&tinta(&match v {
-        1 => col(0.07, 0.07, 0.094, 1.0),
-        2 => col(1.0, 1.0, 1.0, 0.02),
-        3 => alfa(NAVY, 0.16),
-        _ => col(1.0, 1.0, 1.0, 0.09),
-    }));
+    let wacos = painel_wacos_aberto();
+    let fundo = if wacos {
+        hexcor(0x171c20, 1.0)
+    } else {
+        match v {
+            1 => col(0.07, 0.07, 0.094, 1.0),
+            2 => col(1.0, 1.0, 1.0, 0.02),
+            3 => alfa(NAVY, 0.16),
+            _ => col(1.0, 1.0, 1.0, 0.09),
+        }
+    };
+    br.SetColor(&tinta(&fundo));
     dc.FillRoundedRectangle(&comum::rr(r, rad, rad), br);
-    if v == 2 && !a.digitando && !viva {
+    if wacos {
+        br.SetColor(&tinta(&if a.digitando || viva { acento_wacos() } else { hexcor(0x343b40, 1.0) }));
+        dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), rad, rad), br, 1.0, None);
+    } else if v == 2 && !a.digitando && !viva {
         br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.18)));
         dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), rad, rad), br, 1.0, None);
     }
-    if a.digitando && !viva && v != 1 {
+    if a.digitando && !viva && v != 1 && !wacos {
         br.SetColor(&tinta(&alfa(ac, 0.85)));
         dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.6, r.top + 0.6, r.right - 0.6, r.bottom - 0.6), rad, rad), br, 1.3, None);
     }
@@ -5809,8 +6239,10 @@ unsafe fn draw_entrada(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: Re
     let raio = (r.right - r.left) / 2.0;
     let (p0, p1) = (pt(cxr - ang.cos() * raio, cy - ang.sin() * raio), pt(cxr + ang.cos() * raio, cy + ang.sin() * raio));
     let siri = [(0.0, hexcor(0xff8a3d, 1.0)), (0.33, hexcor(0xff4fa3, 1.0)), (0.66, hexcor(0x7a5cff, 1.0)), (1.0, hexcor(0x3db8ff, 1.0))];
-    if let Some(g) = (viva || v == 1).then(|| degrade(dc, p0, p1, &siri)).flatten() {
-        dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.55, r.top + 0.55, r.right - 0.55, r.bottom - 0.55), rad, rad), &g, if a.digitando || viva { 1.5 } else { 1.1 }, None);
+    if !wacos {
+        if let Some(g) = (viva || v == 1).then(|| degrade(dc, p0, p1, &siri)).flatten() {
+            dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.55, r.top + 0.55, r.right - 0.55, r.bottom - 0.55), rad, rad), &g, if a.digitando || viva { 1.5 } else { 1.1 }, None);
+        }
     }
     // o microfone: redondo, laranja→rosa, com um brilho rosa embaixo (pulsa ouvindo)
     let mr = (h - 8.0) / 2.0 * if ouv && !anim::reduce_motion() { 1.0 + 0.06 * ((anim::now() / 1000.0) as f32 * 6.0).sin() } else { 1.0 };
@@ -5890,7 +6322,7 @@ fn visual_ilha() -> u8 {
     }
 }
 static VISUAL_FOTO: Global<Option<u8>> = Global::new(None);
-const VISUAIS: [(&str, &str); 5] = [("apple", "Apple"), ("premium", "Premium"), ("grafite", "Grafite"), ("meianoite", "Meia-noite"), ("claro", "Claro")];
+const VISUAIS: [(&str, &str); 5] = [("apple", "WacOS"), ("premium", "Premium"), ("grafite", "Grafite"), ("meianoite", "Meia-noite"), ("claro", "Claro")];
 /// o tema Claro (4, pedido de 02/12/2026: "um tema branco"): em vez de redesenhar cada página, toda cor do painel passa
 /// por tinta(). Ligado (só com o painel grande aberto), os tons neutros se invertem (o preto do fundo vira branco, o
 /// texto branco vira quase preto, os véus brancos dos cartões viram véus escuros, como o Ajustes claro do iPhone) e as
@@ -5919,6 +6351,16 @@ fn luz_pausa(on: bool) -> bool {
 /// a cor dos cartões no Meia-noite
 const NAVY: Cor = Cor { r: 0.42, g: 0.52, b: 1.0, a: 1.0 };
 unsafe fn cartao(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, rad: f32, quente: bool) {
+    if painel_wacos_aberto() {
+        let rr = rad.min(9.0);
+        let fundo = if quente { 0x20262b } else { 0x171c20 };
+        let contorno = if quente { 0x4a555d } else { 0x30373d };
+        br.SetColor(&tinta(&hexcor(fundo, 1.0)));
+        dc.FillRoundedRectangle(&comum::rr(r, rr, rr), br);
+        br.SetColor(&tinta(&hexcor(contorno, 1.0)));
+        dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), rr, rr), br, 0.8, None);
+        return;
+    }
     match visual_ilha() {
         1 => {
             br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if quente { 0.075 } else { 0.045 })));
@@ -5951,12 +6393,15 @@ unsafe fn draw_inicio_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let st = s();
     let f = fonts();
     let a = ia();
+    let wacos = painel_wacos_aberto();
     let ac = { let x = ui::accent(); col(x.r, x.g, x.b, 1.0) };
     let (l, r) = (ca.left, ca.right);
     let y = ca.top + 2.0;
     // o mascote com o halo da cor dele
-    let mc = if a.mascote { masc_cor() } else { ac };
-    mancha(dc, pt(l + 31.0, y + 33.0), 44.0, 44.0, col(mc.r, mc.g, mc.b, 0.5));
+    let mc = if wacos { acento_wacos() } else if a.mascote { masc_cor() } else { ac };
+    if !painel_wacos_aberto() {
+        mancha(dc, pt(l + 31.0, y + 33.0), 44.0, 44.0, col(mc.r, mc.g, mc.b, 0.5));
+    }
     if a.mascote {
         draw_mascote(dc, br, pt(l + 31.0, y + 33.0), 50.0, Humor::Parado, 0.0, Adereco::Nada, -1.0);
     } else {
@@ -5972,7 +6417,7 @@ unsafe fn draw_inicio_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     const MONTHS: [&str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
     let (dw, mm) = ((hoje.wDayOfWeek as usize).min(6), (hoje.wMonth as usize).clamp(1, 12) - 1);
     let data = if pt_br { format!("{}, {} de {}", DIAS[dw], hoje.wDay, MESES[mm]) } else { format!("{}, {} {}", DAYS[dw], MONTHS[mm], hoje.wDay) }.to_uppercase();
-    text(dc, br, &data, &f.small, rf(x, y + 4.0, r, y + 18.0), clarear(mc, 0.35));
+    text(dc, br, &data, &f.small, rf(x, y + 4.0, r, y + 18.0), if wacos { mc } else { clarear(mc, 0.35) });
     let oi = if hoje.wHour < 12 { "Bom dia" } else if hoje.wHour < 18 { "Boa tarde" } else { "Boa noite" };
     let nome = crate::assistente::primeiro_nome();
     text(dc, br, &format!("{}{}.", tr(oi), if nome.is_empty() { String::new() } else { format!(", {nome}") }), &fonte_painel(25.0, DWRITE_FONT_WEIGHT_EXTRA_BOLD), rf(x, y + 18.0, r, y + 50.0), WHITE);
@@ -5997,11 +6442,18 @@ unsafe fn draw_inicio_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         }
         let q = rf(sx, y + 120.0, sx + w, y + 142.0);
         let quente = hover(HitId::Sugestao, i as i32);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if quente { 0.10 } else { 0.05 })));
-        dc.FillRoundedRectangle(&comum::rr(q, 11.0, 11.0), br);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.10)));
-        dc.DrawRoundedRectangle(&comum::rr(rf(q.left + 0.4, q.top + 0.4, q.right - 0.4, q.bottom - 0.4), 11.0, 11.0), br, 0.8, None);
-        text(dc, br, &t, &f.small, rf(q.left + 11.0, q.top, q.right - 4.0, q.bottom), col(0.9, 0.9, 0.93, 1.0));
+        if wacos {
+            br.SetColor(&tinta(&hexcor(if quente { 0x252c31 } else { 0x171c20 }, 1.0)));
+            dc.FillRoundedRectangle(&comum::rr(q, 7.0, 7.0), br);
+            br.SetColor(&tinta(&hexcor(if quente { 0x59636a } else { 0x30373d }, 1.0)));
+            dc.DrawRoundedRectangle(&comum::rr(rf(q.left + 0.5, q.top + 0.5, q.right - 0.5, q.bottom - 0.5), 7.0, 7.0), br, 0.8, None);
+        } else {
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if quente { 0.10 } else { 0.05 })));
+            dc.FillRoundedRectangle(&comum::rr(q, 11.0, 11.0), br);
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.10)));
+            dc.DrawRoundedRectangle(&comum::rr(rf(q.left + 0.4, q.top + 0.4, q.right - 0.4, q.bottom - 0.4), 11.0, 11.0), br, 0.8, None);
+        }
+        text(dc, br, &t, &f.small, rf(q.left + 11.0, q.top, q.right - 4.0, q.bottom), if wacos && quente { acento_wacos() } else { col(0.9, 0.9, 0.93, 1.0) });
         if a.on {
             add_hit(HitId::Sugestao, q, i as i32);
         }
@@ -6011,18 +6463,26 @@ unsafe fn draw_inicio_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let (g0, g1) = (y + 154.0, ca.bottom);
     let mid = (l + r) / 2.0;
     let k1 = rf(l, g0, mid - 5.0, g1);
-    let tc = cor_da_capa_suave();
+    let tc = if wacos { acento_wacos() } else { cor_da_capa_suave() };
     let has = st.m.has;
     add_hit(HitId::Painel, k1, 7); // o cartão inteiro abre a Música (os botões por cima ganham)
-    br.SetColor(&tinta(&if has { col(tc.r * 0.16 + 0.03, tc.g * 0.16 + 0.02, tc.b * 0.16 + 0.02, 1.0) } else { col(1.0, 1.0, 1.0, 0.045) }));
-    dc.FillRoundedRectangle(&comum::rr(k1, 15.0, 15.0), br);
-    if has {
+    let media_bg = if painel_wacos_aberto() {
+        hexcor(0x171c20, 1.0)
+    } else if has {
+        col(tc.r * 0.16 + 0.03, tc.g * 0.16 + 0.02, tc.b * 0.16 + 0.02, 1.0)
+    } else {
+        col(1.0, 1.0, 1.0, 0.045)
+    };
+    br.SetColor(&tinta(&media_bg));
+    let media_rad = if painel_wacos_aberto() { 9.0 } else { 15.0 };
+    dc.FillRoundedRectangle(&comum::rr(k1, media_rad, media_rad), br);
+    if has && !painel_wacos_aberto() {
         dc.PushAxisAlignedClip(&k1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         mancha(dc, pt(k1.left + (k1.right - k1.left) * 0.2, k1.top + (k1.bottom - k1.top) * 0.1), (k1.right - k1.left) * 0.9, (k1.bottom - k1.top) * 0.75, col(tc.r, tc.g, tc.b, 0.5));
         dc.PopAxisAlignedClip();
     }
     let capa = rf(k1.left + 12.0, k1.top + 12.0, k1.left + 55.0, k1.top + 55.0);
-    if has && st.art.is_some() {
+    if has && st.art.is_some() && !painel_wacos_aberto() {
         mancha(dc, pt((capa.left + capa.right) / 2.0, capa.bottom), 30.0, 12.0, col(tc.r, tc.g, tc.b, 0.5));
     }
     draw_art(dc, br, capa, 9.0);
@@ -6047,9 +6507,16 @@ unsafe fn draw_inicio_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         dc.FillRoundedRectangle(&comum::rr(rf(bx, bb - h, bx + 3.8, bb), 1.9, 1.9), br);
     }
     let pc = pt(k1.right - 12.0 - pr, bb - pr);
-    br.SetColor(&tinta(&if has { col(1.0, 1.0, 1.0, if hover(HitId::Play, 0) { 0.88 } else { 1.0 }) } else { col(1.0, 1.0, 1.0, 0.25) }));
+    let home_play_fill = if wacos {
+        if has { if hover(HitId::Play, 0) { hexcor(0xc9f274, 1.0) } else { acento_wacos() } } else { hexcor(0x30373d, 1.0) }
+    } else if has {
+        col(1.0, 1.0, 1.0, if hover(HitId::Play, 0) { 0.88 } else { 1.0 })
+    } else {
+        col(1.0, 1.0, 1.0, 0.25)
+    };
+    br.SetColor(&tinta(&home_play_fill));
     dc.FillEllipse(&ell(pc, pr, pr), br);
-    let escuro = col(tc.r * 0.15, tc.g * 0.1, tc.b * 0.1, 1.0);
+    let escuro = if wacos { hexcor(0x111417, 1.0) } else { col(tc.r * 0.15, tc.g * 0.1, tc.b * 0.1, 1.0) };
     sym(dc, br, if st.m.playing { "pause.fill" } else { "play.fill" }, around(pc.x + if st.m.playing { 0.0 } else { 1.0 }, pc.y, 10.0, 12.0), escuro);
     if has {
         add_hit(HitId::Play, around(pc.x, pc.y, pr * 2.0, pr * 2.0), 0);
@@ -6117,59 +6584,73 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     // o fundo: manchas grandes e suaves (a cor do mascote, ou a da capa na Música). Desde 01/12/2026 sem a barra lateral
     // de seções (pedido: "mudar um pouco pra não ficar igual ao vídeo"): em cima, o mascote com o nome e o estado à
     // esquerda e o trilho de ícones redondos à direita, com a seção escolhida virando uma pílula com o nome
-    draw_manchas(dc, rf(b.left, b.top - 8.0, b.right, b.bottom + 8.0));
+    if !painel_wacos_aberto() {
+        draw_manchas(dc, rf(b.left, b.top - 8.0, b.right, b.bottom + 8.0));
+    }
     let a = ia();
-    if a.mascote {
-        // com a conversa no painel, o mascote ouve, pensa e fala aqui
-        let (mut hm, mut ad, mut lv) = (Humor::Parado, Adereco::Nada, 0.0);
-        if a.no_painel && a.fase != IaFase::Nada {
-            lv = a.bars[0].max(a.bars[2]).max(a.bars[4]);
-            hm = match a.fase {
-                IaFase::Ouvindo => Humor::Ouvindo,
-                IaFase::Pensando => Humor::Pensando,
-                _ if a.erro => Humor::Erro,
-                _ if crate::voz::falando() => Humor::Falando,
-                _ => Humor::Feliz,
-            };
-            if !a.erro && a.fase == IaFase::Resposta {
-                ad = a.adereco;
-            }
-            if ad != Adereco::Nada && hm == Humor::Feliz {
-                hm = Humor::Parado;
-            }
-            if let (Adereco::Nada, false, Some(e)) = (ad, a.erro, a.emocao) {
-                if a.fase == IaFase::Resposta {
-                    hm = e;
+    let assist = a.on || st.painel_estilo == "assistente";
+    let header_r = if assist {
+        if a.mascote {
+            let (mut hm, mut ad, mut lv) = (Humor::Parado, Adereco::Nada, 0.0);
+            if a.no_painel && a.fase != IaFase::Nada {
+                lv = a.bars[0].max(a.bars[2]).max(a.bars[4]);
+                hm = match a.fase {
+                    IaFase::Ouvindo => Humor::Ouvindo,
+                    IaFase::Pensando => Humor::Pensando,
+                    _ if a.erro => Humor::Erro,
+                    _ if crate::voz::falando() => Humor::Falando,
+                    _ => Humor::Feliz,
+                };
+                if !a.erro && a.fase == IaFase::Resposta {
+                    ad = a.adereco;
+                }
+                if ad != Adereco::Nada && hm == Humor::Feliz {
+                    hm = Humor::Parado;
+                }
+                if let (Adereco::Nada, false, Some(e)) = (ad, a.erro, a.emocao) {
+                    if a.fase == IaFase::Resposta {
+                        hm = e;
+                    }
                 }
             }
+            if let Some((h2, a2, l2)) = px_humor() {
+                (hm, ad, lv) = (h2, a2, l2.max(lv));
+            }
+            draw_mascote(dc, br, pt(l + 17.0, top + 19.0), 30.0, hm, lv, ad, -1.0);
+            if a.fase == IaFase::Pensando && a.no_painel {
+                orbita(dc, br, pt(l + 17.0, top + 17.0), 19.0);
+            }
+        } else {
+            br.SetColor(&tinta(&col(ac.r, ac.g, ac.b, 0.25)));
+            dc.FillEllipse(&ell(pt(l + 17.0, top + 19.0), 15.0, 15.0), br);
+            sym(dc, br, "sparkles", rf(l + 9.0, top + 11.0, l + 25.0, top + 27.0), WHITE);
         }
-        // escrevendo no campo ou a resposta chegando: digita no tecladinho; pensando: as luzes em órbita
-        if let Some((h2, a2, l2)) = px_humor() {
-            (hm, ad, lv) = (h2, a2, l2.max(lv));
-        }
-        draw_mascote(dc, br, pt(l + 17.0, top + 19.0), 30.0, hm, lv, ad, -1.0);
-        if a.fase == IaFase::Pensando && a.no_painel {
-            orbita(dc, br, pt(l + 17.0, top + 17.0), 19.0);
-        }
+        let nome_r = l + 128.0;
+        text(dc, br, &a.nome.clone(), &f.title, rf(l + 38.0, top + 3.0, nome_r, top + 19.0), WHITE);
+        let (ouv, pens) = (a.fase == IaFase::Ouvindo, a.fase == IaFase::Pensando);
+        let escreve = a.digitando && !ouv && !pens;
+        let cor_est = if ouv { RED } else if pens { ORANGE } else if escreve { ac } else { col(0.24, 0.86, 0.52, 1.0) };
+        br.SetColor(&tinta(&col(cor_est.r, cor_est.g, cor_est.b, 0.35)));
+        dc.FillEllipse(&ell(pt(l + 42.0, top + 27.0), 5.0, 5.0), br);
+        br.SetColor(&tinta(&cor_est));
+        dc.FillEllipse(&ell(pt(l + 42.0, top + 27.0), 2.6, 2.6), br);
+        let estado = tr(if ouv { "Ouvindo" } else if pens { "Pensando" } else if escreve { "Escrevendo…" } else { "Pronto" });
+        text(dc, br, &estado, &f.small, rf(l + 49.0, top + 20.0, nome_r, top + 34.0), clarear(cor_est, 0.35));
+        nome_r + 6.0
     } else {
-        br.SetColor(&tinta(&col(ac.r, ac.g, ac.b, 0.25)));
-        dc.FillEllipse(&ell(pt(l + 17.0, top + 19.0), 15.0, 15.0), br);
-        sym(dc, br, "sparkles", rf(l + 9.0, top + 11.0, l + 25.0, top + 27.0), WHITE);
-    }
-    let nome_r = l + 128.0;
-    text(dc, br, &if a.on { a.nome.clone() } else { tr("Ilha Dinâmica") }, &f.title, rf(l + 38.0, top + 3.0, nome_r, top + 19.0), WHITE);
-    // o estado: só a bolinha e a palavra
-    let (ouv, pens) = (a.fase == IaFase::Ouvindo, a.fase == IaFase::Pensando);
-    let escreve = a.digitando && !ouv && !pens;
-    let cor_est = if ouv { RED } else if pens { ORANGE } else if escreve { ac } else { col(0.24, 0.86, 0.52, 1.0) };
-    br.SetColor(&tinta(&col(cor_est.r, cor_est.g, cor_est.b, 0.35)));
-    dc.FillEllipse(&ell(pt(l + 42.0, top + 27.0), 5.0, 5.0), br);
-    br.SetColor(&tinta(&cor_est));
-    dc.FillEllipse(&ell(pt(l + 42.0, top + 27.0), 2.6, 2.6), br);
-    let estado = tr(if ouv { "Ouvindo" } else if pens { "Pensando" } else if escreve { "Escrevendo…" } else { "Pronto" });
-    text(dc, br, &estado, &f.small, rf(l + 49.0, top + 20.0, nome_r, top + 34.0), clarear(cor_est, 0.35));
+        let cur_name = secao_atual().map(|i| tr(SECOES[i].0)).unwrap_or_else(|| tr("Ilha Dinâmica"));
+        if st.painel_estilo == "flow" {
+            let dot_c = if st.flow.recording { hexcor(0xff7464, 1.0) } else { hexcor(0xb9e957, 1.0) };
+            br.SetColor(&tinta(&dot_c));
+            dc.FillEllipse(&ell(pt(l + 11.0, top + 18.0), 4.0, 4.0), br);
+            text(dc, br, &cur_name, &fonte_painel(15.0, DWRITE_FONT_WEIGHT_BOLD), rf(l + 22.0, top + 7.0, l + 148.0, top + 29.0), hexcor(0xf1f4e8, 1.0));
+        } else {
+            text(dc, br, &cur_name, &fonte_painel(15.0, DWRITE_FONT_WEIGHT_BOLD), rf(l + 6.0, top + 7.0, l + 146.0, top + 29.0), WHITE);
+        }
+        l + 150.0
+    };
     let cur = secao_atual();
-    px_trilho(dc, br, b, top, nome_r + 6.0);
+    px_trilho(dc, br, b, top, header_r);
     if eh < 1.0 {
         dc.PopLayer();
     }
@@ -6201,6 +6682,7 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
         TAB_CLIP => px_copiados(dc, br, ca),
         TAB_SHELF => aba(draw_shelf, BODY_H),
         TAB_STATS => px_pc(dc, br, ca),
+        TAB_FLOW => draw_flow_grande(dc, br, ca),
         TAB_IA => match a.sub {
             SUB_INICIO => px_inicio(dc, br, ca),
             SUB_MEMORIA => px_memoria(dc, br, ca),
@@ -6240,8 +6722,9 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
         dc.PopLayer();
     }
     let top0 = b.top + head_h() + if notch() { 4.0 } else { 6.0 };
-    let d = rf(0.0, 0.0, (b.right - b.left) / PANEL_Z, (b.bottom - top0) / PANEL_Z);
-    escalado(dc, PANEL_Z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
+    let z = panel_z();
+    let d = rf(0.0, 0.0, (b.right - b.left) / z, (b.bottom - top0) / z);
+    escalado(dc, z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
 }
 unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mode, t: f64) {
     let st = s();
@@ -6263,9 +6746,13 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 let dorme = GetLastInputInfo(&mut li).as_bool() && GetTickCount().wrapping_sub(li.dwTime) > 10 * 60 * 1000;
                 draw_mascote(dc, br, pt(wing_l + 10.0, cy), 18.0f32.min(closed_h - 5.0), if dorme { Humor::Dormindo } else { Humor::Parado }, 0.0, Adereco::Nada, -1.0);
             }
+            if st.flow.recording {
+                draw_flow_wing(dc, br, closed_box, wing_r, cy);
+            }
             draw_priv_dot(dc, br, closed_box)
         }
         Mode::Ia => draw_ia(dc, br, b),
+        Mode::FlowLive => draw_flow_live(dc, br, b),
         Mode::Media | Mode::Timer => {
             if m == Mode::Media {
                 // com o mascote: ele de fones ao lado da capa, balançando a cabeça (como no vídeo)
@@ -6375,12 +6862,25 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             let pc_ = st.peek.color;
             br.SetColor(&tinta(&col(pc_.r, pc_.g, pc_.b, 0.22)));
             dc.FillEllipse(&ell(pt((ic.left + ic.right) / 2.0, icy), 16.0, 16.0), br);
-            // as espiadas em símbolos SF (download, timer); o resto continua no glifo
-            match st.peek.glyph {
-                0xE896 => sym(dc, br, "arrow.down.circle.fill", around((ic.left + ic.right) / 2.0, icy, 15.0, 15.0), pc_),
-                0xE916 => sym(dc, br, "timer", around((ic.left + ic.right) / 2.0, icy, 15.0, 15.0), pc_),
-                0 => sym(dc, br, "bell.badge.fill", around((ic.left + ic.right) / 2.0, icy, 15.0, 15.0), pc_),
-                g => glyph(dc, br, g, &f.icon_s, ic, pc_),
+            // as espiadas em símbolos SF (download, timer, T3 Code); o resto continua no glifo
+            let ic_center = around((ic.left + ic.right) / 2.0, icy, 15.0, 15.0);
+            let drew_sym = if st.peek.sym == "flow.logo" {
+                br.SetColor(&tinta(&pc_));
+                draw_flow_logo(dc, br, ic_center);
+                true
+            } else if !st.peek.sym.is_empty() {
+                br.SetColor(&tinta(&pc_));
+                simbolo::draw(&dc.cast().unwrap(), st.peek.sym, ic_center, &br.cast().unwrap())
+            } else {
+                false
+            };
+            if !drew_sym {
+                match st.peek.glyph {
+                    0xE896 => sym(dc, br, "arrow.down.circle.fill", ic_center, pc_),
+                    0xE916 => sym(dc, br, "timer", ic_center, pc_),
+                    0 => sym(dc, br, "bell.badge.fill", ic_center, pc_),
+                    g => glyph(dc, br, g, &f.icon_s, ic, pc_),
+                }
             }
             let (x, rr) = (ic.right + 10.0, b.right - 16.0);
             let sub = !st.peek.sub.is_empty();
@@ -6418,6 +6918,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 TAB_TIMER => draw_timer(dc, br, b, y0),
                 TAB_CLIP => draw_clip(dc, br, b, y0),
                 TAB_SHELF => draw_shelf(dc, br, b, y0),
+                TAB_FLOW => draw_flow(dc, br, b, y0),
                 TAB_IA => draw_assist(dc, br, b, y0),
                 _ => draw_stats(dc, br, b, y0),
             }
@@ -6529,8 +7030,9 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     let geo = shape(p, st.rt.x.max(0.0), st.rb.x.max(0.0));
     let rad = st.rb.x.max(0.0).min((p.bottom - p.top) / 2.0).min((p.right - p.left) / 2.0);
     let pill = !notch();
+    let wacos_open = painel_wacos_aberto();
     let leo_notch = notch() && st.theme == Theme::Leopard;
-    if leo_notch && alpha > 0.01 {
+    if leo_notch && alpha > 0.01 && !wacos_open {
         if let Some(g) = &geo {
             // sombra do Leopard embaixo do painel (larga e macia)
             for i in (1..=5).rev() {
@@ -6568,8 +7070,14 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     if painel_grande {
         fill = col(0.0, 0.0, 0.0, 1.0);
     }
+    if (st.painel_estilo == "flow" || st.mode == Mode::FlowLive) && !usa_vidro() {
+        fill = hexcor(0x101012, 0.98);
+    }
     if usa_vidro() {
         fill = col(0.0, 0.0, 0.0, 0.0); // issue #468: o vidro de baixo aparece
+    }
+    if wacos_open {
+        fill = hexcor(0x111417, 1.0);
     }
     // o tema Claro: daqui para baixo, com o painel grande aberto, as cores passam pela tinta clara
     LUZ.store(visual_ilha() == 4 && st.mode == Mode::Open && ia().grande, std::sync::atomic::Ordering::Relaxed);
@@ -6580,7 +7088,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
         rt.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: a, endPoint: b }, None, &gs).ok()
     };
     let body = rf(p.left, p.top - 1.0, p.right, p.bottom);
-    if leo_notch {
+    if leo_notch && !wacos_open {
         // grafite do HUD: degradê de cima para baixo, e o verniz Aqua na faixa da barra de menus
         match grad(pt(0.0, p.top), pt(0.0, (p.top + st.bar_pt * 1.4).max(p.bottom)), &[(0.0, col(0.24, 0.24, 0.26, 0.96)), (0.22, col(0.13, 0.13, 0.14, 0.95)), (1.0, col(0.07, 0.07, 0.08, 0.95))]) {
             Some(lg) => dc.FillRectangle(&body, &lg),
@@ -6599,7 +7107,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     } else {
         dc.FillRectangle(&body, &br);
     }
-    if pill && !painel_grande {
+    if pill && !painel_grande && !wacos_open {
         if st.theme == Theme::Leopard {
             br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.13)));
             dc.FillRectangle(&rf(p.left, p.top, p.right, p.top + 11f32.min((p.bottom - p.top) / 2.0)), &br);
@@ -6639,13 +7147,13 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     st.hits.clear();
     let delay = if st.mode == Mode::Open {
         0.0
-    } else if matches!(st.prev, Mode::Open | Mode::Peek | Mode::Ia) {
+    } else if matches!(st.prev, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive) {
         110.0
     } else {
         40.0
     };
     layer(st.mode, anim::ease_out(((t - delay) / 200.0).clamp(0.0, 1.0) as f32), t);
-    let line = if leo_notch { outline(p, st.rb.x.max(0.0)) } else { None };
+    let line = if leo_notch && !wacos_open { outline(p, st.rb.x.max(0.0)) } else { None };
     if let Some(l) = &line {
         br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.22)));
         dc.DrawGeometry(l, &br, 2.0, None);
@@ -6657,10 +7165,11 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
         dc.DrawGeometry(l, &br, 1.0, None);
     }
     if pill && alpha > 0.01 {
-        if glassy() {
+        if glassy() && !wacos_open {
             liquid::rim(&rt, p, rad, true, if st.theme == Theme::Golden { 1.0 } else { 0.8 }, 0.35, -1.0, -1.0);
         } else {
-            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if st.theme == Theme::Leopard { 0.32 } else { 0.13 } * alpha)));
+            let edge = if wacos_open { hexcor(0x30373d, 0.95 * alpha) } else { col(1.0, 1.0, 1.0, if st.theme == Theme::Leopard { 0.32 } else { 0.13 } * alpha) };
+            br.SetColor(&tinta(&edge));
             let r2 = (rad - 0.5).max(0.0);
             dc.DrawRoundedRectangle(&comum::rr(rf(p.left + 0.5, p.top + 0.5, p.right - 0.5, p.bottom - 0.5), r2, r2), &br, 1.0, None);
         }
@@ -6816,7 +7325,9 @@ fn click_hit(h: Hit, p: Ponto) {
         }
         HitId::Art => {
             close();
-            activate(&st.m.aumid.clone());
+            if st.m.has {
+                activate(&st.m.aumid.clone());
+            }
         }
         HitId::Preset => px_timer_inicia(h.arg.max(0) as u32 * 60),
         HitId::Roda => px_roda_clique(h, p),
@@ -6990,6 +7501,33 @@ fn click_hit(h: Hit, p: Ponto) {
         }
         HitId::IaItem if st.tab == TAB_IA && ia().sub == SUB_MEMORIA => px_mem_clica(h.arg),
         HitId::IaItem => ia_item(h.arg.max(0) as usize, false),
+        HitId::FlowWing => {
+            set_tab(TAB_FLOW);
+            st.open_on = true;
+            update();
+        }
+        HitId::FlowFocus => {
+            close();
+            flow::focus_app();
+        }
+        HitId::FlowItem => {
+            if let Some(d) = st.flow.recent.get(h.arg.max(0) as usize).cloned() {
+                if flow::copy_text(&d.text) {
+                    show_peek(
+                        Peek {
+                            title: tr_pick("Ditado copiado", "Dictation copied"),
+                            sub: d.text,
+                            glyph: 0xE8C8,
+                            sym: "mic.fill".into(),
+                            color: hexcor(0xb9e957, 1.0),
+                            click: Some(Box::new(|| flow::focus_app())),
+                            ola: false,
+                        },
+                        2500,
+                    );
+                }
+            }
+        }
         _ => {}
     }
     if !st.running {
@@ -7102,6 +7640,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         title: tr("Download concluído"),
                         sub: full.rsplit('\\').next().unwrap_or(&full).to_string(),
                         glyph: 0xE896,
+                        sym: "",
                         color: col(0.35, 0.65, 1.0, 1.0),
                         click: Some(Box::new(move || shell::abrir(Some("open"), "explorer.exe", &format!("/select,\"{f2}\""), "", SW_SHOWNORMAL))),
                         ola: false,
@@ -7109,6 +7648,33 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     4000,
                 );
             }
+            return LRESULT(0);
+        }
+        WM_IL_FLOW => {
+            let next_flow = flow::snapshot();
+            if next_flow.live.state == flow::LiveState::Recording && st.flow.live.state != flow::LiveState::Recording {
+                st.flow_signal_energy = 0.0;
+                st.flow_signal_phase = 0.0;
+                st.flow_signal_last = 0.0;
+            }
+            st.flow = next_flow;
+            if let Some(n) = flow::pop_notice() {
+                if st.on && st.notes_on && !st.full && st.foto.is_none() {
+                    show_peek(
+                        Peek {
+                            title: format!("Flow · {} {}", n.word_count, tr_pick("palavras", "words")),
+                            sub: n.text,
+                            glyph: 0xE720,
+                            sym: "flow.logo".into(),
+                            color: hexcor(0xb9e957, 1.0),
+                            click: Some(Box::new(|| flow::focus_app())),
+                            ola: false,
+                        },
+                        4200,
+                    );
+                }
+            }
+            update();
             return LRESULT(0);
         }
         WM_IL_CAPS => {
@@ -7346,7 +7912,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
                 TM_HOVER => {
                     let _ = KillTimer(h, TM_HOVER);
-                    if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia) {
+                    if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive) {
                         if st.mode == Mode::Timer {
                             st.tab = TAB_TIMER;
                         }
@@ -7677,7 +8243,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 let _ = KillTimer(h, TM_SAIDA); // voltou: não fecha
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut t);
-                if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia) {
+                if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia | Mode::FlowLive) {
                     SetTimer(h, TM_HOVER, 200, None); // passar o ponteiro abre
                 }
             }
@@ -7813,6 +8379,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             if st.mode == Mode::Ia {
                 return LRESULT(0); // a IA: só a bolinha e o X respondem ao clique
+            }
+            if st.mode == Mode::FlowLive {
+                flow::focus_app();
+                return LRESULT(0);
             }
             if st.mode == Mode::Peek {
                 let click = st.peek.click.take();
@@ -8072,8 +8642,11 @@ pub fn reload() {
         a.m_olhos = indice("ilha_mascote_olhos", &MASC_OLHOS);
         a.m_acess = indice("ilha_mascote_acessorio", &MASC_ACESS);
         a.m_tipo = indice("ilha_mascote_tipo", &MASC_TIPO);
-        // o tamanho da ilha aberta: a de sempre ou o painel do assistente (a janela cresce junto, no place() abaixo)
-        a.grande = shell::setting("ilha_tamanho", "normal") == "grande";
+        // o tamanho da ilha aberta: normal, painel médio (1,0x) ou painel grande (1,35x)
+        let tam = shell::setting("ilha_tamanho", "normal");
+        a.grande = tam == "grande" || tam == "medio";
+        a.panel_z = if tam == "medio" { PANEL_Z_MEDIO } else { PANEL_Z_GRANDE };
+        s().painel_estilo = shell::setting("ilha_painel_estilo", "limpo");
         CAPA_BUSCA.store(shell::setting("ilha_capa_busca", "1") != "0", Ordering::Relaxed);
     }
     if st.foto.is_none() {
@@ -8126,6 +8699,7 @@ pub fn reload() {
             // microfone/câmera, downloads e a área de transferência: só depois de ligar a ilha
             start_privacy();
             std::thread::spawn(downloads_thread);
+            flow::start(st.wnd, WM_IL_FLOW);
             if st.clips.is_empty() {
                 load_clips();
             }
@@ -8455,7 +9029,7 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
             st.m = musica();
             st.open_on = true;
             let a = ia();
-            (a.grande, a.on, a.mascote, a.nome) = (true, true, true, "Jarvis".into());
+            (a.grande, a.panel_z, a.on, a.mascote, a.nome) = (true, PANEL_Z_GRANDE, true, true, "Jarvis".into());
             if modo == "painel" {
                 st.tab = TAB_IA;
                 a.sub = SUB_INICIO;

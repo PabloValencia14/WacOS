@@ -156,7 +156,7 @@
 { L"O visual do painel da Ilha. Troca na hora.", L"アイランドのパネルの見た目。すぐに切り替わります。" },
 { L"Premium", L"プレミアム" },
 { L"Meia-noite", L"ミッドナイト" },
-{ L"Liso, cinza e discreto, como os apps da Apple", L"Apple のアプリのようにフラットで控えめ" },
+{ L"Fundo fosco, contornos precisos e acento lima; sem brilho", L"マットな面、精密な輪郭、ライム色のアクセント。発光なし" },
 { L"Manchas de cor, degradês e o brilho da Siri", L"色のにじみ、グラデーション、Siri の光" },
 { L"Preto puro, só contornos e ícones vazados", L"真っ黒、輪郭だけ、中抜きアイコン" },
 { L"Azul-marinho, ícones redondos e destaque cheio", L"ネイビー、丸いアイコン、塗りつぶしの強調色" },
