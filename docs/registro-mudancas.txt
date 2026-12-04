@@ -2358,3 +2358,24 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
 02/12/2026 - build-64 publicada (Rust, edição única) do 8700bb7: correções das regressões da build-63, atalhos
   personalizáveis, PRs portados; AuthUX 3e254e3 anexado (.tar.gz); notas com a explicação do falso positivo do Defender
   (dist/notas-64.md). Código público do main sincronizado (dba7084). DESFAZER: não apagar a release; publicar outra.
+
+[2026-12-04 05:30] Bugs do #bug-reports do Discord no Rust (1f2f47c, depois do ed39204)
+  - dialogo: com o tipo trocado no painel Salvar do Finder, dispara OnTypeChange antes do OnFileOk (Photoshop "Salvar
+    cópia" em PDF continuava PSD e pedia para substituir o .psd; "Salvar como" com outro tipo voltava a extensão).
+  - central.rs: a Central de Controle abre no monitor do ponteiro quando ele tem barra de menus (abria no principal).
+  - widgets.rs: sem janela da mesa visível os widgets iam para o topo e cobriam os apps; agora ficam no fundo.
+  Lista completa (corrigidos, já corrigidos, precisam de info) na nota discord-bugs-04-12.md das sessões.
+  Instalado no PC (versao.txt build-66 / ed39204+, backup do ajustes em WacOS-backupsjustes-2026-12-04-0527.txt).
+  Não testado na tela. DESFAZER: git revert 1f2f47c (ramo do Rust) e reinstalar.
+
+[2026-12-04 06:40] Bugs do Discord, 2ª rodada (Rust 3b356c9; não instalado: entra na build-67/68)
+  - spotlight.rs: os quatro círculos do Tahoe sumiam no fundo branco (sem peça de vidro com o vidro real); agora são
+    peças de vidro (3mk).
+  - ilha.rs: a ilha grande aberta pelo ponteiro desce para baixo da barra, o ponteiro ficava fora e ela piscava
+    (abre/fecha sem parar); espera com o ponteiro na faixa acima do painel (Ether).
+  - som.rs: volume mudado por fora (AirPods) esconde o aviso de volume do Windows 11 por ~1,2 s (mostafa).
+  - janelas mj5.rs: fechar uma janela do Chrome (o seletor de perfis) não tira mais o gancho das abas das outras.
+  - mesa.rs: sair do papel de parede animado pede 3 leituras sem ele (~6 s) (Alex, Wallpaper Engine).
+  - dialogs.rs: Cancelar como clique no botão; se a original não fecha, WM_CLOSE e depois volta à tela (bipes no Adobe).
+  Compila (cargo check; o erro do icone_clima no menubar.rs é de outra sessão, não commitado). Não testado na tela.
+  DESFAZER: git revert 3b356c9 (ramo do Rust).
