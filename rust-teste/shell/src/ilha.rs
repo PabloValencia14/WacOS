@@ -2891,6 +2891,15 @@ fn ia_pergunta(q: String) {
 fn fonts() -> Fonts {
     s().fonts.clone().unwrap()
 }
+const NOTCH_PANEL_SURFACE: u32 = 0x111417;
+const NOTCH_CONTROL_SELECTED: u32 = 0x252c31;
+const NOTCH_CONTROL_HOVER: u32 = 0x20262b;
+const NOTCH_CONTROL_PRESSED: u32 = 0x303940;
+const NOTCH_TEXT_SECONDARY: u32 = 0xaeb8be;
+
+fn acento_wacos() -> Cor {
+    hexcor(0xb9e957, 1.0)
+}
 unsafe fn text(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, t: &str, tf: &IDWriteTextFormat, r: RectF, c: Cor) {
     if t.is_empty() {
         return;
@@ -6368,21 +6377,35 @@ unsafe fn draw_capture_tools(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         notch_text("Fechar", "Close", "Cerrar"),
     ];
     let mut x = origin;
-    let mut caption = captions[match state.selected { 7 => 3, 8 => 4, _ => 0 }].as_str();
+    let instruction = match (state.selected, state.kind) {
+        (7, _) => notch_text("Selecione o texto", "Select an area with text", "Selecciona un área con texto"),
+        (8, _) => notch_text("Clique em uma cor", "Click a colour", "Haz clic en un color"),
+        (_, 3) => notch_text("Escolha uma tela", "Choose a display", "Elige una pantalla"),
+        (_, 6) => notch_text("Escolha uma janela", "Choose a window", "Elige una ventana"),
+        _ => notch_text("Arraste para recortar", "Drag to select an area", "Arrastra para recortar"),
+    };
+    let mut caption = instruction.as_str();
     for (i, (action, width, icon)) in [(2, 34.0, 0xE722), (5, 34.0, 0xE714), (1, 105.0, 0xE70D),
                                       (7, 34.0, 0xEE6F), (8, 34.0, 0xEF3C), (0, 33.0, 0xE711)].into_iter().enumerate() {
         let r = rf(x, y, x + width, y + 32.0);
         let hover = s().hover_hit == HitId::CaptureTool && s().hover_arg == action;
         if hover { caption = &captions[i]; }
-        if hover || action == state.selected || (action == 1 && state.picker) {
-            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.12)));
+        let selected = action == state.selected || (action == 1 && state.picker);
+        let pressed = s().press_hit == HitId::CaptureTool && s().press_arg == action && hover;
+        let fill = if pressed { Some(NOTCH_CONTROL_PRESSED) }
+            else if selected { Some(NOTCH_CONTROL_SELECTED) }
+            else if hover { Some(NOTCH_CONTROL_HOVER) }
+            else { None };
+        if let Some(fill) = fill {
+            br.SetColor(&tinta(&hexcor(fill, 1.0)));
             dc.FillRoundedRectangle(&comum::rr(r, 7.0, 7.0), br);
         }
+        let ink = if action == state.selected { acento_wacos() } else { WHITE };
         if action == 1 {
             text(dc, br, &captions[i], &f.small, rf(r.left + 8.0, r.top, r.right - 19.0, r.bottom), WHITE);
             glyph(dc, br, icon, &f.icon_s, rf(r.right - 23.0, r.top, r.right - 2.0, r.bottom), WHITE);
         } else {
-            glyph(dc, br, icon, &f.icon_l, r, WHITE);
+            glyph(dc, br, icon, &f.icon_l, r, ink);
         }
         add_hit(HitId::CaptureTool, r, action);
         x += width + 6.0;
@@ -6393,15 +6416,19 @@ unsafe fn draw_capture_tools(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
             let r = rf(origin + 80.0, top, origin + 220.0, top + 24.0);
             let hover = s().hover_hit == HitId::CaptureTool && s().hover_arg == kind;
             if hover || kind == state.kind {
-                br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if hover { 0.13 } else { 0.07 })));
+                br.SetColor(&tinta(&hexcor(if hover { NOTCH_CONTROL_HOVER } else { NOTCH_CONTROL_SELECTED }, 1.0)));
                 dc.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), br);
             }
-            text(dc, br, &label(kind), &f.small, rf(r.left + 10.0, r.top, r.right, r.bottom), WHITE);
+            let chosen = kind == state.kind;
+            text(dc, br, &label(kind), &f.small, rf(r.left + 10.0, r.top, r.right - 24.0, r.bottom), WHITE);
+            if chosen {
+                glyph(dc, br, 0xE73E, &f.icon_s, rf(r.right - 26.0, r.top, r.right, r.bottom), acento_wacos());
+            }
             add_hit(HitId::CaptureTool, r, kind);
         }
     } else {
         text(dc, br, caption, &f.small_c, rf(b.left + 5.0, y + 35.0, b.right - 5.0, b.bottom - 4.0),
-             col(1.0, 1.0, 1.0, 0.65));
+             hexcor(NOTCH_TEXT_SECONDARY, 1.0));
     }
 }
 
@@ -6692,6 +6719,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     let geo = shape(p, st.rt.x.max(0.0), st.rb.x.max(0.0));
     let rad = st.rb.x.max(0.0).min((p.bottom - p.top) / 2.0).min((p.right - p.left) / 2.0);
     let pill = !notch();
+    let wacos_open = st.mode == Mode::CaptureTools;
     let leo_notch = notch() && st.theme == Theme::Leopard;
     if leo_notch && alpha > 0.01 {
         if let Some(g) = &geo {
@@ -6733,6 +6761,9 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     }
     if usa_vidro() {
         fill = col(0.0, 0.0, 0.0, 0.0); // issue #468: o vidro de baixo aparece
+    }
+    if wacos_open {
+        fill = hexcor(NOTCH_PANEL_SURFACE, 1.0);
     }
     // o tema Claro: daqui para baixo, com o painel grande aberto, as cores passam pela tinta clara
     LUZ.store(visual_ilha() == 4 && st.mode == Mode::Open && ia().grande, std::sync::atomic::Ordering::Relaxed);
