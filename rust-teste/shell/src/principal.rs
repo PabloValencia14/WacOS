@@ -342,8 +342,40 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     // a tecla Windows deixada para o Windows (tecla_windows_launchpad=0) não leva junto o Alt+Tab do Mac (o seletor do
     // Windows aparecia e parecia o WacOS falhando)
     let full = FULL_HOOK.load(Ordering::Relaxed);
-    if ours || (!full && !ALT_TAB_SEMPRE.load(Ordering::Relaxed)) {
+    if ours {
         return next();
+    }
+    // A captura do WacOS também funciona quando o usuário deixa a tecla Win com o Windows.
+    if !full {
+        if st.cap_key != 0 && vk == st.cap_key && !down {
+            st.cap_key = 0;
+            return LRESULT(1);
+        }
+        let win = down_now(VK_LWIN) || down_now(VK_RWIN);
+        let shift = down_now(VK_SHIFT);
+        let ctrl = down_now(VK_CONTROL);
+        let alt = down_now(VK_MENU);
+        let print_screen = vk == VK_SNAPSHOT.0 as u32 && !win && !shift && !ctrl;
+        let shortcut = win && shift && matches!(vk, 51..=53 | 83);
+        if down && !alt && (shortcut || print_screen) && CAPTURA_EXE.load(Ordering::Relaxed) {
+            if st.cap_key != vk {
+                st.cap_key = vk;
+                let kind = match vk {
+                    83 if ctrl => 4,
+                    51..=53 => vk - u32::from(b'0'),
+                    _ => 5,
+                };
+                post(WM_APP_CAPTURA, kind as usize, ctrl as isize);
+            }
+            return LRESULT(1);
+        }
+        if down && vk == VK_ESCAPE.0 as u32 && !shift && !ctrl && !alt && ilha::capture_toolbar_active() {
+            post(WM_APP_CAPTURA, 9, 0);
+            return LRESULT(1);
+        }
+        if !ALT_TAB_SEMPRE.load(Ordering::Relaxed) {
+            return next();
+        }
     }
     let is = |v: VIRTUAL_KEY| vk == v.0 as u32;
     let win = full && (is(VK_LWIN) || is(VK_RWIN));
@@ -610,13 +642,16 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         post(WM_APP_CAPTURA, 9, 0);
         return LRESULT(1);
     }
-    if st.win_down && down && shift && !alt && ['3' as u32, '4' as u32, '5' as u32, 'S' as u32].contains(&vk) && CAPTURA_EXE.load(Ordering::Relaxed) {
+    let print_screen = is(VK_SNAPSHOT) && !st.win_down && !shift && !ctrl;
+    if down && !alt && CAPTURA_EXE.load(Ordering::Relaxed) &&
+        (print_screen || (st.win_down && shift && matches!(vk, 51..=53 | 83)))
+    {
         // Win+Shift+3/4/5 e Win+Shift+S: a nossa Captura de Tela; com Ctrl, só área de transferência
         if st.cap_key != vk {
             st.cap_key = vk;
             inject(0xE8, false);
             inject(0xE8, true);
-            let kind = if vk == 'S' as u32 { if ctrl { 4 } else { 5 } } else { vk - '0' as u32 };
+            let kind = match vk { 83 if ctrl => 4, 51..=53 => vk - u32::from(b'0'), _ => 5 };
             post(WM_APP_CAPTURA, kind as usize, ctrl as isize);
         }
         return LRESULT(1);
@@ -2230,7 +2265,7 @@ pub fn rodar(args: &[String]) -> i32 {
             ensure_screenshot();
         }
         VOLUME_KEYS.store(shell::setting("volume_mac", "1") == "1", Ordering::Relaxed);
-        ensure_key_thread(FULL_HOOK.load(Ordering::Relaxed) || VOLUME_KEYS.load(Ordering::Relaxed) || SWAP_LEFT_MODS.load(Ordering::Relaxed) || MAC_SPACE_KEYS.load(Ordering::Relaxed) || (!so_dock && shell::setting("bloqueio", "1") != "0"));
+        ensure_key_thread(CAPTURA_EXE.load(Ordering::Relaxed) || FULL_HOOK.load(Ordering::Relaxed) || VOLUME_KEYS.load(Ordering::Relaxed) || SWAP_LEFT_MODS.load(Ordering::Relaxed) || MAC_SPACE_KEYS.load(Ordering::Relaxed) || (!so_dock && shell::setting("bloqueio", "1") != "0"));
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_win_event), 0, 0, WINEVENT_OUTOFCONTEXT);
         jogo::gancho_posicao(on_win_event, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         SetTimer(g_msg, 1, 1000, None);
