@@ -93,6 +93,7 @@ const TM_SAIDA: usize = 143;
 const TM_CONT: usize = 145;
 /// a escuta do nome conferida a cada 5 s: com a IA parada e o nome ligado, se a escuta morreu, liga de novo (issue #561)
 const TM_PALAVRA: usize = 146;
+const TM_CAPTURE_TOOLS: usize = 148;
 /// a pessoa falou por cima da resposta (voz::vigia_interrupcao): a Ilha já se calou e a gravação segue
 const WM_IL_INTERROMPE: u32 = WM_APP + 31;
 static SEM_OUVIR: AtomicBool = AtomicBool::new(false);
@@ -171,6 +172,7 @@ enum Mode {
     Peek,
     Open,
     Ia,
+    CaptureTools,
 }
 const TAB_HOME: usize = 0;
 const TAB_TIMER: usize = 1;
@@ -278,6 +280,7 @@ struct Media {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HitId {
+    CaptureTool,
     None,
     Tab,
     Gear,
@@ -1586,8 +1589,107 @@ fn top_off() -> f32 {
     }
 }
 const K_TOPO: u64 = 0xA100_0000_0000_0040;
+struct CaptureTools {
+    clip: bool,
+    kind: i32,
+    selected: i32,
+    picker: bool,
+}
+
+static CAPTURE_TOOLS: Global<CaptureTools> = Global::new(CaptureTools { clip: false, kind: 4, selected: 2, picker: false });
+static CAPTURE_TOOLS_OPEN: AtomicBool = AtomicBool::new(false);
+// Prazo mínimo para o seletor nativo assumir o foco ou a captura congelar a tela.
+static CAPTURE_PAUSE: Global<(u64, bool)> = Global::new((0, false));
+
+pub(crate) fn capture_toolbar_active() -> bool {
+    CAPTURE_TOOLS_OPEN.load(Ordering::Relaxed)
+}
+
+pub(crate) fn capture_toolbar(clip: bool) -> bool {
+    let st = s();
+    if st.wnd.is_invalid() || !st.on || st.full || !notch() || CAPTURE_PAUSE.get().0 != 0 {
+        return false;
+    }
+    if CAPTURE_TOOLS_OPEN.swap(true, Ordering::Relaxed) {
+        close_capture_toolbar();
+        return true;
+    }
+    *CAPTURE_TOOLS.get() = CaptureTools { clip, kind: 4, selected: 2, picker: false };
+    st.open_on = false;
+    st.peek_on = false;
+    pause_capture_toolbar(6000, false);
+    crate::principal::screenshot(10, clip);
+    true
+}
+
+fn pause_capture_toolbar(ms: u64, video: bool) {
+    unsafe {
+        *CAPTURE_PAUSE.get() = (GetTickCount64() + ms, video);
+        update();
+        let _ = ShowWindow(s().wnd, SW_HIDE);
+        vidro_segue();
+        let _ = comum::windows::Win32::Graphics::Dwm::DwmFlush();
+        SetTimer(s().wnd, TM_CAPTURE_TOOLS, 200, None);
+    }
+}
+
+pub(crate) fn capture_overlay_changed(ready: bool) {
+    if !capture_toolbar_active() {
+        if ready {
+            crate::principal::screenshot(12, false);
+        } else if CAPTURE_PAUSE.get().1 {
+            crate::principal::windows_recording_overlay();
+        }
+        return;
+    }
+    CAPTURE_TOOLS_OPEN.store(ready, Ordering::Relaxed);
+    *CAPTURE_PAUSE.get() = (0, false);
+    unsafe {
+        let w = s().wnd;
+        let _ = KillTimer(w, TM_CAPTURE_TOOLS);
+        update();
+        if ready && s().mode == Mode::CaptureTools {
+            let _ = SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+}
+
+pub(crate) fn close_capture_toolbar() {
+    if capture_toolbar_active() {
+        crate::principal::screenshot(12, false);
+        capture_overlay_changed(false);
+    }
+}
+
+fn capture_tool_click(action: i32) {
+    let tools = CAPTURE_TOOLS.get();
+    match action {
+        0 => close_capture_toolbar(),
+        1 => { tools.picker = !tools.picker; update(); paint(); }
+        2 | 3 | 4 | 6 | 7 | 8 => {
+            if matches!(action, 3 | 4 | 6) { tools.kind = action; }
+            tools.picker = false;
+            tools.selected = if action == 7 || action == 8 { action } else { 2 };
+            crate::principal::screenshot(if action == 2 { tools.kind } else { action }, tools.clip);
+            update();
+            paint();
+        }
+        5 => {
+            CAPTURE_TOOLS_OPEN.store(false, Ordering::Relaxed);
+            pause_capture_toolbar(2400, true);
+            crate::principal::screenshot(12, false);
+        }
+        _ => {}
+    }
+}
 fn want() -> Mode {
     let st = s();
+    if CAPTURE_PAUSE.get().0 != 0 {
+        return Mode::Hidden;
+    }
+    if capture_toolbar_active() && st.on && !st.full && notch() {
+        return Mode::CaptureTools;
+    }
     if ia().fase != IaFase::Nada && !st.full && !(ia().no_painel && st.open_on && st.on) {
         return Mode::Ia; // a IA aparece mesmo com a ilha desligada (só enquanto conversa)
     }
@@ -1630,6 +1732,10 @@ fn ia_corpo() -> f32 {
 fn size_of(m: Mode) -> Size {
     let st = s();
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
+    if m == Mode::CaptureTools {
+        let extra = if CAPTURE_TOOLS.get().picker { 84.0 } else { 0.0 };
+        return sz(352.0, st.bar_pt + 42.0 + extra, 10.0, 20.0);
+    }
     if m == Mode::Open && ia().grande {
         // o painel do assistente
         return if !notch() {
@@ -1660,7 +1766,7 @@ fn size_of(m: Mode) -> Size {
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
                 Mode::Open => sz(OPEN_W, h + BODY_H + letra_h(), 0.0, 10.0),
-                Mode::Hidden | Mode::Ia => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
+                Mode::Hidden | Mode::Ia | Mode::CaptureTools => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
             };
         }
         return match m {
@@ -1669,7 +1775,7 @@ fn size_of(m: Mode) -> Size {
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
             Mode::Open => sz(OPEN_W + 38.0, h + BODY_H + letra_h(), 19.0, 24.0), // com as orelhas (19 em cima, 24 embaixo)
-            Mode::Hidden | Mode::Ia => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
+            Mode::Hidden | Mode::Ia | Mode::CaptureTools => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
         };
     }
     match m {
@@ -1687,7 +1793,7 @@ fn size_of(m: Mode) -> Size {
             };
             sz(OPEN_W, 28.0 + BODY_H + letra_h(), r, r)
         }
-        Mode::Hidden | Mode::Ia => sz(90.0, 14.0, 7.0, 7.0),
+        Mode::Hidden | Mode::Ia | Mode::CaptureTools => sz(90.0, 14.0, 7.0, 7.0),
     }
 }
 fn update_timers() {
@@ -6243,6 +6349,62 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
     let d = rf(0.0, 0.0, (b.right - b.left) / PANEL_Z, (b.bottom - top0) / PANEL_Z);
     escalado(dc, PANEL_Z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
 }
+unsafe fn draw_capture_tools(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let state = CAPTURE_TOOLS.get();
+    let f = fonts();
+    let origin = (b.left + b.right - 304.0) / 2.0;
+    let y = b.top + 10.0;
+    let label = |kind| match kind {
+        3 => notch_text("Tela inteira", "Full screen", "Pantalla completa"),
+        6 => notch_text("Janela", "Window", "Ventana"),
+        _ => notch_text("Retângulo", "Rectangle", "Rectángulo"),
+    };
+    let captions = [
+        notch_text("Capturar imagem", "Take screenshot", "Capturar imagen"),
+        notch_text("Gravar com o Windows", "Record with Windows", "Grabar con Windows"),
+        label(state.kind),
+        notch_text("Copiar texto da tela", "Copy text from screen", "Copiar texto de la pantalla"),
+        notch_text("Copiar cor em HEX", "Copy color as HEX", "Copiar color en HEX"),
+        notch_text("Fechar", "Close", "Cerrar"),
+    ];
+    let mut x = origin;
+    let mut caption = captions[match state.selected { 7 => 3, 8 => 4, _ => 0 }].as_str();
+    for (i, (action, width, icon)) in [(2, 34.0, 0xE722), (5, 34.0, 0xE714), (1, 105.0, 0xE70D),
+                                      (7, 34.0, 0xEE6F), (8, 34.0, 0xEF3C), (0, 33.0, 0xE711)].into_iter().enumerate() {
+        let r = rf(x, y, x + width, y + 32.0);
+        let hover = s().hover_hit == HitId::CaptureTool && s().hover_arg == action;
+        if hover { caption = &captions[i]; }
+        if hover || action == state.selected || (action == 1 && state.picker) {
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.12)));
+            dc.FillRoundedRectangle(&comum::rr(r, 7.0, 7.0), br);
+        }
+        if action == 1 {
+            text(dc, br, &captions[i], &f.small, rf(r.left + 8.0, r.top, r.right - 19.0, r.bottom), WHITE);
+            glyph(dc, br, icon, &f.icon_s, rf(r.right - 23.0, r.top, r.right - 2.0, r.bottom), WHITE);
+        } else {
+            glyph(dc, br, icon, &f.icon_l, r, WHITE);
+        }
+        add_hit(HitId::CaptureTool, r, action);
+        x += width + 6.0;
+    }
+    if state.picker {
+        for (row, kind) in [4, 6, 3].into_iter().enumerate() {
+            let top = y + 38.0 + row as f32 * 25.0;
+            let r = rf(origin + 80.0, top, origin + 220.0, top + 24.0);
+            let hover = s().hover_hit == HitId::CaptureTool && s().hover_arg == kind;
+            if hover || kind == state.kind {
+                br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if hover { 0.13 } else { 0.07 })));
+                dc.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), br);
+            }
+            text(dc, br, &label(kind), &f.small, rf(r.left + 10.0, r.top, r.right, r.bottom), WHITE);
+            add_hit(HitId::CaptureTool, r, kind);
+        }
+    } else {
+        text(dc, br, caption, &f.small_c, rf(b.left + 5.0, y + 35.0, b.right - 5.0, b.bottom - 4.0),
+             col(1.0, 1.0, 1.0, 0.65));
+    }
+}
+
 unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mode, t: f64) {
     let st = s();
     let f = fonts();
@@ -6256,6 +6418,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
     let wing_r = b.right - if notch() { 8.0 } else { 7.0 } - if st.priv_ != 0 { 18.0 } else { 0.0 };
     let closed_box = rf(b.left, b.top, b.right - if notch() { 2.0 } else { 0.0 }, b.top + closed_h);
     match m {
+        Mode::CaptureTools => draw_capture_tools(dc, br, b),
         Mode::Idle => {
             if ia().mascote {
                 // o mascote no canto esquerdo (cenas: TM_PISCA); depois de 10 min sem mexer no PC, dorme
@@ -6765,6 +6928,10 @@ fn set_tab(t: usize) {
     update_timers();
 }
 fn click_hit(h: Hit, p: Ponto) {
+    if h.id == HitId::CaptureTool {
+        capture_tool_click(h.arg);
+        return;
+    }
     let st = s();
     // a lista de IA/modelo aberta fecha com qualquer outro clique
     if !matches!(h.id, HitId::IaProvPill | HitId::IaModPill | HitId::IaMenu) {
@@ -6778,6 +6945,7 @@ fn click_hit(h: Hit, p: Ponto) {
         escrita_fim();
     }
     match h.id {
+        HitId::CaptureTool => {},
         HitId::IaProvPill | HitId::IaModPill | HitId::IaMenu => px_ia_clique(h.id, h.arg),
         HitId::VzLingua | HitId::VzLinguaItem | HitId::VzSo | HitId::VzImporta | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::VzBusca | HitId::VzLimpa => vz_clique(h.id, h.arg),
         HitId::ChatOuvir => px_ouvir(h.arg),
@@ -7029,6 +7197,21 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER if wp.0 == TM_CAPTURE_TOOLS => {
+            let (until, video) = *CAPTURE_PAUSE.get();
+            if GetTickCount64() >= until {
+                let mut pid = 0;
+                GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+                let exe = if video && pid != 0 { apps::exe_of_pid(pid) } else { String::new() };
+                if !["snippingtool.exe", "screenclippinghost.exe"].iter().any(|name| exe.to_ascii_lowercase().ends_with(name)) {
+                    if capture_toolbar_active() { close_capture_toolbar(); }
+                    let _ = KillTimer(h, TM_CAPTURE_TOOLS);
+                    *CAPTURE_PAUSE.get() = (0, false);
+                    update();
+                }
+            }
+            return LRESULT(0);
+        }
         WM_IL_PCINFO | WM_IL_CC => {
             // chegaram a GPU e os discos, ou o estado da Central de Controle (ilha_painel.rs)
             if st.shown && st.mode == Mode::Open && !st.running {
@@ -7677,7 +7860,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 let _ = KillTimer(h, TM_SAIDA); // voltou: não fecha
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut t);
-                if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia) {
+                if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia | Mode::CaptureTools) {
                     SetTimer(h, TM_HOVER, 200, None); // passar o ponteiro abre
                 }
             }
@@ -7766,7 +7949,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_LBUTTONDOWN => {
             DE_PASSAGEM.store(false, Ordering::Relaxed); // clicou dentro: agora fica aberta como aberta de propósito
-            let ht = if matches!(st.mode, Mode::Open | Mode::Ia) { hit_at(lp(l)) } else { None };
+            let ht = if matches!(st.mode, Mode::Open | Mode::Ia | Mode::CaptureTools) { hit_at(lp(l)) } else { None };
             st.press_hit = ht.map(|x| x.id).unwrap_or(HitId::None);
             st.press_arg = ht.map(|x| x.arg).unwrap_or(-1);
             st.press_pt = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
@@ -7813,6 +7996,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             if st.mode == Mode::Ia {
                 return LRESULT(0); // a IA: só a bolinha e o X respondem ao clique
+            }
+            if st.mode == Mode::CaptureTools {
+                return LRESULT(0);
             }
             if st.mode == Mode::Peek {
                 let click = st.peek.click.take();
@@ -8182,7 +8368,7 @@ fn full_on_primary() -> bool {
         let mut h = GetTopWindow(None).unwrap_or_default();
         while !h.0.is_null() {
             let next = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
-            let skip = !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || shell::nossa(h);
+            let skip = !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || shell::nossa(h) || shell::class_name(h) == "SequoiaCapturaTela";
             if !skip {
                 let mut cloaked = 0u32;
                 let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);

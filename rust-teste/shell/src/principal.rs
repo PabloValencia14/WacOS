@@ -236,6 +236,17 @@ fn inject(vk: u32, up: bool) {
     i.Anonymous.ki = KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), dwFlags: KEYBD_EVENT_FLAGS((if up { KEYEVENTF_KEYUP.0 } else { 0 }) | if ext { KEYEVENTF_EXTENDEDKEY.0 } else { 0 }), dwExtraInfo: KEY_MARK, ..Default::default() };
     unsafe { SendInput(&[i], std::mem::size_of::<INPUT>() as i32) };
 }
+pub(crate) fn windows_recording_overlay() {
+    let win = VK_LWIN.0 as u32;
+    let shift = VK_LSHIFT.0 as u32;
+    for key in [win, shift, u32::from(b'R')] {
+        inject(key, false);
+    }
+    for key in [u32::from(b'R'), shift, win] {
+        inject(key, true);
+    }
+}
+
 fn down_now(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(vk.0 as i32) < 0 }
 }
@@ -595,13 +606,17 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         st.cap_key = 0; // fim do atalho da Captura de Tela: a tecla solta também é nossa
         return LRESULT(1);
     }
+    if down && is(VK_ESCAPE) && !shift && !ctrl && !alt && ilha::capture_toolbar_active() {
+        post(WM_APP_CAPTURA, 9, 0);
+        return LRESULT(1);
+    }
     if st.win_down && down && shift && !alt && ['3' as u32, '4' as u32, '5' as u32, 'S' as u32].contains(&vk) && CAPTURA_EXE.load(Ordering::Relaxed) {
         // Win+Shift+3/4/5 e Win+Shift+S: a nossa Captura de Tela; com Ctrl, só área de transferência
         if st.cap_key != vk {
             st.cap_key = vk;
             inject(0xE8, false);
             inject(0xE8, true);
-            let kind = if vk == 'S' as u32 { 4 } else { vk - '0' as u32 };
+            let kind = if vk == 'S' as u32 { if ctrl { 4 } else { 5 } } else { vk - '0' as u32 };
             post(WM_APP_CAPTURA, kind as usize, ctrl as isize);
         }
         return LRESULT(1);
@@ -1220,7 +1235,10 @@ fn ensure_screenshot() {
     });
 }
 /// 3 tela inteira, 4 região/janela, 5 barra de ferramentas; clip = Ctrl seguro
-fn screenshot(kind: i32, clip: bool) {
+pub(crate) fn screenshot(kind: i32, clip: bool) {
+    if kind == 5 && ilha::capture_toolbar(clip) {
+        return;
+    }
     unsafe {
         let m = RegisterWindowMessageW(w!("SequoiaCaptura"));
         if let Ok(w_) = FindWindowW(w!("SequoiaCapturaMsg"), None) {
@@ -1662,6 +1680,10 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         backdrop::capture_visible(w_.0 != 0);
         return LRESULT(1);
     }
+    if m == reg_msg("ShellCapturaNotch") {
+        ilha::capture_overlay_changed(w_.0 != 0);
+        return LRESULT(0);
+    }
     if m == reg_msg("ShellCapturaFeita") {
         ilha::captura(w_.0 != 0);
         return LRESULT(0);
@@ -2020,7 +2042,11 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_APP_CAPTURA => {
-            screenshot(w_.0 as i32, l.0 != 0);
+            if w_.0 == 9 {
+                ilha::close_capture_toolbar();
+            } else {
+                screenshot(w_.0 as i32, l.0 != 0);
+            }
             return LRESULT(0);
         }
         WM_APP_VOLUME => {
