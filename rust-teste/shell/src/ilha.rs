@@ -1788,6 +1788,18 @@ pub(crate) fn capture_toolbar_active() -> bool {
     CAPTURE_TOOLS_OPEN.load(Ordering::Relaxed)
 }
 
+pub(crate) fn can_redirect_native_snip() -> bool {
+    let st = s();
+    st.on && notch() && !st.wnd.is_invalid() && !CAPTURE_PAUSE.get().1 && !crate::bloqueio::active()
+}
+
+pub(crate) fn recover_capture_toolbar() {
+    if can_redirect_native_snip() {
+        apply_full(full_on_primary());
+        capture_toolbar(false);
+    }
+}
+
 pub(crate) fn capture_toolbar(clip: bool) -> bool {
     let st = s();
     if st.wnd.is_invalid() || !st.on || st.full || !notch() || CAPTURE_PAUSE.get().0 != 0 {
@@ -1808,7 +1820,9 @@ pub(crate) fn capture_toolbar(clip: bool) -> bool {
 fn pause_capture_toolbar(ms: u64, video: bool) {
     unsafe {
         *CAPTURE_PAUSE.get() = (GetTickCount64() + ms, video);
-        update();
+        if video {
+            update();
+        }
         let _ = ShowWindow(s().wnd, SW_HIDE);
         vidro_segue();
         let _ = comum::windows::Win32::Graphics::Dwm::DwmFlush();
@@ -1831,8 +1845,11 @@ pub(crate) fn capture_overlay_changed(ready: bool) {
         let w = s().wnd;
         let _ = KillTimer(w, TM_CAPTURE_TOOLS);
         update();
-        if ready && s().mode == Mode::CaptureTools {
+        if s().mode != Mode::Hidden {
             let _ = SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        if ready {
+            SetTimer(w, TM_CAPTURE_TOOLS, 120, None);
         }
     }
 }
@@ -1868,8 +1885,9 @@ fn capture_tool_click(action: i32) {
 
 fn want() -> Mode {
     let st = s();
-    if CAPTURE_PAUSE.get().0 != 0 {
-        return Mode::Hidden;
+    let (pause, video) = *CAPTURE_PAUSE.get();
+    if pause != 0 {
+        return if video { Mode::Hidden } else { st.mode };
     }
     if capture_toolbar_active() && st.on && !st.full && notch() {
         return Mode::CaptureTools;
@@ -2242,8 +2260,8 @@ fn update() {
     }
     let now = anim::now();
     if m != st.mode {
-        let big = matches!(m, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt);
-        let was_big = matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt);
+        let big = matches!(m, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt | Mode::CaptureTools);
+        let was_big = matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt | Mode::CaptureTools);
         st.spring_kind = if big {
             1
         } else if was_big {
@@ -9371,6 +9389,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER if wp.0 == TM_CAPTURE_TOOLS => {
             let (until, video) = *CAPTURE_PAUSE.get();
+            if until == 0 && capture_toolbar_active() && st.mode == Mode::CaptureTools {
+                let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                return LRESULT(0);
+            }
             if GetTickCount64() >= until {
                 let mut pid = 0;
                 GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));

@@ -47,6 +47,9 @@ const WM_APP_SWITCH_END: u32 = WM_APP + 38;
 const WM_APP_LOCK: u32 = WM_APP + 39;
 const WM_APP_WINKEY: u32 = WM_APP + 40;
 const WM_APP_CAPTURA: u32 = WM_APP + 41;
+const TIMER_NATIVE_SNIP: usize = 0x534E;
+static NATIVE_SNIP: AtomicIsize = AtomicIsize::new(0);
+static NATIVE_SNIP_AT: AtomicU32 = AtomicU32::new(0);
 const WM_APP_VOLUME: u32 = WM_APP + 42;
 const WM_APP_MACKEY: u32 = WM_APP + 43;
 const WM_APP_EXPOSE: u32 = WM_APP + 44;
@@ -1411,6 +1414,7 @@ fn check_fullscreen() {
     static VISTO: AtomicIsize = AtomicIsize::new(0);
     unsafe {
         let mut fg = GetForegroundWindow();
+        if redirect_native_snip(fg) { return; }
         let locked = bloqueio::active();
         let mut fs = !locked && is_fullscreen(fg);
         let fsj = HWND(FS_JANELA.load(Ordering::Relaxed) as *mut _);
@@ -1438,6 +1442,39 @@ fn check_fullscreen() {
         ilha::set_fullscreen(locked);
     }
 }
+unsafe fn redirect_native_snip(h: HWND) -> bool {
+    if !CAPTURA_EXE.load(Ordering::Relaxed) || !ilha::can_redirect_native_snip() ||
+        h.is_invalid() || shell::class_name(h) != "XamlWindow" || !IsWindowVisible(h).as_bool()
+    {
+        return false;
+    }
+    let mut bounds = RECT::default();
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if GetWindowRect(h, &mut bounds).is_err() ||
+        !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+    {
+        return false;
+    }
+    let screen = info.rcMonitor;
+    if bounds.left > screen.left || bounds.top > screen.top || bounds.right < screen.right || bounds.bottom < screen.bottom {
+        return false;
+    }
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    let exe = apps::exe_of_pid(pid);
+    if !exe.rsplit('\\').next().is_some_and(|name| name.eq_ignore_ascii_case("SnippingTool.exe") || name.eq_ignore_ascii_case("ScreenClippingHost.exe")) {
+        return false;
+    }
+    let window = h.0 as isize;
+    if NATIVE_SNIP.load(Ordering::Relaxed) != window && PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() {
+        NATIVE_SNIP.store(window, Ordering::Relaxed);
+        NATIVE_SNIP_AT.store(GetTickCount(), Ordering::Relaxed);
+        SetTimer(msg(), TIMER_NATIVE_SNIP, 80, None);
+        log!("Captura de Tela: substituindo sobreposição do Windows");
+    }
+    NATIVE_SNIP.load(Ordering::Relaxed) == window
+}
+
 unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
     // maximizada por cima da barra/do Dock (issue #24)
     if ev == EVENT_OBJECT_LOCATIONCHANGE && obj == OBJID_WINDOW.0 && !h.0.is_null() && GetAncestor(h, GA_ROOT) == h {
@@ -1951,6 +1988,18 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         return LRESULT(0);
     }
     match m {
+        WM_TIMER if w_.0 == TIMER_NATIVE_SNIP => {
+            let native = HWND(NATIVE_SNIP.load(Ordering::Relaxed) as *mut _);
+            let gone = !IsWindowVisible(native).as_bool();
+            if gone || GetTickCount().wrapping_sub(NATIVE_SNIP_AT.load(Ordering::Relaxed)) > 1500 {
+                let _ = KillTimer(h, TIMER_NATIVE_SNIP);
+                NATIVE_SNIP.store(0, Ordering::Relaxed);
+                if gone && !ilha::capture_toolbar_active() {
+                    ilha::recover_capture_toolbar();
+                }
+            }
+            return LRESULT(0);
+        }
         WM_TIMER => {
             match w_.0 {
                 7 => {
