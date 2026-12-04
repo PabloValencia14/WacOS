@@ -45,6 +45,9 @@ use crate::som;
 use crate::mesa;
 use crate::{anim, apps, central, liquid, log, menubar, shell, tray, ui};
 
+#[path = "simpmusic.rs"]
+mod simpmusic;
+
 const WM_IL_FRAME: u32 = WM_APP + 1;
 const WM_IL_MEDIA: u32 = WM_APP + 2;
 const WM_IL_CAPS: u32 = WM_APP + 3;
@@ -198,18 +201,29 @@ enum Theme {
 // medidas em pt
 const WMAX0: f32 = 470.0;
 const HMAX0: f32 = 210.0;
-/// o painel do assistente (a ilha aberta "grande", do tamanho do app do vídeo): desenhado em 660 x 400 pt e ampliado 1,35x
-const PANEL_Z: f32 = 1.35;
+/// o painel do assistente (a ilha aberta "médio" em 1,0x ou "grande" em 1,35x, sobre a base 660 x 400 pt)
+const PANEL_Z_MEDIO: f32 = 1.0;
+const PANEL_Z_GRANDE: f32 = 1.35;
 const PANEL_W0: f32 = 660.0;
 const PANEL_H0: f32 = 400.0;
-const PANEL_W: f32 = PANEL_W0 * PANEL_Z;
-const PANEL_H: f32 = PANEL_H0 * PANEL_Z + 6.0;
-/// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; com a ilha grande (ilha_tamanho), cresce para o painel
+fn panel_z() -> f32 {
+    if ia().panel_z > 0.0 { ia().panel_z } else { PANEL_Z_GRANDE }
+}
+fn panel_h_scale() -> f32 {
+    if (panel_z() - PANEL_Z_MEDIO).abs() < 0.01 { 0.75 } else { 1.0 }
+}
+fn panel_w() -> f32 {
+    PANEL_W0 * panel_z()
+}
+fn panel_h() -> f32 {
+    PANEL_H0 * panel_z() * panel_h_scale() + 6.0
+}
+/// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; com a ilha média/grande (ilha_tamanho), cresce para o painel
 fn wmax() -> f32 {
-    if ia().grande { WMAX0.max(PANEL_W + 38.0 + 40.0) } else { WMAX0 }
+    if ia().grande { WMAX0.max(panel_w() + 38.0 + 40.0) } else { WMAX0 }
 }
 fn hmax() -> f32 {
-    if ia().grande { HMAX0.max(s().bar_pt + 40.0 + PANEL_H + 30.0) } else { HMAX0 }
+    if ia().grande { HMAX0.max(s().bar_pt + 40.0 + panel_h() + 30.0) } else { HMAX0 }
 }
 const PILL_H: f32 = 22.0;
 const OPEN_W: f32 = 300.0;
@@ -252,6 +266,7 @@ struct Peek {
     title: String,
     sub: String,
     glyph: u16,
+    sym: &'static str,
     color: Cor,
     click: Option<Box<dyn Fn()>>,
     /// o "olá" escrito à mão de quando o PC liga (issue #8)
@@ -366,6 +381,7 @@ enum HitId {
     CcBrilho,
     CcVolume,
     CcMudo,
+    SimpItem,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -1630,15 +1646,17 @@ fn ia_corpo() -> f32 {
 fn size_of(m: Mode) -> Size {
     let st = s();
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
+    let t3w = 0.0f32;
     if m == Mode::Open && ia().grande {
         // o painel do assistente
+        let (pw, ph) = (panel_w(), panel_h());
         return if !notch() {
             let r = if liquid::golden() { 30.0 } else if liquid::leopard() { 12.0 } else { 24.0 };
-            sz(PANEL_W, 28.0 + PANEL_H, r, r)
+            sz(pw, 28.0 + ph, r, r)
         } else if liquid::leopard() {
-            sz(PANEL_W, st.bar_pt + PANEL_H, 0.0, 10.0)
+            sz(pw, st.bar_pt + ph, 0.0, 10.0)
         } else {
-            sz(PANEL_W + 38.0, st.bar_pt + PANEL_H, 19.0, 24.0)
+            sz(pw + 38.0, st.bar_pt + ph, 19.0, 24.0)
         };
     }
     if m == Mode::Ia {
@@ -1655,8 +1673,8 @@ fn size_of(m: Mode) -> Size {
         if liquid::leopard() {
             // o HUD do 10.5 pendurado reto da barra, cantos de painel 6/10
             return match m {
-                Mode::Idle => sz(NOTCH_W + pv, h, 0.0, 6.0),
-                Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 0.0, 6.0),
+                Mode::Idle => sz(NOTCH_W + pv + t3w, h, 0.0, 6.0),
+                Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 0.0, 6.0),
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
                 Mode::Open => sz(OPEN_W, h + BODY_H + letra_h(), 0.0, 10.0),
@@ -1664,8 +1682,8 @@ fn size_of(m: Mode) -> Size {
             };
         }
         return match m {
-            Mode::Idle => sz(NOTCH_W + pv, h, 6.0, 9.0),
-            Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 6.0, 9.0),
+            Mode::Idle => sz(NOTCH_W + pv + t3w, h, 6.0, 9.0),
+            Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 6.0, 9.0),
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
             Mode::Open => sz(OPEN_W + 38.0, h + BODY_H + letra_h(), 19.0, 24.0), // com as orelhas (19 em cima, 24 embaixo)
@@ -1673,8 +1691,8 @@ fn size_of(m: Mode) -> Size {
         };
     }
     match m {
-        Mode::Idle => sz(112.0 + pv, PILL_H, 11.0, 11.0),
-        Mode::Media | Mode::Timer => sz(150.0 + pv, PILL_H, 11.0, 11.0),
+        Mode::Idle => sz(112.0 + pv + t3w, PILL_H, 11.0, 11.0),
+        Mode::Media | Mode::Timer => sz(150.0 + pv + t3w, PILL_H, 11.0, 11.0),
         Mode::Hud => sz(176.0, PILL_H, 11.0, 11.0),
         Mode::Peek => sz(320.0, 54.0, 20.0, 20.0),
         Mode::Open => {
@@ -1995,8 +2013,9 @@ struct Ia {
     linhas: usize,
     /// o humor extra da resposta (rindo de uma piada, carinho com um obrigado, bravo com xingamento)
     emocao: Option<Humor>,
-    /// ilha_tamanho=grande: a ilha aberta vira o painel do assistente
+    /// ilha_tamanho=medio/grande: a ilha aberta vira o painel do assistente
     grande: bool,
+    panel_z: f32,
     /// a conversa começou no painel (escrevendo ou no microfone dele): fica nele, sem a barra da IA
     no_painel: bool,
     /// o campo de escrever do painel tem o teclado
@@ -5018,7 +5037,12 @@ fn sessoes_do_app(aumid: &str, mut f: impl FnMut(&ISimpleAudioVolume, &str)) -> 
                     let _ = CloseHandle(ph);
                 }
             }
-            if nome.chars().count() >= 3 && alvo.contains(&nome.to_lowercase()) {
+            let pkg_match = c2.GetSessionIdentifier().ok().map(|sid| {
+                let s_low = sid.to_string().unwrap_or_default().to_lowercase();
+                let pkg = alvo.split('!').next().unwrap_or(&alvo);
+                !pkg.is_empty() && s_low.contains(pkg)
+            }).unwrap_or(false);
+            if (nome.chars().count() >= 3 && alvo.contains(&nome.to_lowercase())) || pkg_match {
                 if let Ok(sv) = c.cast::<ISimpleAudioVolume>() {
                     f(&sv, &nome);
                     achou += 1;
@@ -5140,7 +5164,7 @@ fn app_vol_do_ponto(p: Ponto) {
 // ---- o visual premium do painel (aprovado pelo usuário em 01/12/2026, artboards "Início" e "Música"): ícones em
 // quadradinhos com degradê, manchas de cor no fundo, o campo com a borda da Siri, cartões e a música tingida pela capa
 /// as cores dos quadradinhos de cada seção (de cima para baixo), na ordem de SECOES
-const SECAO_COR: [(u32, u32); 18] = [
+const SECAO_COR: [(u32, u32); 19] = [
     (0xff9f5a, 0xff6a3d),
     (0x5aa9ff, 0x2f6bff),
     (0xff7ab8, 0xe0438f),
@@ -5159,6 +5183,7 @@ const SECAO_COR: [(u32, u32); 18] = [
     (0xb18cff, 0x7a4dff),
     (0x5aa9ff, 0x2f6bff),
     (0x8e8e9a, 0x5b5b66),
+    (0x38bdf8, 0x2563eb),
 ];
 const fn hexcor(h: u32, a: f32) -> Cor {
     col(((h >> 16) & 255) as f32 / 255.0, ((h >> 8) & 255) as f32 / 255.0, (h & 255) as f32 / 255.0, a)
@@ -5379,8 +5404,9 @@ unsafe fn draw_visualizer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r:
 fn nome_do_app_tocando() -> String {
     // os conhecidos pelo nome de sempre (o AUMID do Chrome é "Chrome.UserData.Profile1", o do Edge "MSEdge"...)
     let aumid = s().m.aumid.to_lowercase();
-    const CONHECIDOS: [(&str, &str); 12] = [
+    const CONHECIDOS: [(&str, &str); 13] = [
         ("spotify", "Spotify"),
+        ("simpmusic", "SimpMusic"),
         ("msedge", "Edge"),
         ("chrome", "Chrome"),
         ("firefox", "Firefox"),
@@ -5413,23 +5439,43 @@ fn nome_do_app_tocando() -> String {
 // ---- a Música do painel: a capa grande com uma sombra colorida e borrada, a etiqueta "TOCANDO NO ...", o título em
 // extra-negrito, a linha do tempo com a bolinha brilhante, o play num círculo branco grande com sombra colorida, o volume
 // do próprio app à direita e o visualizador embaixo
+fn simpmusic_aumid() -> Option<&'static str> {
+    static SM: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SM.get_or_init(|| {
+        if let Some(a) = apps::list().iter().find(|a| a.id.to_lowercase().contains("simpmusic") || a.name.eq_ignore_ascii_case("SimpMusic")) {
+            let raw = a.id.strip_prefix("aumid:").unwrap_or(&a.id);
+            return Some(raw.to_string());
+        }
+        if let Ok(loc) = std::env::var("LOCALAPPDATA") {
+            let pkg = std::path::PathBuf::from(loc).join("Packages").join("Simpmusic_ejp2bhxmz1qq6");
+            if pkg.exists() {
+                return Some("Simpmusic_ejp2bhxmz1qq6!Simpmusic".to_string());
+            }
+        }
+        None
+    })
+    .as_deref()
+}
 unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
     let st = s();
     let f = fonts();
     let (l, r, tp) = (ca.left, ca.right, ca.top);
+    let ch = ca.bottom - ca.top;
+    let compact_h = ch < 300.0;
     let has = st.m.has;
     let tc = cor_da_capa_suave();
     let claro = clarear(tc, 0.7);
     // a capa e a sombra colorida embaixo dela
-    let art = rf(l, tp + 4.0, l + 148.0, tp + 152.0);
+    let art_sz = if compact_h { 108.0 } else { 148.0 };
+    let art = rf(l, tp + 4.0, l + art_sz, tp + 4.0 + art_sz);
     if has {
-        mancha(dc, pt((art.left + art.right) / 2.0, art.bottom - 2.0), 84.0, 34.0, col(tc.r, tc.g, tc.b, 0.62));
+        mancha(dc, pt((art.left + art.right) / 2.0, art.bottom - 2.0), art_sz * 0.56, art_sz * 0.23, col(tc.r, tc.g, tc.b, 0.62));
     }
-    draw_art(dc, br, art, 16.0);
+    draw_art(dc, br, art, if compact_h { 12.0 } else { 16.0 });
     if has {
         add_hit(HitId::Art, art, 0);
     }
-    let x = art.right + 20.0;
+    let x = art.right + 18.0;
     // a etiqueta em pílula
     if has {
         let et = format!("{} {}", tr("Tocando no"), nome_do_app_tocando()).to_uppercase();
@@ -5445,12 +5491,17 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     text(dc, br, &if has { st.m.title.clone() } else { tr("Nada tocando") }, &fonte_painel(22.0, DWRITE_FONT_WEIGHT_EXTRA_BOLD), rf(x, tp + 32.0, r, tp + 62.0), WHITE);
     if has {
         text(dc, br, &st.m.artist.clone(), &fonte_painel(12.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, tp + 63.0, r, tp + 81.0), claro);
+    } else if simpmusic_aumid().is_some() {
+        let btn = rf(x, tp + 72.0, (x + 138.0).min(r), tp + 98.0);
+        chip(dc, br, btn, 13.0, if hover(HitId::Art, 1) { 1.0 } else { 0.0 });
+        text(dc, br, &tr_pick("Abrir SimpMusic", "Open SimpMusic"), &f.small_c, btn, WHITE);
+        add_hit(HitId::Art, btn, 1);
     }
     // a linha do tempo com a bolinha brilhante
     let len = if st.m.len > 1.0 { st.m.len } else { crate::letra::duracao() };
     let tl = has && len > 1.0;
     let pos = if has { (st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len.max(0.0)) } else { 0.0 };
-    let ty = tp + 106.0;
+    let ty = tp + if compact_h { 78.0 } else { 106.0 };
     let trk = rf(x, ty - 1.8, r, ty + 1.8);
     br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.16)));
     dc.FillRoundedRectangle(&comum::rr(trk, 1.8, 1.8), br);
@@ -5470,7 +5521,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         text(dc, br, &format!("−{}", clock_floor(len - pos)), &f.small_r, rf(r - 80.0, ty + 7.0, r, ty + 21.0), clarear(tc, 0.6));
     }
     // os botões: a letra à esquerda, anterior / play grande / próxima no meio, o volume à direita
-    let cy = art.bottom + 36.0;
+    let cy = art.bottom + if compact_h { 24.0 } else { 36.0 };
     let cx = (l + r) / 2.0 - 30.0;
     let ink = if has { WHITE } else { GRAY2 };
     let lr_ = around(l + 16.0, cy, 32.0, 32.0);
@@ -5549,13 +5600,41 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         dc.FillEllipse(&ell(pt(kx, cy), kr, kr), br);
         add_hit(HitId::AppVol, rf(vr.left - 6.0, cy - 11.0, vr.right + 6.0, cy + 11.0), 0);
     }
-    // a letra (se ligada) e o visualizador embaixo
-    let mut vt = cy + 32.0;
+    // a letra (se ligada), biblioteca SimpMusic e visualizador embaixo
+    let mut vt = cy + if compact_h { 26.0 } else { 32.0 };
     if has && letra_h() > 0.0 {
         text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l, vt, r, vt + 18.0), col(1.0, 1.0, 1.0, 0.86));
         vt += 20.0;
     }
-    draw_visualizer(dc, br, rf(l, vt, r, ca.bottom));
+    let simp = simpmusic::items();
+    if !simp.is_empty() && ca.bottom - vt >= 52.0 {
+        text(dc, br, "SimpMusic", &f.small, rf(l + 2.0, vt, r, vt + 14.0), GRAY);
+        let row_t = vt + 16.0;
+        let row_b = (row_t + 38.0).min(ca.bottom);
+        let cols = if compact_h { 3 } else { 4 };
+        let show_n = simp.len().min(cols);
+        let gap = 8.0;
+        let cw = ((r - l) - gap * (show_n as f32 - 1.0)) / show_n as f32;
+        for (i, it) in simp.iter().take(show_n).enumerate() {
+            let cx0 = l + i as f32 * (cw + gap);
+            let card = rf(cx0, row_t, cx0 + cw, row_b);
+            let q = hover(HitId::SimpItem, i as i32);
+            cartao(dc, br, card, 10.0, q);
+            let s_ = match it.kind {
+                simpmusic::SimpKind::Album => "square.stack.fill",
+                simpmusic::SimpKind::Playlist => "music.note.list",
+                simpmusic::SimpKind::Song => "music.note",
+            };
+            sym(dc, br, s_, rf(card.left + 8.0, card.top + 11.0, card.left + 22.0, card.top + 25.0), WHITE);
+            text(dc, br, &it.title, &f.small, rf(card.left + 26.0, card.top + 4.0, card.right - 8.0, card.top + 20.0), WHITE);
+            text(dc, br, &it.subtitle, &f.small, rf(card.left + 26.0, card.top + 19.0, card.right - 8.0, card.bottom - 3.0), GRAY);
+            add_hit(HitId::SimpItem, card, i as i32);
+        }
+        vt = row_b + 6.0;
+    }
+    if ca.bottom - vt >= 18.0 {
+        draw_visualizer(dc, br, rf(l, vt, r, ca.bottom));
+    }
 }
 
 
@@ -5591,10 +5670,7 @@ fn secao_visivel(i: usize) -> bool {
     if tab != TAB_IA {
         return true;
     }
-    if sub == SUB_AJUSTES {
-        return true;
-    }
-    if sub == SUB_CONTROLE || sub == SUB_VOZES || sub == SUB_TEMAS || sub == SUB_GUIA {
+    if sub == SUB_AJUSTES || sub == SUB_CONTROLE {
         return true;
     }
     if sub == SUB_PERSONALIZAR { ia().mascote } else { ia().on }
@@ -6119,57 +6195,61 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     // esquerda e o trilho de ícones redondos à direita, com a seção escolhida virando uma pílula com o nome
     draw_manchas(dc, rf(b.left, b.top - 8.0, b.right, b.bottom + 8.0));
     let a = ia();
-    if a.mascote {
-        // com a conversa no painel, o mascote ouve, pensa e fala aqui
-        let (mut hm, mut ad, mut lv) = (Humor::Parado, Adereco::Nada, 0.0);
-        if a.no_painel && a.fase != IaFase::Nada {
-            lv = a.bars[0].max(a.bars[2]).max(a.bars[4]);
-            hm = match a.fase {
-                IaFase::Ouvindo => Humor::Ouvindo,
-                IaFase::Pensando => Humor::Pensando,
-                _ if a.erro => Humor::Erro,
-                _ if crate::voz::falando() => Humor::Falando,
-                _ => Humor::Feliz,
-            };
-            if !a.erro && a.fase == IaFase::Resposta {
-                ad = a.adereco;
-            }
-            if ad != Adereco::Nada && hm == Humor::Feliz {
-                hm = Humor::Parado;
-            }
-            if let (Adereco::Nada, false, Some(e)) = (ad, a.erro, a.emocao) {
-                if a.fase == IaFase::Resposta {
-                    hm = e;
+    let header_r = if a.on {
+        if a.mascote {
+            let (mut hm, mut ad, mut lv) = (Humor::Parado, Adereco::Nada, 0.0);
+            if a.no_painel && a.fase != IaFase::Nada {
+                lv = a.bars[0].max(a.bars[2]).max(a.bars[4]);
+                hm = match a.fase {
+                    IaFase::Ouvindo => Humor::Ouvindo,
+                    IaFase::Pensando => Humor::Pensando,
+                    _ if a.erro => Humor::Erro,
+                    _ if crate::voz::falando() => Humor::Falando,
+                    _ => Humor::Feliz,
+                };
+                if !a.erro && a.fase == IaFase::Resposta {
+                    ad = a.adereco;
+                }
+                if ad != Adereco::Nada && hm == Humor::Feliz {
+                    hm = Humor::Parado;
+                }
+                if let (Adereco::Nada, false, Some(e)) = (ad, a.erro, a.emocao) {
+                    if a.fase == IaFase::Resposta {
+                        hm = e;
+                    }
                 }
             }
+            if let Some((h2, a2, l2)) = px_humor() {
+                (hm, ad, lv) = (h2, a2, l2.max(lv));
+            }
+            draw_mascote(dc, br, pt(l + 17.0, top + 19.0), 30.0, hm, lv, ad, -1.0);
+            if a.fase == IaFase::Pensando && a.no_painel {
+                orbita(dc, br, pt(l + 17.0, top + 17.0), 19.0);
+            }
+        } else {
+            br.SetColor(&tinta(&col(ac.r, ac.g, ac.b, 0.25)));
+            dc.FillEllipse(&ell(pt(l + 17.0, top + 19.0), 15.0, 15.0), br);
+            sym(dc, br, "sparkles", rf(l + 9.0, top + 11.0, l + 25.0, top + 27.0), WHITE);
         }
-        // escrevendo no campo ou a resposta chegando: digita no tecladinho; pensando: as luzes em órbita
-        if let Some((h2, a2, l2)) = px_humor() {
-            (hm, ad, lv) = (h2, a2, l2.max(lv));
-        }
-        draw_mascote(dc, br, pt(l + 17.0, top + 19.0), 30.0, hm, lv, ad, -1.0);
-        if a.fase == IaFase::Pensando && a.no_painel {
-            orbita(dc, br, pt(l + 17.0, top + 17.0), 19.0);
-        }
+        let nome_r = l + 128.0;
+        text(dc, br, &a.nome.clone(), &f.title, rf(l + 38.0, top + 3.0, nome_r, top + 19.0), WHITE);
+        let (ouv, pens) = (a.fase == IaFase::Ouvindo, a.fase == IaFase::Pensando);
+        let escreve = a.digitando && !ouv && !pens;
+        let cor_est = if ouv { RED } else if pens { ORANGE } else if escreve { ac } else { col(0.24, 0.86, 0.52, 1.0) };
+        br.SetColor(&tinta(&col(cor_est.r, cor_est.g, cor_est.b, 0.35)));
+        dc.FillEllipse(&ell(pt(l + 42.0, top + 27.0), 5.0, 5.0), br);
+        br.SetColor(&tinta(&cor_est));
+        dc.FillEllipse(&ell(pt(l + 42.0, top + 27.0), 2.6, 2.6), br);
+        let estado = tr(if ouv { "Ouvindo" } else if pens { "Pensando" } else if escreve { "Escrevendo…" } else { "Pronto" });
+        text(dc, br, &estado, &f.small, rf(l + 49.0, top + 20.0, nome_r, top + 34.0), clarear(cor_est, 0.35));
+        nome_r + 6.0
     } else {
-        br.SetColor(&tinta(&col(ac.r, ac.g, ac.b, 0.25)));
-        dc.FillEllipse(&ell(pt(l + 17.0, top + 19.0), 15.0, 15.0), br);
-        sym(dc, br, "sparkles", rf(l + 9.0, top + 11.0, l + 25.0, top + 27.0), WHITE);
-    }
-    let nome_r = l + 128.0;
-    text(dc, br, &if a.on { a.nome.clone() } else { tr("Ilha Dinâmica") }, &f.title, rf(l + 38.0, top + 3.0, nome_r, top + 19.0), WHITE);
-    // o estado: só a bolinha e a palavra
-    let (ouv, pens) = (a.fase == IaFase::Ouvindo, a.fase == IaFase::Pensando);
-    let escreve = a.digitando && !ouv && !pens;
-    let cor_est = if ouv { RED } else if pens { ORANGE } else if escreve { ac } else { col(0.24, 0.86, 0.52, 1.0) };
-    br.SetColor(&tinta(&col(cor_est.r, cor_est.g, cor_est.b, 0.35)));
-    dc.FillEllipse(&ell(pt(l + 42.0, top + 27.0), 5.0, 5.0), br);
-    br.SetColor(&tinta(&cor_est));
-    dc.FillEllipse(&ell(pt(l + 42.0, top + 27.0), 2.6, 2.6), br);
-    let estado = tr(if ouv { "Ouvindo" } else if pens { "Pensando" } else if escreve { "Escrevendo…" } else { "Pronto" });
-    text(dc, br, &estado, &f.small, rf(l + 49.0, top + 20.0, nome_r, top + 34.0), clarear(cor_est, 0.35));
+        let cur_name = secao_atual().map(|i| tr(SECOES[i].0)).unwrap_or_else(|| tr("Ilha Dinâmica"));
+        text(dc, br, &cur_name, &fonte_painel(15.0, DWRITE_FONT_WEIGHT_BOLD), rf(l + 6.0, top + 7.0, l + 146.0, top + 29.0), WHITE);
+        l + 150.0
+    };
     let cur = secao_atual();
-    px_trilho(dc, br, b, top, nome_r + 6.0);
+    px_trilho(dc, br, b, top, header_r);
     if eh < 1.0 {
         dc.PopLayer();
     }
@@ -6240,8 +6320,9 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
         dc.PopLayer();
     }
     let top0 = b.top + head_h() + if notch() { 4.0 } else { 6.0 };
-    let d = rf(0.0, 0.0, (b.right - b.left) / PANEL_Z, (b.bottom - top0) / PANEL_Z);
-    escalado(dc, PANEL_Z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
+    let z = panel_z();
+    let d = rf(0.0, 0.0, (b.right - b.left) / z, (b.bottom - top0) / z);
+    escalado(dc, z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
 }
 unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mode, t: f64) {
     let st = s();
@@ -6375,12 +6456,21 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             let pc_ = st.peek.color;
             br.SetColor(&tinta(&col(pc_.r, pc_.g, pc_.b, 0.22)));
             dc.FillEllipse(&ell(pt((ic.left + ic.right) / 2.0, icy), 16.0, 16.0), br);
-            // as espiadas em símbolos SF (download, timer); o resto continua no glifo
-            match st.peek.glyph {
-                0xE896 => sym(dc, br, "arrow.down.circle.fill", around((ic.left + ic.right) / 2.0, icy, 15.0, 15.0), pc_),
-                0xE916 => sym(dc, br, "timer", around((ic.left + ic.right) / 2.0, icy, 15.0, 15.0), pc_),
-                0 => sym(dc, br, "bell.badge.fill", around((ic.left + ic.right) / 2.0, icy, 15.0, 15.0), pc_),
-                g => glyph(dc, br, g, &f.icon_s, ic, pc_),
+            // as espiadas em símbolos SF (download, timer, T3 Code); o resto continua no glifo
+            let ic_center = around((ic.left + ic.right) / 2.0, icy, 15.0, 15.0);
+            let drew_sym = if !st.peek.sym.is_empty() {
+                br.SetColor(&tinta(&pc_));
+                simbolo::draw(&dc.cast().unwrap(), st.peek.sym, ic_center, &br.cast().unwrap())
+            } else {
+                false
+            };
+            if !drew_sym {
+                match st.peek.glyph {
+                    0xE896 => sym(dc, br, "arrow.down.circle.fill", ic_center, pc_),
+                    0xE916 => sym(dc, br, "timer", ic_center, pc_),
+                    0 => sym(dc, br, "bell.badge.fill", ic_center, pc_),
+                    g => glyph(dc, br, g, &f.icon_s, ic, pc_),
+                }
             }
             let (x, rr) = (ic.right + 10.0, b.right - 16.0);
             let sub = !st.peek.sub.is_empty();
@@ -6816,7 +6906,11 @@ fn click_hit(h: Hit, p: Ponto) {
         }
         HitId::Art => {
             close();
-            activate(&st.m.aumid.clone());
+            if st.m.has {
+                activate(&st.m.aumid.clone());
+            } else if let Some(sm) = simpmusic_aumid() {
+                activate(sm);
+            }
         }
         HitId::Preset => px_timer_inicia(h.arg.max(0) as u32 * 60),
         HitId::Roda => px_roda_clique(h, p),
@@ -6990,6 +7084,11 @@ fn click_hit(h: Hit, p: Ponto) {
         }
         HitId::IaItem if st.tab == TAB_IA && ia().sub == SUB_MEMORIA => px_mem_clica(h.arg),
         HitId::IaItem => ia_item(h.arg.max(0) as usize, false),
+        HitId::SimpItem => {
+            if let Some(it) = simpmusic::items().get(h.arg.max(0) as usize) {
+                simpmusic::play_item(it);
+            }
+        }
         _ => {}
     }
     if !st.running {
@@ -7102,6 +7201,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         title: tr("Download concluído"),
                         sub: full.rsplit('\\').next().unwrap_or(&full).to_string(),
                         glyph: 0xE896,
+                        sym: "",
                         color: col(0.35, 0.65, 1.0, 1.0),
                         click: Some(Box::new(move || shell::abrir(Some("open"), "explorer.exe", &format!("/select,\"{f2}\""), "", SW_SHOWNORMAL))),
                         ola: false,
@@ -8072,8 +8172,10 @@ pub fn reload() {
         a.m_olhos = indice("ilha_mascote_olhos", &MASC_OLHOS);
         a.m_acess = indice("ilha_mascote_acessorio", &MASC_ACESS);
         a.m_tipo = indice("ilha_mascote_tipo", &MASC_TIPO);
-        // o tamanho da ilha aberta: a de sempre ou o painel do assistente (a janela cresce junto, no place() abaixo)
-        a.grande = shell::setting("ilha_tamanho", "normal") == "grande";
+        // o tamanho da ilha aberta: normal, painel médio (1,0x) ou painel grande (1,35x)
+        let tam = shell::setting("ilha_tamanho", "normal");
+        a.grande = tam == "grande" || tam == "medio";
+        a.panel_z = if tam == "medio" { PANEL_Z_MEDIO } else { PANEL_Z_GRANDE };
         CAPA_BUSCA.store(shell::setting("ilha_capa_busca", "1") != "0", Ordering::Relaxed);
     }
     if st.foto.is_none() {
@@ -8455,7 +8557,7 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
             st.m = musica();
             st.open_on = true;
             let a = ia();
-            (a.grande, a.on, a.mascote, a.nome) = (true, true, true, "Jarvis".into());
+            (a.grande, a.panel_z, a.on, a.mascote, a.nome) = (true, PANEL_Z_GRANDE, true, true, "Jarvis".into());
             if modo == "painel" {
                 st.tab = TAB_IA;
                 a.sub = SUB_INICIO;
