@@ -1042,6 +1042,8 @@ struct Sess {
     on: bool,
     bar: bool,
     clip: bool,
+    tool: i32,
+    notch: bool,
     mode: Mode,
     shot: Shot,
     mons: Vec<Mon>,
@@ -1071,6 +1073,8 @@ impl Default for Sess {
             on: false,
             bar: false,
             clip: false,
+            tool: 4,
+            notch: false,
             mode: Mode::Region,
             shot: Shot::default(),
             mons: Vec::new(),
@@ -1571,6 +1575,10 @@ unsafe fn render_into(rt: &ID2D1RenderTarget, o: &Ov, is_bar: bool) {
             }
         }
     }
+    if s.notch && !show_sel {
+        br.SetColor(&col(0.20, 0.21, 0.23, 0.34));
+        rt.FillRectangle(&rf(0.0, 0.0, ww, hh), &br);
+    }
     if s.mode == Mode::Window && s.hover >= 0 && (s.hover as usize) < s.wins.len() {
         let r = s.wins[s.hover as usize].r;
         br.SetColor(&col(0.30, 0.56, 1.0, 0.30));
@@ -1663,6 +1671,12 @@ unsafe extern "system" fn kb_proc(c: i32, w_: WPARAM, l: LPARAM) -> LRESULT {
     }
     CallNextHookEx(None, c, w_, l)
 }
+fn notify_notch(ready: bool) {
+    if let Some(hwnd) = find_window("ShellMensagens") {
+        unsafe { let _ = PostMessageW(hwnd, reg_msg("ShellCapturaNotch"), WPARAM(ready as usize), LPARAM(0)); }
+    }
+}
+
 fn end_session() {
     let s = ss();
     if !s.on {
@@ -1684,6 +1698,7 @@ fn end_session() {
     s.wins.clear();
     s.drag = Drag::None;
     s.shot = Shot::default(); // a foto congelada da tela (~20 MB) não fica na memória do residente
+    if s.notch { notify_notch(false); }
 }
 fn launch(mut j: Job) {
     let s = ss();
@@ -1844,6 +1859,9 @@ fn start_session(kind: i32, clip: bool) {
     }
     s.on = true;
     s.bar = kind == 5;
+    s.notch = kind == 10;
+    s.tool = if s.notch { 4 } else { kind };
+    if kind == 6 { s.mode = Mode::Window; }
     s.clip = clip;
     s.wins = list_windows();
     unsafe {
@@ -1891,6 +1909,7 @@ fn start_session(kind: i32, clip: bool) {
         let _ = SetForegroundWindow(a().ov[mi].h);
         SetCursor(cursor_now());
     }
+    if s.notch { notify_notch(true); }
 }
 fn on_move(p: POINT) {
     let s = ss();
@@ -1991,6 +2010,19 @@ fn on_up(p: POINT) {
             let _ = ReleaseCapture();
         }
     }
+    if s.tool == 8 {
+        if in_rc(&s.shot.vr, p) {
+            let at = ((p.y - s.shot.vr.top) as usize * s.shot.img.w as usize + (p.x - s.shot.vr.left) as usize) * 4;
+            if let Some(pixel) = s.shot.img.px.get(at..at + 3) {
+                let hex = format!("#{:02X}{:02X}{:02X}", pixel[2], pixel[1], pixel[0]);
+                end_session();
+                if clipboard_set_text(a().msg, &hex) { avisa_shell(true); }
+                return;
+            }
+        }
+        end_session();
+        return;
+    }
     match d {
         Drag::Bar => {
             let b = s.press;
@@ -2011,6 +2043,18 @@ fn on_up(p: POINT) {
                     s.sel = r;
                 }
             } else if big {
+                if s.tool == 7 {
+                    let im = crop(&s.shot.img, offset(r, -s.shot.vr.left, -s.shot.vr.top));
+                    end_session();
+                    std::thread::spawn(move || {
+                        if let Ok(text) = recognize_text(&im) {
+                            if !text.trim().is_empty() && clipboard_set_text(HWND::default(), &text) {
+                                avisa_shell(true);
+                            }
+                        }
+                    });
+                    return;
+                }
                 launch(Job { kind: JobKind::Region, r, ..Default::default() });
                 return;
             }
@@ -2034,6 +2078,37 @@ fn on_up(p: POINT) {
     }
     invalidate_all();
 }
+fn recognize_text(im: &Img) -> Result<String> {
+    use comum::windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+    use comum::windows::Media::Ocr::OcrEngine;
+    use comum::windows::Storage::Streams::DataWriter;
+    use comum::windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
+    let result = (|| {
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
+        let limit = OcrEngine::MaxImageDimension()? as i32;
+        let scale = (limit as f64 / im.w.max(im.h) as f64).min(1.0);
+        let (width, height) = ((im.w as f64 * scale).max(1.0) as i32, (im.h as f64 * scale).max(1.0) as i32);
+        let data;
+        let pixels = if scale < 1.0 {
+            data = (0..height).flat_map(|y| (0..width).flat_map(move |x| {
+                let src = ((y * im.h / height) as usize * im.w as usize + (x * im.w / width) as usize) * 4;
+                im.px[src..src + 4].iter().copied()
+            })).collect::<Vec<_>>();
+            &data
+        } else {
+            &im.px
+        };
+        let writer = DataWriter::new()?;
+        writer.WriteBytes(pixels)?;
+        let bitmap = SoftwareBitmap::CreateWithAlpha(BitmapPixelFormat::Bgra8, width, height, BitmapAlphaMode::Ignore)?;
+        bitmap.CopyFromBuffer(&writer.DetachBuffer()?)?;
+        Ok(engine.RecognizeAsync(&bitmap)?.get()?.Text()?.to_string())
+    })();
+    unsafe { RoUninitialize(); }
+    result
+}
 fn on_key(vk: u16, down: bool) {
     let s = ss();
     if !s.on {
@@ -2055,7 +2130,7 @@ fn on_key(vk: u16, down: bool) {
         if down && !s.space {
             if s.drag == Drag::New {
                 s.space = true;
-            } else if !s.bar && s.drag == Drag::None {
+            } else if !s.bar && s.drag == Drag::None && matches!(s.tool, 4 | 6) {
                 // Cmd+Shift+4 e Espaço: alterna a mira e a câmera de janela
                 s.mode = if s.mode == Mode::Window { Mode::Region } else { Mode::Window };
                 unsafe {
@@ -2507,7 +2582,19 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
         if m == a().wm_captura && m != 0 {
             let kind = w_.0 as i32;
             let clip = l.0 & 1 != 0;
-            if matches!(kind, 3..=5) {
+            if kind == 12 {
+                if ss().on && ss().notch { end_session(); }
+                return LRESULT(0);
+            }
+            if ss().on && ss().notch && matches!(kind, 3 | 4 | 6 | 7 | 8) {
+                let s = ss();
+                s.tool = kind;
+                s.mode = match kind { 3 => Mode::Screen, 6 => Mode::Window, _ => Mode::Region };
+                s.hover = if s.mode == Mode::Window { window_at(s.cur) } else { -1 };
+                invalidate_all();
+                return LRESULT(0);
+            }
+            if matches!(kind, 3..=8 | 10) {
                 if a().count.is_some() {
                     return LRESULT(0); // contagem em andamento
                 }
@@ -2601,6 +2688,11 @@ fn main() {
             "/3" | "--tela" => kind = 3,
             "/4" | "--regiao" => kind = 4,
             "/5" | "--barra" => kind = 5,
+            "/6" => kind = 6,
+            "/7" => kind = 7,
+            "/8" => kind = 8,
+            "/10" => kind = 10,
+            "/12" => kind = 12,
             "/c" | "--copiar" => clip = true,
             "/sair" | "--sair" => kind = -1,
             _ => {}

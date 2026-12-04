@@ -52,6 +52,8 @@ features = [
     "Storage",
     "Storage_FileProperties",
     "Storage_Streams",
+    "Graphics_Imaging",
+    "Media_Ocr",
     "Win32_Storage_EnhancedStorage",
     "UI",
     "ApplicationModel",
