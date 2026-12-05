@@ -852,13 +852,99 @@ pub fn widget_icon_style() -> String {
     *M.lock().unwrap() = Some((generation, is_dark, liquid, style.clone()));
     style
 }
+fn condition_wallpaper_tint(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let l = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.001, 1.0);
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let sat = max_c - min_c;
+    if sat < 0.07 {
+        let base = l.clamp(0.32, 0.62);
+        return (base * 0.76 + 0.04 * 0.24, base * 0.84 + 0.52 * 0.16, base * 0.94 + 1.0 * 0.18);
+    }
+    let boost = if sat < 0.30 { 1.65 } else { 1.25 };
+    let mut nr = (l + (r - l) * boost).clamp(0.0, 1.0);
+    let mut ng = (l + (g - l) * boost).clamp(0.0, 1.0);
+    let mut nb = (l + (b - l) * boost).clamp(0.0, 1.0);
+    let nl = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb;
+    if nl < 0.28 {
+        let k = 0.28 / nl.max(0.02);
+        nr = (nr * k).clamp(0.0, 1.0);
+        ng = (ng * k).clamp(0.0, 1.0);
+        nb = (nb * k).clamp(0.0, 1.0);
+    } else if nl > 0.68 {
+        let k = 0.68 / nl;
+        nr = (nr * k).clamp(0.0, 1.0);
+        ng = (ng * k).clamp(0.0, 1.0);
+        nb = (nb * k).clamp(0.0, 1.0);
+    }
+    (nr, ng, nb)
+}
+fn wallpaper_tint() -> Option<(f32, f32, f32)> {
+    if let Some((r, g, b)) = crate::mesa::top_color(96, true) {
+        return Some(condition_wallpaper_tint(r, g, b));
+    }
+    let path = crate::menubar::papel_de_parede();
+    if path.is_empty() {
+        return None;
+    }
+    static CACHE: Mutex<Option<(String, (f32, f32, f32))>> = Mutex::new(None);
+    if let Some((_, c)) = CACHE.lock().unwrap().as_ref().filter(|(p, _)| *p == path) {
+        return Some(*c);
+    }
+    let img = load_photo(&path, 96)?;
+    let (w, h) = (img.w as usize, img.h as usize);
+    if w == 0 || h == 0 || img.px.len() < w * h * 4 {
+        return None;
+    }
+    let y0 = (h * 3) / 4;
+    let (mut sr, mut sg, mut sb, mut cnt) = (0f64, 0f64, 0f64, 0usize);
+    for y in y0..h {
+        for x in 0..w {
+            let p = &img.px[(y * w + x) * 4..(y * w + x) * 4 + 4];
+            let a = p[3] as f64 / 255.0;
+            if a < 0.2 {
+                continue;
+            }
+            sb += p[0] as f64 / 255.0 / a;
+            sg += p[1] as f64 / 255.0 / a;
+            sr += p[2] as f64 / 255.0 / a;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        return None;
+    }
+    let c = condition_wallpaper_tint((sr / cnt as f64) as f32, (sg / cnt as f64) as f32, (sb / cnt as f64) as f32);
+    *CACHE.lock().unwrap() = Some((path, c));
+    Some(c)
+}
+pub fn tint_color_rgb() -> (f32, f32, f32) {
+    let d = shell::setting("destaque", "azul");
+    if d == "multicor" {
+        if let Some(c) = wallpaper_tint() {
+            return c;
+        }
+    }
+    if let Some((_, c)) = ACCENTS.iter().skip(1).find(|(n, _)| *n == d) {
+        return (((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0);
+    }
+    (0.04, 0.52, 1.0)
+}
+pub fn tint_color_key() -> String {
+    let d = shell::setting("destaque", "azul");
+    if d == "multicor" {
+        let (r, g, b) = tint_color_rgb();
+        return format!("multicor#{:02x}{:02x}{:02x}", lr(r), lr(g), lr(b));
+    }
+    d
+}
 /// estilo + cor de destaque (para os caches: trocar a cor refaz os ícones Tingidos)
 pub fn icon_style_key() -> String {
     let st = icon_style();
     if st == "padrao" {
         st
     } else {
-        format!("{st}/{}{}", shell::setting("destaque", "azul"), if dark() { "/e" } else { "/c" })
+        format!("{st}/{}{}", tint_color_key(), if dark() { "/e" } else { "/c" })
     }
 }
 /// padrao | escuro | transparente | tingido (só com o Liquid Glass)
@@ -1252,13 +1338,7 @@ pub fn style_icon(w: u32, h: u32, px: &mut [u8], style: &str) {
     if style == "padrao" || style.is_empty() || px.len() < (w * h * 4) as usize {
         return;
     }
-    let (mut tr, mut tg, mut tb) = (0.04f32, 0.52f32, 1.0f32); // azul do Mac
-    let d = shell::setting("destaque", "azul");
-    if let Some((_, c)) = ACCENTS.iter().skip(1).find(|(n, _)| *n == d) {
-        tr = ((c >> 16) & 255) as f32 / 255.0;
-        tg = ((c >> 8) & 255) as f32 / 255.0;
-        tb = (c & 255) as f32 / 255.0;
-    }
+    let (tr, tg, tb) = tint_color_rgb();
     let dk = dark();
     if style == "transparente" || style == "tingido" {
         glass_icon(w, h, px, style == "tingido", tr, tg, tb, dk);
