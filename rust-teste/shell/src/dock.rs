@@ -264,8 +264,6 @@ struct D {
     last_mouse_x: f32,
     mag_amt: f32,
     tint_amt: f32,
-    tint_fx_dc: usize,
-    tint_fx: Option<ID2D1Effect>,
     last_frame: f64,
     hover: i32,
     press: i32,
@@ -415,8 +413,6 @@ fn new_d() -> D {
         last_mouse_x: -1.0,
         mag_amt: 0.0,
         tint_amt: 0.0,
-        tint_fx_dc: 0,
-        tint_fx: None,
         last_frame: 0.0,
         hover: -1,
         press: -1,
@@ -993,14 +989,33 @@ fn reset_bmps(rt: &ID2D1RenderTarget) {
         d().bmp_rt = k;
     }
 }
+fn tinted_style_key() -> String {
+    format!("tingido/{}{}", shell::setting("destaque", "azul"), if ui::dark() { "/e" } else { "/c" })
+}
 /// ícone do pacote por nome (Downloads, Lixeira, Launchpad), em cache por render target
 fn pack_bitmap(rt: &ID2D1RenderTarget, name: &str) -> Option<ID2D1Bitmap> {
+    pack_bitmap_styled(rt, name, false)
+}
+fn pack_bitmap_styled(rt: &ID2D1RenderTarget, name: &str, tinted: bool) -> Option<ID2D1Bitmap> {
     reset_bmps(rt);
     // as pastas e a Lixeira não seguem o estilo dos ícones (como no macOS 26); no Transparente escuro ficam cinza
     let keep = name.starts_with("folder") || name.starts_with("trash");
     let gray = keep && ui::icon_style() == "transparente" && ui::dark();
-    let st = if keep { "padrao".to_string() } else { ui::icon_style() };
-    let key = format!("pack:{}:{name}", if keep { st.clone() + if gray { "/cinza" } else { "" } } else { ui::icon_style_key() });
+    let st = if keep {
+        "padrao".to_string()
+    } else if tinted {
+        "tingido".to_string()
+    } else {
+        ui::icon_style()
+    };
+    let sk = if keep {
+        st.clone() + if gray { "/cinza" } else { "" }
+    } else if tinted {
+        tinted_style_key()
+    } else {
+        ui::icon_style_key()
+    };
+    let key = format!("pack:{sk}:{name}");
     if let Some(b) = d().bmps.get(&key) {
         return b.clone();
     }
@@ -1300,15 +1315,18 @@ fn custom_icon_path(a: &App) -> String {
     apps::custom_icon(&icon_name(a), &icon_exe(a))
 }
 /// o ícone próprio do Launchpad no Dock (Launchpad.png na pasta dos ícones próprios)
-fn launchpad_proprio(rt: &ID2D1RenderTarget) -> Option<ID2D1Bitmap> {
-    fixo_proprio(rt, "Launchpad")
+fn launchpad_proprio_styled(rt: &ID2D1RenderTarget, tinted: bool) -> Option<ID2D1Bitmap> {
+    fixo_proprio_styled(rt, "Launchpad", tinted)
 }
 /// ícone próprio de um item fixo do Dock (Launchpad, Downloads: pedido no Discord), escolhido em Opções > Alterar
 /// Ícone…; o PNG fica na pasta dos ícones próprios com o nome do item, como o dos apps
 fn fixo_proprio(rt: &ID2D1RenderTarget, nome: &str) -> Option<ID2D1Bitmap> {
+    fixo_proprio_styled(rt, nome, false)
+}
+fn fixo_proprio_styled(rt: &ID2D1RenderTarget, nome: &str, tinted: bool) -> Option<ID2D1Bitmap> {
     reset_bmps(rt);
     let low = nome.to_lowercase();
-    let bk = format!("proprio:{low}");
+    let bk = if tinted { format!("proprio:{}:{low}", tinted_style_key()) } else { format!("proprio:{low}") };
     if let Some(b) = d().bmps.get(&bk) {
         return b.clone();
     }
@@ -1320,7 +1338,7 @@ fn fixo_proprio(rt: &ID2D1RenderTarget, nome: &str) -> Option<ID2D1Bitmap> {
     let img = if f.is_empty() { None } else { ui::load_png(&f) };
     d().custom_icon.insert(ck, img.is_some());
     let mut img = img?;
-    let st = ui::icon_style();
+    let st = if tinted { "tingido".to_string() } else { ui::icon_style() };
     if st != "padrao" {
         ui::style_icon(img.w, img.h, &mut img.px, &st);
     }
@@ -1329,8 +1347,11 @@ fn fixo_proprio(rt: &ID2D1RenderTarget, nome: &str) -> Option<ID2D1Bitmap> {
     b
 }
 fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
+    icon_bitmap_styled(rt, a, false)
+}
+fn icon_bitmap_styled(rt: &ID2D1RenderTarget, a: &mut App, tinted: bool) -> Option<ID2D1Bitmap> {
     reset_bmps(rt);
-    let pk = format!("proprio:{}", a.id);
+    let pk = if tinted { format!("proprio:{}:{}", tinted_style_key(), a.id) } else { format!("proprio:{}", a.id) };
     if let Some(b) = d().bmps.get(&pk) {
         return b.clone();
     }
@@ -1339,7 +1360,7 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
         let img = if f.is_empty() { None } else { ui::load_png(&f) };
         d().custom_icon.insert(a.id.clone(), img.is_some());
         if let Some(mut img) = img {
-            let st = ui::icon_style();
+            let st = if tinted { "tingido".to_string() } else { ui::icon_style() };
             if st != "padrao" {
                 ui::style_icon(img.w, img.h, &mut img.px, &st);
             }
@@ -1355,8 +1376,9 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
         apps::ensure_icon(a, (d().large * sc()).min(256.0).round() as i32);
     }
     let jail_on = tahoe() && !a.mac && !a.finder && shell::setting("dock_icones_cinza", "1") == "1";
-    let st = ui::icon_style();
-    let key = format!("{}{}{}", ui::icon_style_key(), if jail_on { "|j:" } else { ":" }, a.id);
+    let st = if tinted { "tingido".to_string() } else { ui::icon_style() };
+    let sk = if tinted { tinted_style_key() } else { ui::icon_style_key() };
+    let key = format!("{sk}{}{}", if jail_on { "|j:" } else { ":" }, a.id);
     if let Some(b) = d().bmps.get(&key) {
         return b.clone();
     }
@@ -1548,59 +1570,33 @@ fn label(it: &It) -> String {
 fn tint_idle_mode() -> bool {
     shell::setting("dock_icones_tintados_hover", "0") == "1"
 }
-unsafe fn draw_dock_bitmap(rt: &ID2D1RenderTarget, bb: &ID2D1Bitmap, iw: RectF, dark: bool, tint_amt: f32) {
-    let Ok(dc) = rt.cast::<ID2D1DeviceContext>() else {
-        rt.DrawBitmap(bb, Some(&iw), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-        return;
-    };
-    if tint_amt <= 0.01 {
-        dc.DrawBitmap(bb, Some(&iw), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
-        return;
-    }
-    let dc_key = dc.as_raw() as usize;
-    if d().tint_fx_dc != dc_key || d().tint_fx.is_none() {
-        d().tint_fx = dc.CreateEffect(&CLSID_D2D1ColorMatrix).ok();
-        d().tint_fx_dc = dc_key;
-    }
-    let Some(fx) = d().tint_fx.as_ref().cloned() else {
-        dc.DrawBitmap(bb, Some(&iw), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
-        return;
-    };
-    let (tr, tg, tb) = if shell::setting("dock_cor", "auto") == "destaque" {
-        let ac = ui::accent();
-        (ac.r * 1.08, ac.g * 1.08, ac.b * 1.08)
-    } else if dark {
-        (0.88, 0.91, 0.96)
+unsafe fn draw_bmp_alpha(rt: &ID2D1RenderTarget, bb: &ID2D1Bitmap, iw: RectF, alpha: f32) {
+    if let Ok(dc) = rt.cast::<ID2D1DeviceContext>() {
+        dc.DrawBitmap(bb, Some(&iw), alpha, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
     } else {
-        (0.28, 0.31, 0.36)
-    };
+        rt.DrawBitmap(bb, Some(&iw), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+    }
+}
+unsafe fn draw_dock_pair(rt: &ID2D1RenderTarget, normal: Option<&ID2D1Bitmap>, tinted: Option<&ID2D1Bitmap>, iw: RectF, tint_amt: f32) {
     let t = tint_amt.clamp(0.0, 1.0);
-    let u = 1.0 - t;
-    let m: [f32; 20] = [
-        u + t * 0.299 * tr, t * 0.587 * tr, t * 0.114 * tr, 0.0,
-        t * 0.299 * tg, u + t * 0.587 * tg, t * 0.114 * tg, 0.0,
-        t * 0.299 * tb, t * 0.587 * tb, u + t * 0.114 * tb, 0.0,
-        0.0, 0.0, 0.0, 1.0,
-        0.0, 0.0, 0.0, 0.0,
-    ];
-    let bytes = std::slice::from_raw_parts(m.as_ptr() as *const u8, std::mem::size_of_val(&m));
-    let alpha_mode = D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT.0.to_ne_bytes();
-    let _ = fx.SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32, D2D1_PROPERTY_TYPE_MATRIX_5X4, bytes);
-    let _ = fx.SetValue(D2D1_COLORMATRIX_PROP_ALPHA_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &alpha_mode);
-    fx.SetInput(0, bb, true);
-    let bs = bb.GetSize();
-    if bs.width <= 0.0 || bs.height <= 0.0 {
+    if t <= 0.005 || tinted.is_none() {
+        if let Some(b) = normal {
+            draw_bmp_alpha(rt, b, iw, 1.0);
+        }
         return;
     }
-    let sx = (iw.right - iw.left) / bs.width;
-    let sy = (iw.bottom - iw.top) / bs.height;
-    let mut old = Default::default();
-    dc.GetTransform(&mut old);
-    dc.SetTransform(&mat::mul(&mat::scale(sx, sy, 0.0, 0.0), &mat::mul(&mat::trans(iw.left, iw.top), &old)));
-    if let Ok(img) = fx.cast::<ID2D1Image>() {
-        dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    if t >= 0.995 {
+        if let Some(b) = tinted {
+            draw_bmp_alpha(rt, b, iw, 1.0);
+        }
+        return;
     }
-    dc.SetTransform(&old);
+    if let Some(b) = normal {
+        draw_bmp_alpha(rt, b, iw, 1.0 - t);
+    }
+    if let Some(b) = tinted {
+        draw_bmp_alpha(rt, b, iw, t);
+    }
 }
 /// a tinta do vidro do Dock (Composição e foto)
 fn glass_tint() -> Cor {
@@ -2350,9 +2346,10 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             if a.finder {
                 ui::draw_folder(rt, br2, 0xE8B7);
             } else if let Some(b) = icon_bitmap(rt, a) {
+                let bt = if tint_idle_mode() && st.tint_amt > 0.005 { icon_bitmap_styled(rt, a, true) } else { None };
                 let art2 = (br2.right - br2.left) * if a.mac { art_pack() } else { art_win() };
                 let (cx2, cy2) = ((br2.left + br2.right) / 2.0, (br2.top + br2.bottom) / 2.0);
-                draw_dock_bitmap(rt, &b, rf(cx2 - art2 / 2.0, cy2 - art2 / 2.0, cx2 + art2 / 2.0, cy2 + art2 / 2.0), dark, st.tint_amt);
+                draw_dock_pair(rt, Some(&b), bt.as_ref(), rf(cx2 - art2 / 2.0, cy2 - art2 / 2.0, cx2 + art2 / 2.0, cy2 + art2 / 2.0), st.tint_amt);
             }
             rt.SetTransform(&dock_t);
             continue;
@@ -2367,7 +2364,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             let ir = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0, it.cx + art / 2.0, baseline - (s - art) / 2.0);
             rt.SetTransform(&base);
             if let Some(Some(b)) = st.bmps.get(&gh.id) {
-                draw_dock_bitmap(rt, b, up(ir), dark, st.tint_amt);
+                draw_dock_pair(rt, Some(b), None, up(ir), st.tint_amt);
             }
             rt.SetTransform(&dock_t);
             continue;
@@ -2378,11 +2375,16 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         let drop_hl = i as i32 == st.drop_hit;
         let press_scale = if pressed { 0.94 } else { 1.0 };
         let hover_dy = if hovered && !st.magnify { -(s * 0.055).max(2.0) } else { 0.0 };
+        let want_tinted = tint_idle_mode() && st.tint_amt > 0.005;
         let mut b: Option<ID2D1Bitmap> = None;
+        let mut b_tint: Option<ID2D1Bitmap> = None;
         let mut mac = false;
         if it.kind == Kind::App {
             let a = &mut l[it.app as usize];
             b = icon_bitmap(rt, a);
+            if want_tinted {
+                b_tint = icon_bitmap_styled(rt, a, true);
+            }
             mac = a.mac || st.custom_icon.get(&a.id) == Some(&true);
         } else if it.kind == Kind::Downloads && stack_mode() {
             // Downloads como Pilha: os arquivos mais novos empilhados
@@ -2407,17 +2409,26 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                 continue;
             }
             b = fixo_proprio(rt, "Downloads").or_else(|| pack_bitmap(rt, "folder downloads"));
+            if want_tinted {
+                b_tint = fixo_proprio_styled(rt, "Downloads", true).or_else(|| pack_bitmap_styled(rt, "folder downloads", true));
+            }
             mac = b.is_some();
         } else if it.kind == Kind::Launchpad && !leo && {
-            b = launchpad_proprio(rt);
+            b = launchpad_proprio_styled(rt, false);
             b.is_some()
         } {
+            if want_tinted {
+                b_tint = launchpad_proprio_styled(rt, true);
+            }
             mac = true;
         } else if it.kind == Kind::Downloads && !leo && {
             // Downloads como Pasta com o ícone escolhido pelo usuário
             b = fixo_proprio(rt, "Downloads");
             b.is_some()
         } {
+            if want_tinted {
+                b_tint = fixo_proprio_styled(rt, "Downloads", true);
+            }
             mac = true;
         } else {
             let n = match it.kind {
@@ -2428,14 +2439,17 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                 _ => "trashempty@2x",
             };
             b = pack_bitmap(rt, n);
+            if want_tinted {
+                b_tint = pack_bitmap_styled(rt, n, true);
+            }
             mac = b.is_some();
         }
         // ícones do pacote já têm a margem do Mac; os do Windows (recortados) ficam com o mesmo corpo visual
         let art = s * if mac { art_pack() } else { art_win() } * press_scale;
         let cy_base = baseline - s / 2.0 + dy + hover_dy;
         let ir = rf(it.cx - art / 2.0, cy_base - art / 2.0, it.cx + art / 2.0, cy_base + art / 2.0);
-        if let Some(bb) = &b {
-            reflect(baseline + dy + hover_dy, &|| rt.DrawBitmap(bb, Some(&ir), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None));
+        if b.is_some() || b_tint.is_some() {
+            reflect(baseline + dy + hover_dy, &|| draw_dock_pair(rt, b.as_ref(), b_tint.as_ref(), ir, st.tint_amt));
         }
         {
             let iw = up(ir);
@@ -2446,8 +2460,8 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             if !leo {
                 draw_contact_shadow(rt, iw, mac, dark, dy + hover_dy, tile);
             }
-            if let Some(bb) = &b {
-                draw_dock_bitmap(rt, bb, iw, dark, st.tint_amt);
+            if b.is_some() || b_tint.is_some() {
+                draw_dock_pair(rt, b.as_ref(), b_tint.as_ref(), iw, st.tint_amt);
             } else if it.kind == Kind::App {
                 if l[it.app as usize].finder {
                     ui::draw_folder(rt, iw, 0xE8B7);
@@ -3593,7 +3607,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 st.mag_amt = target;
             }
             let tint_target = if tint_idle_mode() && st.mouse_x < 0.0 && !st.dragging { 1.0 } else { 0.0 };
-            st.tint_amt += (tint_target - st.tint_amt) * (1.0 - (-dt / 0.06).exp());
+            st.tint_amt += (tint_target - st.tint_amt) * (1.0 - (-dt / 0.08).exp());
             if (tint_target - st.tint_amt).abs() < 0.002 {
                 st.tint_amt = tint_target;
             }
