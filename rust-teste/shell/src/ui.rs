@@ -804,13 +804,53 @@ pub fn frame_clock(hwnd: HWND, msg: u32, on: bool) {
     }
 }
 // ---------------------------------------------------------------------------
-// estilo dos ícones do macOS 26 (Aparência > Estilo de ícones e widgets)
+// App and Dock icon style (Appearance > App and Dock icon style)
 const ACCENTS: [(&str, u32); 9] = [("azul", 0x007AFF), ("roxo", 0x953D96), ("rosa", 0xF74F9E), ("vermelho", 0xE0383E), ("laranja", 0xF7821B), ("amarelo", 0xFCB827), ("verde", 0x62BA46), ("grafite", 0x8C8C8C), ("lavanda", 0x98A8D9)];
 /// Ajustes > Aparência > Cor de destaque (destaque=); "multicor" = azul
 pub fn accent() -> Cor {
     let d = shell::setting("destaque", "azul");
     let c = ACCENTS.iter().find(|(n, _)| *n == d).map(|x| x.1).unwrap_or(0x007AFF);
     col(((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0, 1.0)
+}
+/// Widgets have their own appearance setting so changing Dock icon tint never changes desktop widgets.
+pub fn widget_icon_style() -> String {
+    static M: Mutex<Option<(u64, bool, bool, String)>> = Mutex::new(None);
+    let (generation, is_dark, liquid) = (shell::geracao(), dark(), crate::liquid::on());
+    if let Some(style) = M.lock().unwrap().as_ref().filter(|m| m.0 == generation && m.1 == is_dark && m.2 == liquid) {
+        return style.3.clone();
+    }
+    let style = if !liquid {
+        "padrao".to_string()
+    } else {
+        let selected = shell::setting("widget_estilo_icones", "padrao");
+        if selected == "escuro" && shell::setting("widget_estilo_escuro_auto", "0") == "1" && !is_dark {
+            "padrao".to_string()
+        } else {
+            selected
+        }
+    };
+    *M.lock().unwrap() = Some((generation, is_dark, liquid, style.clone()));
+    style
+}
+/// Widgets have their own appearance setting so changing Dock icon tint never changes desktop widgets.
+pub fn widget_icon_style() -> String {
+    static M: Mutex<Option<(u64, bool, bool, String)>> = Mutex::new(None);
+    let (generation, is_dark, liquid) = (shell::geracao(), dark(), crate::liquid::on());
+    if let Some(style) = M.lock().unwrap().as_ref().filter(|m| m.0 == generation && m.1 == is_dark && m.2 == liquid) {
+        return style.3.clone();
+    }
+    let style = if !liquid {
+        "padrao".to_string()
+    } else {
+        let selected = shell::setting("widget_estilo_icones", "padrao");
+        if selected == "escuro" && shell::setting("widget_estilo_escuro_auto", "0") == "1" && !is_dark {
+            "padrao".to_string()
+        } else {
+            selected
+        }
+    };
+    *M.lock().unwrap() = Some((generation, is_dark, liquid, style.clone()));
+    style
 }
 /// estilo + cor de destaque (para os caches: trocar a cor refaz os ícones Tingidos)
 pub fn icon_style_key() -> String {

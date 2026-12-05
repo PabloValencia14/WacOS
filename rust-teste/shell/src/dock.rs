@@ -282,7 +282,7 @@ struct D {
     custom_icon: HashMap<String, bool>,
     seen: HashMap<String, i64>,
     shell_start: i64,
-    stack: Vec<(String, ui::Img, Option<ID2D1Bitmap>)>,
+    stack: Vec<(String, ui::Img, Option<ID2D1Bitmap>, Option<ID2D1Bitmap>)>,
     stack_paths: Vec<String>,
     stack_at: u32,
     stack_rt: usize,
@@ -998,20 +998,20 @@ fn pack_bitmap(rt: &ID2D1RenderTarget, name: &str) -> Option<ID2D1Bitmap> {
 }
 fn pack_bitmap_styled(rt: &ID2D1RenderTarget, name: &str, tinted: bool) -> Option<ID2D1Bitmap> {
     reset_bmps(rt);
-    // as pastas e a Lixeira não seguem o estilo dos ícones (como no macOS 26); no Transparente escuro ficam cinza
-    let keep = name.starts_with("folder") || name.starts_with("trash");
-    let gray = keep && ui::icon_style() == "transparente" && ui::dark();
-    let st = if keep {
-        "padrao".to_string()
-    } else if tinted {
+    // Keep folder and Trash assets at their base appearance, but allow the separate idle Dock tint to style them.
+    let keep_base_style = name.starts_with("folder") || name.starts_with("trash");
+    let gray = keep_base_style && !tinted && ui::icon_style() == "transparente" && ui::dark();
+    let st = if tinted {
         "tingido".to_string()
+    } else if keep_base_style {
+        "padrao".to_string()
     } else {
         ui::icon_style()
     };
-    let sk = if keep {
-        st.clone() + if gray { "/cinza" } else { "" }
-    } else if tinted {
+    let sk = if tinted {
         tinted_style_key()
+    } else if keep_base_style {
+        st.clone() + if gray { "/cinza" } else { "" }
     } else {
         ui::icon_style_key()
     };
@@ -1075,18 +1075,19 @@ fn refresh_stack(px: i32) {
     });
 }
 /// a pilha no lugar do ícone (de trás para a frente: o mais novo por cima, um pouco girado cada um)
-unsafe fn draw_stack(rt: &ID2D1RenderTarget, ir: RectF) -> bool {
-    let st = ui::icon_style();
+unsafe fn draw_stack(rt: &ID2D1RenderTarget, ir: RectF, tint_amt: f32) -> bool {
+    let st = format!("{}|{}", ui::icon_style_key(), if tint_idle_mode() { tinted_style_key() } else { String::new() });
     let k = ui::chave_alvo(rt);
     if d().stack_rt != k || st != d().stack_style {
         for s in d().stack.iter_mut() {
             s.2 = None;
+            s.3 = None;
         }
         d().stack_rt = k;
         d().stack_style = st;
     }
     if let Some(v) = STACK_NEW.lock().unwrap().take() {
-        d().stack = v.into_iter().map(|(p, i)| (p, i, None)).collect();
+        d().stack = v.into_iter().map(|(p, i)| (p, i, None, None)).collect();
     }
     let len = d().stack.len();
     if len == 0 {
@@ -1098,11 +1099,19 @@ unsafe fn draw_stack(rt: &ID2D1RenderTarget, ir: RectF) -> bool {
     let mut old = Matrix3x2::default();
     rt.GetTransform(&mut old);
     for i in (0..len).rev() {
-        let s = &mut d().stack[i];
-        if s.2.is_none() && !s.1.px.is_empty() {
-            s.2 = ui::bitmap(rt, s.1.w, s.1.h, &s.1.px);
-        }
-        let Some(b) = &s.2 else { continue };
+        let (normal, tinted) = {
+            let s = &mut d().stack[i];
+            if s.2.is_none() && !s.1.px.is_empty() {
+                s.2 = ui::bitmap(rt, s.1.w, s.1.h, &s.1.px);
+            }
+            if tint_amt > 0.005 && s.3.is_none() && !s.1.px.is_empty() {
+                let mut pixels = s.1.px.clone();
+                ui::style_icon(s.1.w, s.1.h, &mut pixels, "tingido");
+                s.3 = ui::bitmap(rt, s.1.w, s.1.h, &pixels);
+            }
+            (s.2.clone(), s.3.clone())
+        };
+        let Some(b) = normal.as_ref().or(tinted.as_ref()) else { continue };
         let sz = b.GetSize();
         let kk = (side / sz.width).min(side / sz.height);
         let (w, h) = (sz.width * kk, sz.height * kk);
@@ -1124,7 +1133,7 @@ unsafe fn draw_stack(rt: &ID2D1RenderTarget, ir: RectF) -> bool {
                 }
             }
         }
-        rt.DrawBitmap(b, Some(&card), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        draw_dock_pair(rt, normal.as_ref(), tinted.as_ref(), card, tint_amt);
     }
     rt.SetTransform(&old);
     true
@@ -2409,11 +2418,12 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         } else if it.kind == Kind::Downloads && stack_mode() {
             // Downloads como Pilha: os arquivos mais novos empilhados
             refresh_stack((st.large * k).min(256.0).round() as i32);
+            let tint_amt = st.tint_amt;
             let art = s * art_win() * press_scale;
             let cy_base = baseline - s / 2.0 + dy + hover_dy;
             let sr = rf(it.cx - art / 2.0, cy_base - art / 2.0, it.cx + art / 2.0, cy_base + art / 2.0);
             reflect(sr.bottom, &|| {
-                draw_stack(rt, sr);
+                draw_stack(rt, sr, tint_amt);
             });
             let uw = up(sr);
             rt.SetTransform(&base);
@@ -2423,7 +2433,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             if !leo {
                 draw_contact_shadow(rt, uw, false, dark, dy + hover_dy, tile);
             }
-            let drew = draw_stack(rt, uw);
+            let drew = draw_stack(rt, uw, tint_amt);
             rt.SetTransform(&dock_t);
             if drew {
                 continue;
