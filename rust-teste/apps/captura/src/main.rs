@@ -8,6 +8,8 @@
 #![windows_subsystem = "windows"]
 
 use std::ffi::c_void;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use comum::app2d::{self, d2d, dw, salvar_png};
 use comum::windows::core::*;
@@ -45,6 +47,7 @@ use comum::*;
 
 const WM_APP_KEY: u32 = WM_APP + 1;
 const T_COUNT: usize = 7;
+const T_RECORD: usize = 8;
 
 // ---------------------------------------------------------------- opções (Shell\captura.txt)
 #[derive(Clone)]
@@ -1146,6 +1149,15 @@ struct App {
     count: Option<Box<Count>>,
     thumb: Option<Box<Thumb>>,
     foto: bool,
+    recording: Option<Record>,
+    rec_mic: bool,
+    rec_system: bool,
+}
+struct Record {
+    child: Child,
+    path: String,
+    started: Instant,
+    paused: bool,
 }
 static A: Global<Option<App>> = Global::new(None);
 fn a() -> &'static mut App {
@@ -1676,6 +1688,109 @@ fn notify_notch(ready: bool) {
         unsafe { let _ = PostMessageW(hwnd, reg_msg("ShellCapturaNotch"), WPARAM(ready as usize), LPARAM(0)); }
     }
 }
+fn notify_record(state: usize, elapsed: u32) {
+    if let Some(hwnd) = find_window("ShellMensagens") {
+        unsafe { let _ = PostMessageW(hwnd, reg_msg("ShellCapturaGravacao"), WPARAM(state), LPARAM(elapsed as isize)); }
+    }
+}
+fn record_folder() -> String {
+    let videos = known(&FOLDERID_Videos, KNOWN_FOLDER_FLAG(0));
+    if videos.is_empty() { return String::new(); }
+    let path = std::path::Path::new(&videos).join("WacOS");
+    if std::fs::create_dir_all(&path).is_err() { return String::new(); }
+    path.to_string_lossy().into_owned()
+}
+fn start_recording(rect: RECT) -> bool {
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width < 16 || height < 16 {
+        notify_record(5, 0);
+        return false;
+    }
+    let folder = record_folder();
+    if folder.is_empty() { notify_record(5, 0); return false; }
+    let mut path = String::new();
+    for n in 0..100 {
+        let stamp = chrono_stamp();
+        let suffix = if n == 0 { String::new() } else { format!("-{n}") };
+        let candidate = format!("{folder}\\Captura-{stamp}{suffix}.mp4");
+        if !std::path::Path::new(&candidate).exists() { path = candidate; break; }
+    }
+    if path.is_empty() { notify_record(5, 0); return false; }
+    let ffmpeg = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+        .join("Microsoft\\WinGet\\Links\\ffmpeg.exe");
+    let exe = if ffmpeg.is_file() { ffmpeg } else { std::path::PathBuf::from("ffmpeg") };
+    let input = format!("desktop");
+    let size = format!("{}x{}", width & !1, height & !1);
+    let offset_x = rect.left;
+    let offset_y = rect.top;
+    let child = Command::new(exe)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "gdigrab", "-framerate", "30", "-draw_mouse", "1", "-offset_x", &offset_x.to_string(), "-offset_y", &offset_y.to_string(), "-video_size", &size, "-i", &input, "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &path])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let Ok(mut child) = child else { notify_record(5, 0); return false; };
+    std::thread::sleep(Duration::from_millis(250));
+    if child.try_wait().ok().flatten().is_some() {
+        let _ = std::fs::remove_file(&path);
+        notify_record(5, 0);
+        return false;
+    }
+    a().recording = Some(Record { child, path, started: Instant::now(), paused: false });
+    unsafe { SetTimer(a().msg, T_RECORD, 1000, None); }
+    notify_record(1, 0);
+    true
+}
+fn chrono_stamp() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    // Monotonic unique enough for filenames without adding a date/time dependency.
+    now.to_string()
+}
+fn finish_recording(save: bool) {
+    let Some(mut rec) = a().recording.take() else { return; };
+    let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+    if rec.paused { resume_child(&rec.child); }
+    if save {
+        if let Some(mut stdin) = rec.child.stdin.take() { use std::io::Write; let _ = stdin.write_all(b"q\n"); }
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if rec.child.try_wait().ok().flatten().is_some() { break; }
+            if Instant::now() >= deadline { let _ = rec.child.kill(); break; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let status = rec.child.wait().ok();
+        let ok = status.map(|s| s.success()).unwrap_or(false) && std::path::Path::new(&rec.path).metadata().map(|m| m.len() > 1024).unwrap_or(false);
+        if !ok { let _ = std::fs::remove_file(&rec.path); }
+        unsafe { let _ = KillTimer(a().msg, T_RECORD); }
+        notify_record(if ok { 3 } else { 5 }, elapsed);
+    } else {
+        let _ = rec.child.kill();
+        let _ = rec.child.wait();
+        let _ = std::fs::remove_file(&rec.path);
+        unsafe { let _ = KillTimer(a().msg, T_RECORD); }
+        notify_record(4, elapsed);
+    }
+}
+fn pause_recording() {
+    let Some(rec) = a().recording.as_mut() else { return; };
+    let ok = if rec.paused { resume_child(&rec.child) } else { suspend_child(&rec.child) };
+    if ok {
+        rec.paused = !rec.paused;
+        let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+        notify_record(if rec.paused { 2 } else { 1 }, elapsed);
+    }
+}
+fn suspend_child(child: &Child) -> bool { suspend_resume(child, true) }
+fn resume_child(child: &Child) -> bool { suspend_resume(child, false) }
+fn suspend_resume(child: &Child, suspend: bool) -> bool {
+    #[link(name = "ntdll")]
+    extern "system" { fn NtSuspendProcess(process: HANDLE) -> i32; fn NtResumeProcess(process: HANDLE) -> i32; }
+    const PROCESS_SUSPEND_RESUME_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(0x0800);
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_SUSPEND_RESUME_ACCESS, FALSE, child.id()) else { return false; };
+        let status = if suspend { NtSuspendProcess(handle) } else { NtResumeProcess(handle) };
+        let _ = CloseHandle(handle);
+        status >= 0
+    }
+}
 
 fn end_session() {
     let s = ss();
@@ -1859,9 +1974,12 @@ fn start_session(kind: i32, clip: bool) {
     }
     s.on = true;
     s.bar = kind == 5;
-    s.notch = kind == 10;
-    s.tool = if s.notch { 4 } else { kind };
+    s.notch = kind == 10 || matches!(kind, 13..=15);
+    s.tool = if s.notch && kind == 10 { 4 } else { kind };
     if kind == 6 { s.mode = Mode::Window; }
+    if kind == 13 { s.mode = Mode::Region; }
+    if kind == 14 { s.mode = Mode::Window; }
+    if kind == 15 { s.mode = Mode::Screen; }
     s.clip = clip;
     s.wins = list_windows();
     unsafe {
@@ -2023,6 +2141,38 @@ fn on_up(p: POINT) {
         end_session();
         return;
     }
+    if matches!(s.tool, 13..=15) {
+        match d {
+            Drag::New if s.tool == 13 => {
+                s.drag = Drag::New;
+                let r = sel_now();
+                s.drag = Drag::None;
+                if s.moved && r.right - r.left >= 16 && r.bottom - r.top >= 16 {
+                    end_session();
+                    start_recording(r);
+                }
+                return;
+            }
+            Drag::Click if s.tool == 14 => {
+                let i = window_at(p);
+                if i >= 0 {
+                    let r = s.wins[i as usize].r;
+                    end_session();
+                    start_recording(r);
+                }
+                return;
+            }
+            Drag::Click if s.tool == 15 => {
+                if let Some(i) = mon_index_at(&s.mons, p) {
+                    let r = s.mons[i].rc;
+                    end_session();
+                    start_recording(r);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
     match d {
         Drag::Bar => {
             let b = s.press;
@@ -2123,7 +2273,9 @@ fn on_key(vk: u16, down: bool) {
             invalidate_all();
             return;
         }
+        let is_record_select = matches!(s.tool, 13..=15);
         end_session();
+        if is_record_select { notify_record(4, 0); }
         return;
     }
     if vk == VK_SPACE.0 {
@@ -2582,19 +2734,26 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
         if m == a().wm_captura && m != 0 {
             let kind = w_.0 as i32;
             let clip = l.0 & 1 != 0;
+            if matches!(kind, 13..=15) {
+                a().rec_mic = l.0 & 2 != 0;
+                a().rec_system = l.0 & 4 != 0;
+            }
+            if kind == 16 { finish_recording(true); return LRESULT(0); }
+            if kind == 17 { pause_recording(); return LRESULT(0); }
+            if kind == 18 { finish_recording(false); return LRESULT(0); }
             if kind == 12 {
                 if ss().on && ss().notch { end_session(); }
                 return LRESULT(0);
             }
-            if ss().on && ss().notch && matches!(kind, 3 | 4 | 6 | 7 | 8) {
+            if ss().on && ss().notch && matches!(kind, 3 | 4 | 6 | 7 | 8 | 13..=15) {
                 let s = ss();
                 s.tool = kind;
-                s.mode = match kind { 3 => Mode::Screen, 6 => Mode::Window, _ => Mode::Region };
+                s.mode = match kind { 3 | 15 => Mode::Screen, 6 | 14 => Mode::Window, _ => Mode::Region };
                 s.hover = if s.mode == Mode::Window { window_at(s.cur) } else { -1 };
                 invalidate_all();
                 return LRESULT(0);
             }
-            if matches!(kind, 3..=8 | 10) {
+            if matches!(kind, 3..=8 | 10 | 13..=15) {
                 if a().count.is_some() {
                     return LRESULT(0); // contagem em andamento
                 }
@@ -2614,6 +2773,23 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
         match m {
             WM_APP_KEY => on_key(w_.0 as u16, l.0 != 0),
             WM_TIMER if w_.0 == T_COUNT => tick_count(),
+            WM_TIMER if w_.0 == T_RECORD => {
+                if let Some(rec) = a().recording.as_mut() {
+                    match rec.child.try_wait() {
+                        Ok(Some(status)) => {
+                            let path = rec.path.clone();
+                            let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+                            a().recording = None;
+                            let ok = status.success() && std::path::Path::new(&path).metadata().map(|m| m.len() > 1024).unwrap_or(false);
+                            if !ok { let _ = std::fs::remove_file(path); }
+                            let _ = KillTimer(h, T_RECORD);
+                            notify_record(if ok { 3 } else { 5 }, elapsed);
+                        }
+                        Err(_) => finish_recording(false),
+                        _ => {}
+                    }
+                }
+            }
             WM_DISPLAYCHANGE => {
                 if !ss().on {
                     destroy_overlays();
@@ -2682,7 +2858,7 @@ fn foto_sombra(caminho: &str) -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut kind, mut clip) = (0, false);
+    let (mut kind, mut clip, mut mic, mut system_audio) = (0, false, false, false);
     for x in &args {
         match x.as_str() {
             "/3" | "--tela" => kind = 3,
@@ -2693,6 +2869,11 @@ fn main() {
             "/8" => kind = 8,
             "/10" => kind = 10,
             "/12" => kind = 12,
+            "/13" => kind = 13,
+            "/14" => kind = 14,
+            "/15" => kind = 15,
+            "/mic" => mic = true,
+            "/system-audio" => system_audio = true,
             "/c" | "--copiar" => clip = true,
             "/sair" | "--sair" => kind = -1,
             _ => {}
@@ -2709,7 +2890,8 @@ fn main() {
                 // já residente: repassa o pedido
                 if let Some(wd) = find_window("SequoiaCapturaMsg") {
                     if kind != 0 {
-                        let _ = PostMessageW(wd, wm_captura, WPARAM(if kind == -1 { 0 } else { kind as usize }), LPARAM(clip as isize));
+                        let flags = (clip as isize) | ((mic as isize) << 1) | ((system_audio as isize) << 2);
+                        let _ = PostMessageW(wd, wm_captura, WPARAM(if kind == -1 { 0 } else { kind as usize }), LPARAM(flags));
                     }
                 }
                 return;
@@ -2742,6 +2924,9 @@ fn main() {
         count: None,
         thumb: None,
         foto: teste,
+        recording: None,
+        rec_mic: mic,
+        rec_system: system_audio,
     });
     if let Some(p) = foto {
         println!("foto: {p} {:?}", foto_barra(&p));
@@ -2763,7 +2948,8 @@ fn main() {
         ensure_cursors();
         ensure_overlays(&monitors());
         if kind > 0 {
-            let _ = PostMessageW(msg, wm_captura, WPARAM(kind as usize), LPARAM(clip as isize));
+            let flags = (clip as isize) | ((mic as isize) << 1) | ((system_audio as isize) << 2);
+            let _ = PostMessageW(msg, wm_captura, WPARAM(kind as usize), LPARAM(flags));
         }
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {

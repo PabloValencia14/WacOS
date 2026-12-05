@@ -240,17 +240,6 @@ fn inject(vk: u32, up: bool) {
     i.Anonymous.ki = KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), dwFlags: KEYBD_EVENT_FLAGS((if up { KEYEVENTF_KEYUP.0 } else { 0 }) | if ext { KEYEVENTF_EXTENDEDKEY.0 } else { 0 }), dwExtraInfo: KEY_MARK, ..Default::default() };
     unsafe { SendInput(&[i], std::mem::size_of::<INPUT>() as i32) };
 }
-pub(crate) fn windows_recording_overlay() {
-    let win = VK_LWIN.0 as u32;
-    let shift = VK_LSHIFT.0 as u32;
-    for key in [win, shift, u32::from(b'R')] {
-        inject(key, false);
-    }
-    for key in [u32::from(b'R'), shift, win] {
-        inject(key, true);
-    }
-}
-
 fn down_now(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(vk.0 as i32) < 0 }
 }
@@ -360,11 +349,12 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let ctrl = down_now(VK_CONTROL);
         let alt = down_now(VK_MENU);
         let print_screen = vk == VK_SNAPSHOT.0 as u32 && !win && !shift && !ctrl;
-        let shortcut = win && shift && matches!(vk, 51..=53 | 83);
+        let shortcut = win && shift && matches!(vk, 51..=53 | 82 | 83);
         if down && !alt && (shortcut || print_screen) && CAPTURA_EXE.load(Ordering::Relaxed) {
             if st.cap_key != vk {
                 st.cap_key = vk;
                 let kind = match vk {
+                    82 => 21,
                     83 if ctrl => 4,
                     51..=53 => vk - u32::from(b'0'),
                     _ => 5,
@@ -648,14 +638,19 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
     let print_screen = is(VK_SNAPSHOT) && !st.win_down && !shift && !ctrl;
     if down && !alt && CAPTURA_EXE.load(Ordering::Relaxed) &&
-        (print_screen || (st.win_down && shift && matches!(vk, 51..=53 | 83)))
+        (print_screen || (st.win_down && shift && matches!(vk, 51..=53 | 82 | 83)))
     {
         // Win+Shift+3/4/5 e Win+Shift+S: a nossa Captura de Tela; com Ctrl, só área de transferência
         if st.cap_key != vk {
             st.cap_key = vk;
             inject(0xE8, false);
             inject(0xE8, true);
-            let kind = match vk { 83 if ctrl => 4, 51..=53 => vk - u32::from(b'0'), _ => 5 };
+            let kind = match vk {
+                82 => 21,
+                83 if ctrl => 4,
+                51..=53 => vk - u32::from(b'0'),
+                _ => 5,
+            };
             post(WM_APP_CAPTURA, kind as usize, ctrl as isize);
         }
         return LRESULT(1);
@@ -1276,20 +1271,27 @@ fn ensure_screenshot() {
 }
 /// 3 tela inteira, 4 região/janela, 5 barra de ferramentas; clip = Ctrl seguro
 pub(crate) fn screenshot(kind: i32, clip: bool) {
-    if kind == 5 && ilha::capture_toolbar(clip) {
+    if matches!(kind, 5 | 21) && ilha::capture_toolbar(clip, kind == 21) {
         return;
     }
+    capture_request(if kind == 21 { 13 } else { kind }, clip as isize);
+}
+
+pub(crate) fn capture_request(kind: i32, flags: isize) {
     unsafe {
         let m = RegisterWindowMessageW(w!("SequoiaCaptura"));
         if let Ok(w_) = FindWindowW(w!("SequoiaCapturaMsg"), None) {
             let mut pid = 0;
             GetWindowThreadProcessId(w_, Some(&mut pid));
             let _ = AllowSetForegroundWindow(pid);
-            let _ = PostMessageW(w_, m, WPARAM(kind as usize), LPARAM(clip as isize));
+            let _ = PostMessageW(w_, m, WPARAM(kind as usize), LPARAM(flags));
             return;
         }
     }
-    let args = format!("/{kind}{}", if clip { " /c" } else { "" });
+    let args = format!("/{kind}{}{}{}",
+        if flags & 1 != 0 { " /c" } else { "" },
+        if flags & 2 != 0 { " /mic" } else { "" },
+        if flags & 4 != 0 { " /system-audio" } else { "" });
     shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), nomes::EXE_SCREENSHOT), &args, "", SW_SHOWNORMAL);
     log!("Captura de Tela aberta agora ({args})");
 }
@@ -1799,6 +1801,10 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     if m == reg_msg("ShellCapturaVisivel") {
         backdrop::capture_visible(w_.0 != 0);
         return LRESULT(1);
+    }
+    if m == reg_msg("ShellCapturaGravacao") {
+        ilha::capture_recording_changed(w_.0 as u8);
+        return LRESULT(0);
     }
     if m == reg_msg("ShellCapturaNotch") {
         ilha::capture_overlay_changed(w_.0 != 0);

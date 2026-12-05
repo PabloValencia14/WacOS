@@ -559,6 +559,9 @@ struct S {
     flow_signal_energy: f64,
     flow_signal_phase: f64,
     flow_signal_last: f64,
+    flow_reveal_preview: String,
+    flow_reveal_at: f64,
+    flow_reveal_start: u32,
     painel_estilo: String,
     /// modo foto: onde a janela estaria (px)
     foto: Option<(f32, f32)>,
@@ -673,6 +676,9 @@ fn s() -> &'static mut S {
         flow_signal_energy: 0.0,
         flow_signal_phase: 0.0,
         flow_signal_last: 0.0,
+        flow_reveal_preview: String::new(),
+        flow_reveal_at: 0.0,
+        flow_reveal_start: 0,
         painel_estilo: "limpo".into(),
         foto: None,
     })
@@ -1699,6 +1705,26 @@ fn t3_measure_h(t: &str, tf: &IDWriteTextFormat, max_w: f32) -> f32 {
         }
     }
 }
+const FLOW_LIVE_TEXT_MAX_H: f32 = 72.0;
+const FLOW_LIVE_PANEL_MAX_H: f32 = 134.0;
+fn flow_live_preview_text(preview: &str) -> String {
+    let preview = preview.trim();
+    if preview.chars().count() > 900 {
+        let tail: String = preview.chars().rev().take(897).collect::<String>().chars().rev().collect();
+        format!("...{tail}")
+    } else {
+        preview.to_string()
+    }
+}
+fn flow_live_body_h(preview: &str) -> f32 {
+    if preview.trim().is_empty() {
+        return 52.0;
+    }
+    let tf = fonte_painel(11.5, DWRITE_FONT_WEIGHT_NORMAL);
+    let _ = unsafe { tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP) };
+    let text_h = t3_measure_h(&flow_live_preview_text(preview), &tf, 312.0).clamp(14.0, FLOW_LIVE_TEXT_MAX_H);
+    (54.0 + text_h + 8.0).min(FLOW_LIVE_PANEL_MAX_H)
+}
 fn t3_prompt_body_h(p: &t3code::PendingPrompt) -> f32 {
     let tf = fonte_painel(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     let _ = unsafe { tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP) };
@@ -1777,12 +1803,65 @@ struct CaptureTools {
     kind: i32,
     selected: i32,
     picker: bool,
+    mic: bool,
+    system_audio: bool,
 }
 
-static CAPTURE_TOOLS: Global<CaptureTools> = Global::new(CaptureTools { clip: false, kind: 4, selected: 2, picker: false });
+static CAPTURE_TOOLS: Global<CaptureTools> = Global::new(CaptureTools { clip: false, kind: 4, selected: 2, picker: false, mic: false, system_audio: false });
 static CAPTURE_TOOLS_OPEN: AtomicBool = AtomicBool::new(false);
 // Prazo mínimo para o seletor nativo assumir o foco ou a captura congelar a tela.
-static CAPTURE_PAUSE: Global<(u64, bool)> = Global::new((0, false));
+static CAPTURE_PAUSE: Global<u64> = Global::new(0);
+
+#[derive(Default)]
+struct CaptureRecording {
+    status: u8,
+    changed_at: u64,
+    elapsed_ms: u64,
+}
+
+static CAPTURE_RECORDING: Global<CaptureRecording> = Global::new(CaptureRecording {
+    status: 0, changed_at: 0, elapsed_ms: 0,
+});
+
+pub(crate) fn capture_recording_changed(status: u8) {
+    if !(1..=5).contains(&status) {
+        return;
+    }
+    let recording = CAPTURE_RECORDING.get();
+    let now = unsafe { GetTickCount64() };
+    if recording.status == 1 {
+        recording.elapsed_ms += now.saturating_sub(recording.changed_at);
+    } else if recording.status != 2 {
+        recording.elapsed_ms = 0;
+    }
+    recording.status = status;
+    recording.changed_at = now;
+    CAPTURE_TOOLS_OPEN.store(false, Ordering::Relaxed);
+    *CAPTURE_PAUSE.get() = 0;
+    unsafe {
+        let w = s().wnd;
+        let affinity = if status <= 2 { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        let _ = SetWindowDisplayAffinity(w, affinity);
+        let back = vidro().back;
+        if !back.is_invalid() {
+            let _ = SetWindowDisplayAffinity(back, affinity);
+        }
+        SetTimer(w, TM_CAPTURE_TOOLS, 200, None);
+    }
+    update();
+    paint();
+}
+
+fn capture_selection_kind(kind: i32, selected: i32) -> i32 {
+    if selected != 5 {
+        return kind;
+    }
+    match kind {
+        6 => 14,
+        3 => 15,
+        _ => 13,
+    }
+}
 
 pub(crate) fn capture_toolbar_active() -> bool {
     CAPTURE_TOOLS_OPEN.load(Ordering::Relaxed)
@@ -1790,39 +1869,39 @@ pub(crate) fn capture_toolbar_active() -> bool {
 
 pub(crate) fn can_redirect_native_snip() -> bool {
     let st = s();
-    st.on && notch() && !st.wnd.is_invalid() && !CAPTURE_PAUSE.get().1 && !crate::bloqueio::active()
+    st.on && notch() && !st.wnd.is_invalid() && CAPTURE_RECORDING.get().status == 0 && !crate::bloqueio::active()
 }
 
 pub(crate) fn recover_capture_toolbar() {
     if can_redirect_native_snip() {
         apply_full(full_on_primary());
-        capture_toolbar(false);
+        capture_toolbar(false, false);
     }
 }
 
-pub(crate) fn capture_toolbar(clip: bool) -> bool {
+pub(crate) fn capture_toolbar(clip: bool, video: bool) -> bool {
     let st = s();
-    if st.wnd.is_invalid() || !st.on || st.full || !notch() || CAPTURE_PAUSE.get().0 != 0 {
+    if CAPTURE_RECORDING.get().status != 0 {
+        return true;
+    }
+    if st.wnd.is_invalid() || !st.on || st.full || !notch() || *CAPTURE_PAUSE.get() != 0 {
         return false;
     }
     if CAPTURE_TOOLS_OPEN.swap(true, Ordering::Relaxed) {
-        close_capture_toolbar();
+        if video { capture_tool_click(5); } else { close_capture_toolbar(); }
         return true;
     }
-    *CAPTURE_TOOLS.get() = CaptureTools { clip, kind: 4, selected: 2, picker: false };
+    *CAPTURE_TOOLS.get() = CaptureTools { clip, kind: 4, selected: if video { 5 } else { 2 }, picker: false, mic: false, system_audio: false };
     st.open_on = false;
     st.peek_on = false;
-    pause_capture_toolbar(6000, false);
+    pause_capture_toolbar();
     crate::principal::screenshot(10, clip);
     true
 }
 
-fn pause_capture_toolbar(ms: u64, video: bool) {
+fn pause_capture_toolbar() {
     unsafe {
-        *CAPTURE_PAUSE.get() = (GetTickCount64() + ms, video);
-        if video {
-            update();
-        }
+        *CAPTURE_PAUSE.get() = GetTickCount64() + 6000;
         let _ = ShowWindow(s().wnd, SW_HIDE);
         vidro_segue();
         let _ = comum::windows::Win32::Graphics::Dwm::DwmFlush();
@@ -1834,13 +1913,12 @@ pub(crate) fn capture_overlay_changed(ready: bool) {
     if !capture_toolbar_active() {
         if ready {
             crate::principal::screenshot(12, false);
-        } else if CAPTURE_PAUSE.get().1 {
-            crate::principal::windows_recording_overlay();
+
         }
         return;
     }
     CAPTURE_TOOLS_OPEN.store(ready, Ordering::Relaxed);
-    *CAPTURE_PAUSE.get() = (0, false);
+    *CAPTURE_PAUSE.get() = 0;
     unsafe {
         let w = s().wnd;
         let _ = KillTimer(w, TM_CAPTURE_TOOLS);
@@ -1849,6 +1927,9 @@ pub(crate) fn capture_overlay_changed(ready: bool) {
             let _ = SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
         if ready {
+            if CAPTURE_TOOLS.get().selected == 5 {
+                crate::principal::capture_request(13, 0);
+            }
             SetTimer(w, TM_CAPTURE_TOOLS, 120, None);
         }
     }
@@ -1866,28 +1947,36 @@ fn capture_tool_click(action: i32) {
     match action {
         0 => close_capture_toolbar(),
         1 => { tools.picker = !tools.picker; update(); paint(); }
-        2 | 3 | 4 | 6 | 7 | 8 => {
-            if matches!(action, 3 | 4 | 6) { tools.kind = action; }
+        2 | 3 | 4 | 5 | 6 | 7 | 8 | 19 | 20 => {
+            if matches!(action, 3 | 4 | 6) {
+                tools.kind = action;
+            } else if action == 19 {
+                tools.mic = !tools.mic;
+            } else if action == 20 {
+                tools.system_audio = !tools.system_audio;
+            } else {
+                tools.selected = action;
+            }
             tools.picker = false;
-            tools.selected = if action == 7 || action == 8 { action } else { 2 };
-            crate::principal::screenshot(if action == 2 { tools.kind } else { action }, tools.clip);
+            let mode = if matches!(tools.selected, 7 | 8) { tools.selected }
+                else { capture_selection_kind(tools.kind, tools.selected) };
+            let flags = (tools.clip as isize) | ((tools.mic as isize) << 1) | ((tools.system_audio as isize) << 2);
+            crate::principal::capture_request(mode, flags);
             update();
             paint();
         }
-        5 => {
-            CAPTURE_TOOLS_OPEN.store(false, Ordering::Relaxed);
-            pause_capture_toolbar(2400, true);
-            crate::principal::screenshot(12, false);
-        }
+        16..=18 => crate::principal::screenshot(action, false),
         _ => {}
     }
 }
 
 fn want() -> Mode {
     let st = s();
-    let (pause, video) = *CAPTURE_PAUSE.get();
-    if pause != 0 {
-        return if video { Mode::Hidden } else { st.mode };
+    if *CAPTURE_PAUSE.get() != 0 {
+        return st.mode;
+    }
+    if CAPTURE_RECORDING.get().status != 0 && st.on && !st.full && notch() {
+        return Mode::CaptureTools;
     }
     if capture_toolbar_active() && st.on && !st.full && notch() {
         return Mode::CaptureTools;
@@ -2020,7 +2109,9 @@ fn size_of(m: Mode) -> Size {
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
     let t3w = if t3_active() { 30.0 } else { 0.0 };
     if m == Mode::CaptureTools {
-        let extra = if CAPTURE_TOOLS.get().picker { 84.0 } else { 0.0 };
+        let tools = CAPTURE_TOOLS.get();
+        let extra = (if tools.picker { 84.0 } else { 0.0 })
+            + (if tools.selected == 5 && CAPTURE_RECORDING.get().status == 0 { 30.0 } else { 0.0 });
         return sz(352.0, st.bar_pt + 42.0 + extra, 10.0, 20.0);
     }
     if m == Mode::Open && ia().grande {
@@ -2046,8 +2137,7 @@ fn size_of(m: Mode) -> Size {
         };
     }
     if m == Mode::FlowLive {
-        let has_prev = !st.flow.live.preview.trim().is_empty();
-        let body_h = if has_prev { 86.0 } else { 52.0 };
+        let body_h = flow_live_body_h(&st.flow.live.preview);
         return if !notch() {
             sz(344.0, body_h, 24.0, 24.0)
         } else if liquid::leopard() {
@@ -4005,7 +4095,7 @@ unsafe fn draw_flow_signal(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, l
 unsafe fn draw_flow_live(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let st = s();
     let f = fonts();
-    let live = &st.flow.live;
+    let live = st.flow.live.clone();
     let top = b.top + if notch() { st.bar_pt } else { 0.0 };
     let (l, r) = (b.left + 16.0, b.right - 16.0);
     let cy = top + 25.0;
@@ -4042,7 +4132,7 @@ unsafe fn draw_flow_live(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: 
     match live.state {
         flow::LiveState::Recording | flow::LiveState::Processing => {
             let width = (if live.state == flow::LiveState::Processing { 124.0_f32 } else { 224.0 }).min(wave_w);
-            draw_flow_signal(dc, br, wave_l + (wave_w - width) / 2.0, cy, width, live);
+            draw_flow_signal(dc, br, wave_l + (wave_w - width) / 2.0, cy, width, &live);
         }
         flow::LiveState::Success => {
             text(dc, br, &tr_pick("Ditado pronto", "Dictation ready"), &f.small, rf(wave_l, cy - 9.0, wave_r, cy + 9.0), hexcor(0xb9e957, 1.0));
@@ -4052,15 +4142,40 @@ unsafe fn draw_flow_live(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: 
 
     let prev = live.preview.trim();
     if !prev.is_empty() && b.bottom - (top + 48.0) >= 18.0 {
-        let shown = if prev.chars().count() > 110 {
-            let tail: String = prev.chars().rev().take(107).collect::<String>().chars().rev().collect();
-            format!("...{tail}")
-        } else {
-            prev.to_string()
-        };
+        let shown = flow_live_preview_text(prev);
         let tf = fonte_painel(11.5, DWRITE_FONT_WEIGHT_NORMAL);
         let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-        text(dc, br, &shown, &tf, rf(l, top + 46.0, r, b.bottom - 8.0), ink);
+        let changed = st.flow_reveal_preview != shown;
+        if changed {
+            let common = st.flow_reveal_preview.chars().zip(shown.chars()).take_while(|(a, b)| a == b).count();
+            st.flow_reveal_start = shown.chars().take(common).map(char::len_utf16).sum::<usize>() as u32;
+            st.flow_reveal_preview.clone_from(&shown);
+            st.flow_reveal_at = anim::now();
+        }
+        let rect = rf(l, top + 46.0, r, (top + 46.0 + FLOW_LIVE_TEXT_MAX_H).min(b.bottom - 8.0));
+        let utf16 = w(&shown);
+        if let Ok(layout) = ui::dw().CreateTextLayout(&utf16, &tf, r - l, FLOW_LIVE_TEXT_MAX_H) {
+            let elapsed = (anim::now() - st.flow_reveal_at).max(0.0);
+            let start = st.flow_reveal_start.min(utf16.len() as u32);
+            if elapsed < 560.0 && start < utf16.len() as u32 {
+                let progress = (elapsed / 560.0) as f32;
+                let gray = 0x626a70;
+                let target = 0xf1f4e8;
+                let channel = |shift: u32| {
+                    let a = ((gray >> shift) & 0xff) as f32;
+                    let z = ((target >> shift) & 0xff) as f32;
+                    (a + (z - a) * progress).round() as u32
+                };
+                let fade = (channel(16) << 16) | (channel(8) << 8) | channel(0);
+                if let Ok(effect) = dc.CreateSolidColorBrush(&hexcor(fade, 1.0), None) {
+                    let _ = layout.SetDrawingEffect(&effect, DWRITE_TEXT_RANGE { startPosition: start, length: utf16.len() as u32 - start });
+                }
+            }
+            br.SetColor(&tinta(&ink));
+            dc.DrawTextLayout(pt(rect.left, rect.top), &layout, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        } else {
+            text(dc, br, &shown, &tf, rect, ink);
+        }
     }
 }
 
@@ -8258,7 +8373,53 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
     let d = rf(0.0, 0.0, (b.right - b.left) / z, (b.bottom - top0) / z);
     escalado(dc, z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
 }
+unsafe fn draw_capture_recording(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let rec = CAPTURE_RECORDING.get();
+    let f = fonts();
+    let y = b.top + 10.0;
+    let x = (b.left + b.right - 304.0) / 2.0;
+    let status = match rec.status {
+        1 => notch_text("Gravando", "Recording", "Grabando"),
+        2 => notch_text("Em pausa", "Paused", "En pausa"),
+        3 => notch_text("Vídeo salvo", "Recording saved", "Grabación guardada"),
+        4 => notch_text("Gravação descartada", "Recording discarded", "Grabación descartada"),
+        _ => notch_text("Não foi possível gravar", "Could not record", "No se pudo grabar"),
+    };
+    text(dc, br, &status, &f.sub, rf(x + 4.0, y, x + 157.0, y + 32.0), WHITE);
+    if rec.status > 2 {
+        return;
+    }
+    let seconds = (rec.elapsed_ms + if rec.status == 1 { GetTickCount64().saturating_sub(rec.changed_at) } else { 0 }) / 1000;
+    let elapsed = format!("{}:{:02}", seconds / 60, seconds % 60);
+    text(dc, br, &elapsed, &f.small, rf(x + 4.0, y + 33.0, x + 100.0, b.bottom - 3.0), hexcor(NOTCH_TEXT_SECONDARY, 1.0));
+    let pause = if rec.status == 2 { 0xE768 } else { 0xE769 };
+    for (i, (action, icon)) in [(17, pause), (16, 0xE71A), (18, 0xE74D)].into_iter().enumerate() {
+        let l = x + 170.0 + i as f32 * 45.0;
+        let r = rf(l, y, l + 39.0, y + 33.0);
+        let hovered = s().hover_hit == HitId::CaptureTool && s().hover_arg == action;
+        if hovered || action == 16 {
+            br.SetColor(&hexcor(if hovered { NOTCH_CONTROL_PRESSED } else { NOTCH_CONTROL_SELECTED }, 1.0));
+            dc.FillRoundedRectangle(&comum::rr(r, 7.0, 7.0), br);
+        }
+        glyph(dc, br, icon, &f.icon_l, r, if action == 16 { hexcor(0xff8177, 1.0) } else { WHITE });
+        add_hit(HitId::CaptureTool, r, action);
+        if hovered {
+            let hint = match action {
+                16 => notch_text("Parar e salvar", "Stop and save", "Detener y guardar"),
+                17 if rec.status == 2 => notch_text("Retomar", "Resume", "Reanudar"),
+                17 => notch_text("Pausar", "Pause", "Pausar"),
+                _ => notch_text("Descartar", "Discard", "Descartar"),
+            };
+            text(dc, br, &hint, &f.small_r, rf(x + 125.0, y + 33.0, x + 300.0, b.bottom - 3.0), hexcor(NOTCH_TEXT_SECONDARY, 1.0));
+        }
+    }
+}
+
 unsafe fn draw_capture_tools(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    if CAPTURE_RECORDING.get().status != 0 {
+        draw_capture_recording(dc, br, b);
+        return;
+    }
     let state = CAPTURE_TOOLS.get();
     let f = fonts();
     let origin = (b.left + b.right - 304.0) / 2.0;
@@ -8270,7 +8431,7 @@ unsafe fn draw_capture_tools(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     };
     let captions = [
         notch_text("Capturar imagem", "Take screenshot", "Capturar imagen"),
-        notch_text("Gravar com o Windows", "Record with Windows", "Grabar con Windows"),
+        notch_text("Gravar tela", "Record screen", "Grabar pantalla"),
         label(state.kind),
         notch_text("Copiar texto da tela", "Copy text from screen", "Copiar texto de la pantalla"),
         notch_text("Copiar cor em HEX", "Copy color as HEX", "Copiar color en HEX"),
@@ -8280,6 +8441,9 @@ unsafe fn draw_capture_tools(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let instruction = match (state.selected, state.kind) {
         (7, _) => notch_text("Selecione o texto", "Select an area with text", "Selecciona un área con texto"),
         (8, _) => notch_text("Clique em uma cor", "Click a colour", "Haz clic en un color"),
+        (5, 6) => notch_text("Escolha a janela para gravar", "Choose a window to record", "Elige la ventana que quieres grabar"),
+        (5, 3) => notch_text("Escolha a tela para gravar", "Choose a display to record", "Elige la pantalla que quieres grabar"),
+        (5, _) => notch_text("Selecione a área para gravar", "Select an area to record", "Selecciona el área que quieres grabar"),
         (_, 3) => notch_text("Escolha uma tela", "Choose a display", "Elige una pantalla"),
         (_, 6) => notch_text("Escolha uma janela", "Choose a window", "Elige una ventana"),
         _ => notch_text("Arraste para recortar", "Drag to select an area", "Arrastra para recortar"),
@@ -8310,9 +8474,29 @@ unsafe fn draw_capture_tools(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         add_hit(HitId::CaptureTool, r, action);
         x += width + 6.0;
     }
+    let audio_height = if state.selected == 5 { 30.0 } else { 0.0 };
+    if audio_height > 0.0 {
+        let captions = [
+            (19, state.mic, notch_text("Microfone", "Microphone", "Micrófono")),
+            (20, state.system_audio, notch_text("Áudio do sistema", "System audio", "Audio del sistema")),
+        ];
+        for (i, (action, active, caption)) in captions.into_iter().enumerate() {
+            let l = origin + i as f32 * 155.0;
+            let r = rf(l, y + 37.0, l + 149.0, y + 63.0);
+            let hovered = s().hover_hit == HitId::CaptureTool && s().hover_arg == action;
+            if hovered || active {
+                br.SetColor(&hexcor(if active { NOTCH_CONTROL_SELECTED } else { NOTCH_CONTROL_HOVER }, 1.0));
+                dc.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), br);
+            }
+            let ink = if active { acento_wacos() } else { WHITE };
+            glyph(dc, br, if active { 0xE73E } else { 0xE739 }, &f.icon_s, rf(r.left, r.top, r.left + 24.0, r.bottom), ink);
+            text(dc, br, &caption, &f.small, rf(r.left + 25.0, r.top, r.right - 5.0, r.bottom), ink);
+            add_hit(HitId::CaptureTool, r, action);
+        }
+    }
     if state.picker {
         for (row, kind) in [4, 6, 3].into_iter().enumerate() {
-            let top = y + 38.0 + row as f32 * 25.0;
+            let top = y + 38.0 + audio_height + row as f32 * 25.0;
             let r = rf(origin + 80.0, top, origin + 220.0, top + 24.0);
             let hover = s().hover_hit == HitId::CaptureTool && s().hover_arg == kind;
             if hover || kind == state.kind {
@@ -8327,7 +8511,7 @@ unsafe fn draw_capture_tools(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
             add_hit(HitId::CaptureTool, r, kind);
         }
     } else {
-        text(dc, br, caption, &f.small_c, rf(b.left + 5.0, y + 35.0, b.right - 5.0, b.bottom - 4.0),
+        text(dc, br, caption, &f.small_c, rf(b.left + 5.0, y + 35.0 + audio_height, b.right - 5.0, b.bottom - 4.0),
              hexcor(NOTCH_TEXT_SECONDARY, 1.0));
     }
 }
@@ -9388,21 +9572,27 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER if wp.0 == TM_CAPTURE_TOOLS => {
-            let (until, video) = *CAPTURE_PAUSE.get();
+            let until = *CAPTURE_PAUSE.get();
+            let recording = CAPTURE_RECORDING.get();
+            if recording.status != 0 {
+                if recording.status > 2 && GetTickCount64().saturating_sub(recording.changed_at) >= 3000 {
+                    recording.status = 0;
+                    let _ = KillTimer(h, TM_CAPTURE_TOOLS);
+                    update();
+                } else if st.mode == Mode::CaptureTools {
+                    paint();
+                }
+                return LRESULT(0);
+            }
             if until == 0 && capture_toolbar_active() && st.mode == Mode::CaptureTools {
                 let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 return LRESULT(0);
             }
             if GetTickCount64() >= until {
-                let mut pid = 0;
-                GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
-                let exe = if video && pid != 0 { apps::exe_of_pid(pid) } else { String::new() };
-                if !["snippingtool.exe", "screenclippinghost.exe"].iter().any(|name| exe.to_ascii_lowercase().ends_with(name)) {
-                    if capture_toolbar_active() { close_capture_toolbar(); }
-                    let _ = KillTimer(h, TM_CAPTURE_TOOLS);
-                    *CAPTURE_PAUSE.get() = (0, false);
-                    update();
-                }
+                if capture_toolbar_active() { close_capture_toolbar(); }
+                let _ = KillTimer(h, TM_CAPTURE_TOOLS);
+                *CAPTURE_PAUSE.get() = 0;
+                update();
             }
             return LRESULT(0);
         }
