@@ -100,7 +100,7 @@ const TM_SAIDA: usize = 143;
 const TM_CONT: usize = 145;
 /// a escuta do nome conferida a cada 5 s: com a IA parada e o nome ligado, se a escuta morreu, liga de novo (issue #561)
 const TM_PALAVRA: usize = 146;
-const TM_T3: usize = 147;
+const TM_T3: usize = 149;
 const TM_CAPTURE_TOOLS: usize = 148;
 const WM_IL_T3: u32 = WM_APP + 79;
 const WM_IL_FLOW: u32 = WM_APP + 80;
