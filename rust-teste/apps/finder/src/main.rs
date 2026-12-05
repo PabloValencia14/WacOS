@@ -8,7 +8,7 @@
 //! e embutido (MacDialogo.dll) do C++ ficaram com a barra nativa, abandonada (não entram no build).
 //!
 //!   WacOSFinder.exe [pasta|arquivo] [--lista|--colunas|--galeria] [--grupos] [--opcoes] [--info] [--aba <pasta>]
-//!                   [--ql <arquivo>] [--buscar <texto>] [--buscar-aqui <texto>] [--spotlight] [--etiqueta <n>]
+//!                   [--new-instance] [--ql <arquivo>] [--buscar <texto>] [--buscar-aqui <texto>] [--spotlight] [--etiqueta <n>]
 //!                   [--escolher abrir|salvar|pasta --tipos "Texto|*.txt||Todos|*.*" --nome x --resultado arq --pai hwnd]
 //!                   [--marcar <arquivo> <cor>] [--padrao on|off|status [--quieto]] [--info-admin <caminho> x y]
 //!   foto (sem abrir janela e sem gravar nada da pessoa):
@@ -21,6 +21,7 @@ mod abrircom; // Sempre Abrir Com (issue #478)
 mod acoes;
 mod base;
 mod busca;
+mod conflito; // GitLab #6: o alerta de nome repetido do Finder
 mod cover;
 mod desenho;
 mod drop;
@@ -2251,7 +2252,7 @@ unsafe fn on_launch_request(cd: &COPYDATASTRUCT) -> LRESULT {
 /// devolver o mesmo código de saída. Custa só abrir e fechar este processo. None: sem reserva (segue normal)
 fn forward_to_reserve() -> Option<i32> {
     let cmd = unsafe { comum::windows::Win32::System::Environment::GetCommandLineW().to_string().unwrap_or_default() };
-    if ["--reserva", "--marcar", "--padrao", "--info-admin", "--foto", "--info-foto", "--teste-busca"].iter().any(|k| cmd.contains(k)) {
+    if ["--reserva", "--marcar", "--padrao", "--info-admin", "--info-arquivo", "--foto", "--info-foto", "--teste-busca"].iter().any(|k| cmd.contains(k)) {
         return None; // administrador: nunca a reserva (ela não é elevada); foto: sem janela
     }
     let escolher = cmd.contains("--escolher"); // Abrir/Salvar: sempre uma janela própria, sem fila nem repetição
@@ -2299,6 +2300,7 @@ fn forward_to_reserve() -> Option<i32> {
 // mesmo pedido acabou de ser atendido (DEDUP_MS) e, se sim, só traz aquela janela para a frente e sai.
 const COPY_REPETIDO: usize = 0x4152_5144; // 'ARQD'
 const DEDUP_MS: u32 = 1500;
+static STANDALONE: AtomicBool = AtomicBool::new(false);
 /// o último pedido que esta janela atendeu: (argumentos normalizados, hora)
 static ULTIMO: Global<(String, u32)> = Global::new((String::new(), 0));
 /// o mutex "abrindo" deste processo, enquanto ele o tem
@@ -2314,7 +2316,7 @@ fn marcar_pedido(args: &[String]) {
 unsafe fn pedido_repetido(cmd: &str) -> bool {
     let h = s().hwnd;
     let (k, t) = ULTIMO.get().clone();
-    if em_reserva() || s().pick.on || h.0.is_null() || t == 0 || GetTickCount().wrapping_sub(t) > DEDUP_MS || !IsWindowVisible(h).as_bool() {
+    if STANDALONE.load(Ordering::Relaxed) || em_reserva() || s().pick.on || h.0.is_null() || t == 0 || GetTickCount().wrapping_sub(t) > DEDUP_MS || !IsWindowVisible(h).as_bool() {
         return false;
     }
     if chave_pedido(&args_da_linha(cmd)) != k {
@@ -2475,8 +2477,23 @@ fn resolve_start(l: &mut Launch) -> bool {
         *st = known_folder(&FOLDERID_Profile);
     }
     let p = std::path::PathBuf::from(&*st);
+    if p.is_file() && l.abrir && !modo_foto() && acoes::is_zip(st) {
+        // GitLab #6: "Abrir com > Finder" num .zip expande ao lado (pasta com o nome do zip) e abre o resultado, como o
+        // Finder do C++ (build-65 e antes); o porte em Rust mandava para o Explorador
+        if let Some(d) = acoes::expand_one(st) {
+            *st = d;
+            if std::path::Path::new(&*st).is_dir() {
+                return true;
+            }
+            l.abrir = false; // o zip tinha um arquivo só: abre a pasta com ele selecionado
+        }
+    }
+    let p = std::path::PathBuf::from(&*st);
     if p.is_file() {
         if l.abrir && !modo_foto() {
+            if acoes::is_archive(st) && acoes::launch_archive("--open", std::slice::from_ref(st)) {
+                return false;
+            }
             // "abrir" um arquivo que o Windows trata como pasta (.zip, .cab, .iso...): o Explorador abre
             shell_open("explorer.exe", Some(&format!("\"{st}\"")));
             return false;
@@ -2518,6 +2535,11 @@ fn apply_launch(l: &Launch) {
         if !s().pick.owner.0.is_null() && !modo_foto() {
             unsafe {
                 SetWindowLongPtrW(s().hwnd, GWLP_HWNDPARENT, s().pick.owner.0 as isize); // fica na frente do programa
+                // Discord (Flying pig, recorte do QQ): quem pede é uma janela "sempre na frente" em tela cheia; sem
+                // isso o Salvar abria atrás dela e o programa parecia não reagir ao botão
+                if GetWindowLongW(s().pick.owner, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+                    let _ = SetWindowPos(s().hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
             }
         }
         if s().pick.mode == 1 {
@@ -2685,10 +2707,14 @@ unsafe fn foto_gfx(out: &str, fw: f32, fh: f32) -> Result<()> {
     app2d::salvar_png(&bmp, out)
 }
 fn main() {
-    if let Some(code) = forward_to_reserve() {
-        std::process::exit(code); // a reserva assumiu
-    }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let standalone = args.iter().any(|arg| arg == "--new-instance");
+    STANDALONE.store(standalone, Ordering::Relaxed);
+    if !standalone {
+        if let Some(code) = forward_to_reserve() {
+            std::process::exit(code); // a reserva assumiu
+        }
+    }
     let val = |k: &str| args.iter().find_map(|x| x.strip_prefix(k).map(|v| v.to_string()));
     let tem = |k: &str| args.iter().any(|x| x == k);
     RESERVA.store(tem("--reserva"), Ordering::Relaxed);
@@ -2707,6 +2733,18 @@ fn main() {
         let y = args.get(i + 3).and_then(|v| v.parse().ok()).unwrap_or(0);
         let fam = pick_family(&["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"]);
         info::show(&path, HWND::default(), &fam, app2d::dark(), true, x, y);
+        app2d::run();
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--info-arquivo") {
+        // só o Obter Informações de um item (o Shell, no lugar da folha Propriedades do Windows: propriedades_mac=1);
+        // o processo sai quando a janela fecha
+        let path = args.get(i + 1).cloned().unwrap_or_default();
+        let x = args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(i32::MIN);
+        let y = args.get(i + 3).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let fam = pick_family(&["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"]);
+        info::avulsa();
+        info::show(&path, HWND::default(), &fam, app2d::dark(), false, x, y);
         app2d::run();
         return;
     }

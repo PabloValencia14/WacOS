@@ -5,15 +5,21 @@
 //! desfocada por baixo da busca e da barra de ferramentas no Tahoe, a sombra própria e o acrílico do DWM atrás da
 //! lateral do Sequoia); aqui a lateral e o painel de vidro do Tahoe levam a cor do vidro, chapada, e a barra de cima é
 //! opaca. A rolagem anda num temporizador (o C++ espera cada quadro do compositor com o DwmFlush numa thread).
-//!   WacOSSettings.exe [--pagina=<id>|ms-settings:...] [--foto <pasta> [--tema=sequoia|tahoe|golden|leopard] [--escuro]]
+//!   WacOSSettings.exe [--pagina=<id>|ms-settings:...] [--nova-janela] [--foto <pasta> [--tema=sequoia|tahoe|golden|leopard] [--escuro]]
 #![windows_subsystem = "windows"]
 
+mod acessibilidade;
+mod accessibility_keyboard;
 mod excluidas;
 mod modelo;
 mod paginas;
 mod paginas2;
 mod paginas3;
+mod mouse;
 mod sistema;
+mod storage;
+mod storage_cache;
+mod storage_scan;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
@@ -209,6 +215,7 @@ struct App {
     sheet: Sheet,
     hits: Vec<Hit>,
     drag: (i32, i32, RectF),
+    slider_preview: Option<f32>,
     toggle_anim: HashMap<String, (u32, bool)>,
     side_visible: Vec<usize>,
     barra_ate: u32,
@@ -233,14 +240,17 @@ static SETTINGS: Global<BTreeMap<String, String>> = Global::new(BTreeMap::new())
 static SETTINGS_PATH: Global<String> = Global::new(String::new());
 static SLIDE: Global<(bool, u32, String)> = Global::new((false, 0, String::new())); // arrastando, último envio, chave pendente
 static AJUSTES_ERRO_AVISADO: AtomicBool = AtomicBool::new(false);
-fn load_settings() {
+fn load_settings() -> bool {
     // sem conseguir abrir (arquivo trocado naquele instante), fica o que já estava lido
     if modo_foto() {
-        return;
+        return false;
     }
     if let Ok(m) = ajustes::ler(std::path::Path::new(SETTINGS_PATH.get().as_str())) {
+        let changed = *SETTINGS.get() != m;
         *SETTINGS.get() = m;
+        return changed;
     }
+    false
 }
 pub fn setting(k: &str, def: &str) -> String {
     SETTINGS.get().get(k).cloned().unwrap_or_else(|| def.to_string())
@@ -437,17 +447,27 @@ pub fn select_side_id(id: &str) {
 }
 /// todo texto das páginas passa por aqui: o idioma (Geral > Idioma) se aplica no desenho
 pub fn text(c: &Ctx, s: &str, r: RectF, tf: &IDWriteTextFormat, cor: Cor) {
+    text_raw(c, &tr(s), r, tf, cor);
+}
+/// o texto já traduzido (ou que não se traduz: números, nomes); a !43 chamava de text_literal
+fn text_literal(c: &Ctx, s: &str, r: RectF, tf: &IDWriteTextFormat, cor: Cor) {
+    text_raw(c, s, r, tf, cor);
+}
+pub fn text_raw(c: &Ctx, s: &str, r: RectF, tf: &IDWriteTextFormat, cor: Cor) {
     if s.is_empty() {
         return;
     }
     unsafe {
         c.br.SetColor(&cor);
-        c.rt.DrawText(&w(&tr(s)), tf, &r, &c.br, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+        c.rt.DrawText(&w(s), tf, &r, &c.br, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
     }
 }
 pub fn text_width(s: &str, tf: &IDWriteTextFormat) -> f32 {
+    text_width_literal(&tr(s), tf)
+}
+fn text_width_literal(s: &str, tf: &IDWriteTextFormat) -> f32 {
     unsafe {
-        let Ok(l) = dw().CreateTextLayout(&w(&tr(s)), tf, 4000.0, 100.0) else { return 0.0 };
+        let Ok(l) = dw().CreateTextLayout(&w(s), tf, 4000.0, 100.0) else { return 0.0 };
         let mut m = DWRITE_TEXT_METRICS::default();
         let _ = l.GetMetrics(&mut m);
         m.widthIncludingTrailingWhitespace
@@ -639,6 +659,14 @@ pub fn bitmap_from_file(path: &str, max_px: u32) -> Option<ID2D1Bitmap> {
         return None;
     }
     let key = format!("{path}|{max_px}");
+    let path = path.to_owned();
+    bitmap_cached(key, move || load_pixels(&path, max_px))
+}
+
+fn bitmap_cached(
+    key: String,
+    load: impl FnOnce() -> Option<(u32, u32, Vec<u8>)> + Send + 'static,
+) -> Option<ID2D1Bitmap> {
     if let Some(b) = BMP_D2D.get().get_or_insert_with(HashMap::new).get(&key) {
         return Some(b.clone());
     }
@@ -654,14 +682,17 @@ pub fn bitmap_from_file(path: &str, max_px: u32) -> Option<ID2D1Bitmap> {
         None => {
             if modo_foto() {
                 // a foto espera a imagem (sem a thread)
-                let r = load_pixels(path, max_px);
-                BMP_PX.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, r);
-                return bitmap_from_file(path, max_px);
+                let (w_, h, pixels) = load()?;
+                let rt = a().rt.clone()?;
+                let bitmap = unsafe { bitmap_bgra(&rt, w_, h, &pixels) }?;
+                BMP_PX.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), Some((w_, h, pixels)));
+                BMP_D2D.get().get_or_insert_with(HashMap::new).insert(key, bitmap.clone());
+                return Some(bitmap);
             }
             if !BMP_PENDING.lock().unwrap().get_or_insert_with(HashSet::new).insert(key.clone()) {
                 return None;
             }
-            let (path, h) = (path.to_string(), HWND_ATOM.load(Ordering::Relaxed));
+            let h = HWND_ATOM.load(Ordering::Relaxed);
             std::thread::spawn(move || {
                 // no máximo 3 de cada vez: os papéis de parede do Mac têm até 8K
                 static SEM: Mutex<i32> = Mutex::new(0);
@@ -674,10 +705,11 @@ pub fn bitmap_from_file(path: &str, max_px: u32) -> Option<ID2D1Bitmap> {
                     drop(n);
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let res = Box::new(BmpResult { key, px: load() });
+                if com.is_ok() {
+                    unsafe { CoUninitialize() };
                 }
-                let res = Box::new(BmpResult { key, px: load_pixels(&path, max_px) });
                 *SEM.lock().unwrap() -= 1;
                 let raw = Box::into_raw(res);
                 unsafe {
@@ -914,6 +946,9 @@ fn rolo_px() -> f32 {
 fn show_page() {
     if a().hist_at < 0 {
         return;
+    }
+    if a().slider_preview.is_some() {
+        finish_slider(false);
     }
     let items = sidebar_items();
     let e = &mut a().hist[a().hist_at as usize];
@@ -1328,7 +1363,36 @@ fn draw_slider(c: &Ctx, r: &Row, row: RectF, arrastando: bool) {
 fn row_key(g: usize, r: usize) -> String {
     format!("{}#{g}#{r}", a().page.title)
 }
+fn draw_number_slider(c: &Ctx, r: &Row, row: RectF, gi: i32, ri: i32) {
+    let left = row.left + 12.0;
+    let right = row.right - 12.0;
+    let cy = row.top + 46.0;
+    let label_color = if r.enabled { c.text } else { c.text3 };
+    text(c, &r.label, rf(left, row.top + 5.0, right, row.top + 29.0), &c.body, label_color);
+    let preview = if a().drag.0 == gi && a().drag.1 == ri { a().slider_preview } else { None };
+    let current = preview.or_else(|| r.get_f.as_ref().map(|get| get())).unwrap_or(r.min);
+    let value = r.slider_readout.as_ref().map(|readout| readout(current)).unwrap_or_default();
+    let value_left = right - 58.0;
+    let track = rf(left + 8.0, cy - 2.0, value_left - 16.0, cy + 2.0);
+    let fraction = ((current - r.min) / (r.max - r.min)).clamp(0.0, 1.0);
+    let thumb = track.left + fraction * (track.right - track.left);
+    unsafe {
+        fill_rr(c, track, 2.0, c.control);
+        if r.enabled {
+            fill_rr(c, rf(track.left, track.top, thumb, track.bottom), 2.0, c.accent);
+        }
+        fill_ellipse(c, pt(thumb, cy), 7.0, if r.enabled { c.accent } else { c.text3 });
+    }
+    if r.enabled {
+        a().hits.push(hit(H::Slider, rf(track.left - 10.0, cy - 12.0, track.right + 10.0, cy + 12.0), gi, ri));
+    }
+    text_literal(c, &value, rf(value_left, cy - 12.0, right, cy + 12.0), &c.note, label_color);
+}
 fn draw_row(c: &Ctx, r: &Row, rr_: RectF, gi: usize, ri: usize) {
+    if r.slider_readout.is_some() {
+        draw_number_slider(c, r, rr_, gi as i32, ri as i32);
+        return;
+    }
     let mut x = rr_.left + 10.0;
     let (mut tx, mut tx2) = (c.text, c.text2);
     if !r.enabled {
@@ -1474,8 +1538,9 @@ fn draw_row(c: &Ctx, r: &Row, rr_: RectF, gi: usize, ri: usize) {
                 let v = r.value.as_ref().map(|f| f()).unwrap_or_default();
                 if !v.is_empty() {
                     let _ = body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                    let w_ = text_width(&v, &body).min((rr_.right - rr_.left) * 0.62);
-                    text(c, &v, rf(right - w_ - 1.0, rr_.top, right, rr_.bottom), &body, tx2);
+                    let display = if r.literal_value { v } else { tr(&v) };
+                    let w_ = text_width_literal(&display, &body).min((rr_.right - rr_.left) * 0.62);
+                    text_literal(c, &display, rf(right - w_ - 1.0, rr_.top, right, rr_.bottom), &body, tx2);
                     let _ = body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                     right -= w_ + 12.0;
                 }
@@ -1604,6 +1669,12 @@ fn draw_search(c: &Ctx, pal: &Pal) {
     }
     a().hits.push(hit(H::Search, sr, -1, -1));
 }
+fn sidebar_clip(m: M, hh: f32) -> RectF {
+    let top = m.search_y + SEARCH_H + 6.0;
+    let bottom = hh - if a().tahoe && !golden() { 9.0 } else { 0.0 };
+    rf(0.0, top, m.side_w, bottom.max(top))
+}
+
 fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
     let m = a().m;
     let panel = if golden() { rf(0.0, 0.0, m.side_w - 0.5, hh) } else { panel_rect(hh) };
@@ -1803,6 +1874,9 @@ fn leo_detail_h(r: &Row, w_: f32) -> f32 {
     }
 }
 fn leo_row_h(r: &Row, col_w: f32) -> f32 {
+    if r.slider_readout.is_some() {
+        return r.height;
+    }
     if r.kind == Kind::Custom {
         return if r.height > 0.0 { r.height } else { 40.0 };
     }
@@ -1810,6 +1884,10 @@ fn leo_row_h(r: &Row, col_w: f32) -> f32 {
     base + leo_detail_h(r, col_w - if r.kind == Kind::Toggle { 20.0 } else { 0.0 })
 }
 fn leo_row(c: &Ctx, r: &Row, rr_: RectF, x0: f32, col_x: f32, gi: usize, ri: usize) {
+    if r.slider_readout.is_some() {
+        draw_number_slider(c, r, rr_, gi as i32, ri as i32);
+        return;
+    }
     let ink = col(0.0, 0.0, 0.0, if r.enabled { 0.88 } else { 0.35 });
     let gray = col(0.0, 0.0, 0.0, if r.enabled { 0.55 } else { 0.3 });
     let (gi_, ri_) = (gi as i32, ri as i32);
@@ -1879,7 +1957,10 @@ fn leo_row(c: &Ctx, r: &Row, rr_: RectF, x0: f32, col_x: f32, gi: usize, ri: usi
             }
             Kind::Link => {
                 // abre um painel/folha: botão "Nome…"
-                let t = format!("{}…", tr(&r.label));
+                let mut t = tr(&r.label);
+                if !t.ends_with('…') && !t.ends_with("...") {
+                    t.push('…');
+                }
                 let w_ = (text_width(&t, &lf_t) + 30.0).max(80.0);
                 let b = rf(col_x, cy - 10.0, col_x + w_, cy + 10.0);
                 leo_pill(c, b, &t, r.enabled, false);
@@ -1892,7 +1973,8 @@ fn leo_row(c: &Ctx, r: &Row, rr_: RectF, x0: f32, col_x: f32, gi: usize, ri: usi
             Kind::Value => {
                 right_label();
                 let v = r.value.as_ref().map(|f| f()).unwrap_or_default();
-                text(c, &v, rf(col_x, cy - 10.0, rr_.right, cy + 10.0), &lf, ink);
+                let draw = if r.literal_value { text_literal } else { text };
+                draw(c, &v, rf(col_x, cy - 10.0, rr_.right, cy + 10.0), &lf, ink);
                 detail(col_x);
                 if r.click.is_some() {
                     a().hits.push(hit(H::Row, rr_, gi_, ri_));
@@ -2456,8 +2538,8 @@ fn hit_at(p: Ponto) -> Option<Hit> {
         if matches!(h.kind, H::Row | H::Toggle | H::Popup | H::Slider | H::Link | H::Button | H::Custom) && (p.y < m.tool_h || p.x < m.side_w) {
             continue; // linhas roladas para baixo da barra de ferramentas
         }
-        if h.kind == H::Side && !leo() && p.y < m.search_y + SEARCH_H + 6.0 {
-            continue;
+        if matches!(h.kind, H::Side | H::Account) && !leo() && !inr(&sidebar_clip(m, client_dip().1), p) {
+            continue; // itens da lista rolados para baixo da busca (o recorte do desenho não corta os cliques)
         }
         if inr(&h.r, p) {
             return Some(*h);
@@ -2485,7 +2567,30 @@ fn slider_to(h: &Hit, x: f32) {
             v = d;
         }
     }
-    set(r.min + v * (r.max - r.min));
+    let value = r.min + v * (r.max - r.min);
+    if r.slider_readout.is_some() {
+        a().slider_preview = Some(value);
+    } else {
+        set(value);
+    }
+    invalidate();
+}
+fn finish_slider(commit: bool) {
+    let (group, row, track) = a().drag;
+    let preview = a().slider_preview.take();
+    a().drag = (-1, -1, rf(0.0, 0.0, 0.0, 0.0));
+    SLIDE.get().0 = false;
+    if commit {
+        if let Some(value) = preview {
+            if let Some(set) = row_of(&hit(H::Slider, track, group, row)).filter(|r| r.enabled).and_then(|r| r.set_f) {
+                set(value);
+            }
+        }
+    }
+    flush_slide();
+    if unsafe { GetCapture() } == a().hwnd {
+        unsafe { let _ = ReleaseCapture(); }
+    }
     invalidate();
 }
 fn open_popup(h: &Hit) {
@@ -2593,9 +2698,13 @@ fn click(p: Ponto) {
             }
             let Some(set) = r.set.clone() else { return };
             let nv = !r.get.as_ref().map(|g| g()).unwrap_or(false);
-            let key = row_key(h.a as usize, h.b as usize);
-            a().toggle_anim.insert(key, (unsafe { GetTickCount() }, nv));
             set(nv);
+            if !leo() && setting("reduzir_movimento", "0") != "1" {
+                let key = row_key(h.a as usize, h.b as usize);
+                a().toggle_anim.insert(key, (unsafe { GetTickCount() }, nv));
+            } else {
+                a().toggle_anim.clear();
+            }
             show_page();
         }
         H::Popup => open_popup(&h),
@@ -2934,6 +3043,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_ACTIVATE => {
                 a().win_active = loword(w_.0) != WA_INACTIVE;
+                if a().win_active && a().page.refresh_when_idle.is_some() && a().drag.0 < 0 {
+                    show_page();
+                }
                 if let Some(sh) = SOMBRA.get().as_mut() {
                     sh.set_active(a().win_active);
                     sh.update();
@@ -2942,7 +3054,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_WINDOWPOSCHANGED => sombra_update(),
             WM_SETTINGCHANGE => {
-                if l.0 != 0 && from_w(std::slice::from_raw_parts(l.0 as *const u16, 64)).eq_ignore_ascii_case("ImmersiveColorSet") {
+                if a().page.refresh_when_idle.is_some() {
+                    invalidate();
+                }
+                if l.0 != 0 && PCWSTR(l.0 as *const u16).to_string().is_ok_and(|area| area.eq_ignore_ascii_case("ImmersiveColorSet")) {
                     a().dark = read_dark();
                     apply_window_theme();
                     invalidate();
@@ -3032,13 +3147,17 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     return LRESULT(0);
                 }
                 if a().drag.0 >= 0 {
-                    a().drag = (-1, -1, rf(0.0, 0.0, 0.0, 0.0));
-                    SLIDE.get().0 = false;
-                    flush_slide();
-                    let _ = ReleaseCapture();
+                    if a().slider_preview.is_some() {
+                        let (group, row, track) = a().drag;
+                        slider_to(&hit(H::Slider, track, group, row), pcli().x);
+                    }
+                    finish_slider(true);
                     show_page();
-                    invalidate();
                 }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE if a().drag.0 >= 0 => {
+                finish_slider(false);
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
@@ -3072,18 +3191,26 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         let _ = BringWindowToTop(h);
                     }
                     T_REFRESH => {
-                        load_settings();
-                        if reload_theme() {
+                        let settings_changed = load_settings();
+                        let theme_changed = reload_theme();
+                        if theme_changed {
                             invalidate();
                         }
                         if !a().sheet.open && a().drag.0 < 0 && !ctxmenu::is_open() {
                             let d = read_dark();
-                            if d != a().dark {
+                            let dark_changed = d != a().dark;
+                            if dark_changed {
                                 a().dark = d;
                                 apply_window_theme();
                             }
-                            show_page();
-                            invalidate();
+                            // Armazenamento (!41) e as páginas com refresh_when_idle (!44) não se refazem a cada tique
+                            let idle_refresh = !storage::is_page(&a().page.title) && a().page.refresh_when_idle.as_ref().is_none_or(|refresh| refresh());
+                            if settings_changed || theme_changed || dark_changed || idle_refresh {
+                                show_page();
+                                invalidate();
+                            } else if storage::sense_changed(&a().page.title) {
+                                invalidate();
+                            }
                         }
                     }
                     T_ANIM => {
@@ -3102,6 +3229,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         if a().scroll == a().scroll_target {
                             RELOGIO.store(false, Ordering::SeqCst); // chegou: a thread do ritmo para
                         }
+                        // Expire switches even if their rows are offscreen or the window is minimized.
+                        let now = GetTickCount();
+                        let duration = if a().tahoe { 450 } else { 150 };
+                        a().toggle_anim.retain(|_, (start, _)| now.wrapping_sub(*start) < duration);
                         if a().scroll == a().scroll_target && a().toggle_anim.is_empty() {
                             let _ = KillTimer(h, T_ANIM);
                         }
@@ -3229,6 +3360,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     let id = String::from_utf16_lossy(std::slice::from_raw_parts(cd.lpData as *const u16, cd.cbData as usize / 2));
                     let i = sidebar_index_for(&id);
                     if pedido_renomear(&id) {
+                    } else if id == "armazenamento" {
+                        select_side_id("geral");
+                        storage::open();
                     } else if i >= 0 {
                         select_side(i as usize);
                     } else if id == "atualizacao" {
@@ -3288,6 +3422,7 @@ fn foto(pasta: &str, so: Option<String>) {
     let _ = std::fs::create_dir_all(pasta);
     let (w_, h) = a().foto.unwrap();
     let ids: Vec<(i32, String)> = match &so {
+        Some(id) if id == "armazenamento" => Vec::new(),
         Some(id) => vec![(sidebar_index_for(id), id.clone())],
         None => sidebar_items().iter().enumerate().map(|(i, it)| (i as i32, it.id.clone())).collect(),
     };
@@ -3339,6 +3474,22 @@ fn foto(pasta: &str, so: Option<String>) {
         a().scroll = 0.0;
         println!("00-mostrar-todos: {:?}", shot("00-mostrar-todos"));
     }
+    if so.as_deref() == Some("armazenamento") {
+        a().hist = vec![Entry { side: sidebar_index_for("geral"), stack: Vec::new() }];
+        a().hist_at = 0;
+        a().leo_all = false;
+        storage::capture_pages(|name| {
+            println!("{name}: {:?}", shot(name));
+            if rolar {
+                let end = max_scroll();
+                if end > 0.0 {
+                    a().scroll = end;
+                    a().scroll_target = end;
+                    println!("{name}-fim: {:?}", shot(&format!("{name}-fim")));
+                }
+            }
+        });
+    }
     // a folha de senha do Wi-Fi e as subpáginas de Geral
     if so.is_none() {
         a().hist = vec![Entry { side: sidebar_index_for("geral"), stack: Vec::new() }];
@@ -3382,12 +3533,13 @@ fn main() {
     instala_panico();
     let args: Vec<String> = std::env::args().collect();
     let foto_dir = args.iter().position(|x| x == "--foto").and_then(|i| args.get(i + 1).cloned());
+    let new_window = args.iter().any(|arg| arg == "--nova-janela");
     FOTO.store(foto_dir.is_some(), Ordering::Relaxed);
     let page = args.iter().skip(1).find_map(|a_| a_.strip_prefix("--pagina=").map(|s| s.to_string()).or_else(|| if a_.starts_with("ms-settings:") { Some(a_.clone()) } else { None })).unwrap_or_default();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // uma janela só: se já está aberta, só leva para a página pedida
-        if foto_dir.is_none() {
+        if foto_dir.is_none() && !new_window {
             if let Some(other) = find_window("AjustesJanela") {
                 let pw: Vec<u16> = page.encode_utf16().collect();
                 let cd = COPYDATASTRUCT { dwData: 0x414A5354, cbData: (pw.len() * 2) as u32, lpData: pw.as_ptr() as *mut c_void };
@@ -3459,6 +3611,7 @@ fn main() {
         sheet: Sheet::default(),
         hits: Vec::new(),
         drag: (-1, -1, rf(0.0, 0.0, 0.0, 0.0)),
+        slider_preview: None,
         toggle_anim: HashMap::new(),
         side_visible: Vec::new(),
         barra_ate: 0,
@@ -3497,7 +3650,8 @@ fn main() {
     pedido_renomear(&page);
     unsafe {
         let hi: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wnd_proc), hInstance: hi, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), hIcon: LoadIconW(hi, PCWSTR(1 as *const u16)).unwrap_or_default(), lpszClassName: w!("AjustesJanela"), ..Default::default() };
+        let class = if new_window { w!("AjustesJanelaAvulsa") } else { w!("AjustesJanela") };
+        let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wnd_proc), hInstance: hi, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), hIcon: LoadIconW(hi, PCWSTR(1 as *const u16)).unwrap_or_default(), lpszClassName: class, ..Default::default() };
         RegisterClassExW(&wc);
         // 715 x 640 pt (Tahoe 801 × 625; macOS 27 740 × 690), centralizada na área de trabalho
         let dpi = GetDpiForSystem() as f32;
@@ -3512,7 +3666,7 @@ fn main() {
         let (wx, wy, ww, wh) = if modo_foto() { None } else { le_janela(sc) }.unwrap_or((wx, wy, ww, wh));
         let titulo = wz(&tr_pick("Ajustes do Sistema", "System Settings"));
         // sem bitmap de redirecionamento: o desenho vai pela Composição (como no C++)
-        let Ok(h) = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("AjustesJanela"), pc(&titulo), WS_OVERLAPPEDWINDOW, wx, wy, ww, wh, None, None, hi, None) else { std::process::exit(1) };
+        let Ok(h) = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, class, pc(&titulo), WS_OVERLAPPEDWINDOW, wx, wy, ww, wh, None, None, hi, None) else { std::process::exit(1) };
         match comum::tahoe::Gfx::init(h) {
             Some(g) => *GFX.get() = Some(g),
             None => {
@@ -3523,6 +3677,9 @@ fn main() {
         *SOMBRA.get() = Some(comum::tahoe::Shadow::create(h));
         a().hwnd = h;
         HWND_ATOM.store(h.0 as isize, Ordering::Relaxed);
+        if page == "armazenamento" {
+            storage::open();
+        }
         app2d::s().wnd = h;
         ampliacao::janela(h); // abrir e fechar animados (o Shell anima)
         a().scale = GetDpiForWindow(h) as f32 / 96.0;

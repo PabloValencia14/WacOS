@@ -132,13 +132,13 @@ fn show_sidebar_menu(k: usize, screen: POINT) {
     }
     crate::invalidate();
 }
-fn stem_of(name: &str) -> (String, String) {
+pub(crate) fn stem_of(name: &str) -> (String, String) {
     match name.rfind('.') {
         Some(d) if d > 0 => (name[..d].to_string(), name[d..].to_string()),
         _ => (name.to_string(), String::new()),
     }
 }
-fn free_name(folder: &str, stem: &str, ext: &str) -> String {
+pub(crate) fn free_name(folder: &str, stem: &str, ext: &str) -> String {
     let mut n = format!("{stem}{ext}");
     let mut k = 2;
     while std::path::Path::new(&join(folder, &n)).exists() {
@@ -203,8 +203,56 @@ fn run_hidden(cmd: &str) -> u32 {
         code
     }
 }
+pub fn is_archive(p: &str) -> bool {
+    !is_dir(p) && [".zip", ".7z", ".tar", ".gz", ".tgz", ".rar"].contains(&ext_lower(p).as_str())
+}
+
+fn archive_utility() -> std::path::PathBuf {
+    exe_dir().join(comum::nomes::EXE_ARCHIVE)
+}
+
+pub fn launch_archive(mode: &str, paths: &[String]) -> bool {
+    std::process::Command::new(archive_utility()).arg(mode).args(paths).spawn().is_ok()
+}
+
 pub fn is_zip(p: &str) -> bool {
     ext_lower(p) == ".zip" && !is_dir(p)
+}
+/// expande um .zip ao lado (pasta "x", ou o item único do topo); devolve o caminho criado. Bloqueia (tar.exe)
+pub fn expand_one(z: &str) -> Option<String> {
+    unsafe {
+        let sys = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()) + "\\System32";
+        let folder = parent(z);
+        let (stem, _) = stem_of(&file_name(z));
+        let tmp = join(&folder, &format!(".{stem}.expandindo-{}", GetCurrentProcessId()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir(&tmp).ok()?;
+        let code = run_hidden(&format!("\"{sys}\\tar.exe\" -x -f \"{z}\" -C \"{tmp}\""));
+        let itens: Vec<std::fs::DirEntry> = std::fs::read_dir(&tmp).map(|r| r.flatten().collect()).unwrap_or_default();
+        if code != 0 || itens.is_empty() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return None;
+        }
+        let destino = if itens.len() == 1 {
+            // um item só no topo: ele mesmo vai para o lado do zip
+            let nome = itens[0].file_name().to_string_lossy().to_string();
+            let (st, ex) = if itens[0].path().is_dir() { (nome.clone(), String::new()) } else { stem_of(&nome) };
+            let d = join(&folder, &free_name(&folder, &st, &ex));
+            let r = std::fs::rename(itens[0].path(), &d);
+            let _ = std::fs::remove_dir_all(&tmp);
+            r.map(|_| d)
+        } else {
+            let d = join(&folder, &free_name(&folder, &stem, ""));
+            std::fs::rename(&tmp, &d).map(|_| d)
+        };
+        match destino {
+            Ok(d) => Some(d),
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                None
+            }
+        }
+    }
 }
 /// Expandir (issue #491), como o Utilitário de Compactação do Mac: "x.zip" vira a pasta "x" ao lado (ou, se o zip
 /// tem um item só no topo, esse item); nome em uso ganha " 2". Feito pelo tar.exe do Windows numa pasta temporária
@@ -216,44 +264,13 @@ fn expand_items(paths: &[String]) {
     }
     flash(&tr("Expandindo…"));
     let h = s().hwnd.0 as isize;
-    let sys = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()) + "\\System32";
     std::thread::spawn(move || unsafe {
         let mut ultimo = String::new();
         let mut ok = true;
         for z in &zips {
-            let folder = parent(z);
-            let (stem, _) = stem_of(&file_name(z));
-            let tmp = join(&folder, &format!(".{stem}.expandindo-{}", GetCurrentProcessId()));
-            let _ = std::fs::remove_dir_all(&tmp);
-            if std::fs::create_dir(&tmp).is_err() {
-                ok = false;
-                continue;
-            }
-            let code = run_hidden(&format!("\"{sys}\\tar.exe\" -x -f \"{z}\" -C \"{tmp}\""));
-            let itens: Vec<std::fs::DirEntry> = std::fs::read_dir(&tmp).map(|r| r.flatten().collect()).unwrap_or_default();
-            if code != 0 || itens.is_empty() {
-                let _ = std::fs::remove_dir_all(&tmp);
-                ok = false;
-                continue;
-            }
-            let destino = if itens.len() == 1 {
-                // um item só no topo: ele mesmo vai para o lado do zip
-                let nome = itens[0].file_name().to_string_lossy().to_string();
-                let (st, ex) = if itens[0].path().is_dir() { (nome.clone(), String::new()) } else { stem_of(&nome) };
-                let d = join(&folder, &free_name(&folder, &st, &ex));
-                let r = std::fs::rename(itens[0].path(), &d);
-                let _ = std::fs::remove_dir_all(&tmp);
-                r.map(|_| d)
-            } else {
-                let d = join(&folder, &free_name(&folder, &stem, ""));
-                std::fs::rename(&tmp, &d).map(|_| d)
-            };
-            match destino {
-                Ok(d) => ultimo = d,
-                Err(_) => {
-                    let _ = std::fs::remove_dir_all(&tmp);
-                    ok = false;
-                }
+            match expand_one(z) {
+                Some(d) => ultimo = d,
+                None => ok = false,
             }
         }
         let code = 2 | (ok && !ultimo.is_empty()) as usize;
@@ -384,7 +401,10 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
     const M_HIDDEN: i32 = 21;
     const M_WALLPAPER: i32 = 22;
     const M_DOCK: i32 = 23; // Adicionar ao Dock (pastas, issue #469)
-    const M_UNZIP: i32 = 24; // Expandir um .zip (issue #491)
+    const M_UNZIP: i32 = 24;
+    const M_ARCHIVE: i32 = 25;
+    const M_EXPAND_TO: i32 = 26;
+    const M_COMPRESS_AS: i32 = 27;
     const M_NEWFILE0: i32 = 300; // Novo Arquivo › tipos (issue #454)
     const M_ALWAYS0: i32 = 150; // Abrir Com › Sempre Abrir Com › app (issue #478)
     const M_DEFOPEN: i32 = 170; // Abrir Com › Sempre Abrir Com › o padrão do Windows
@@ -482,9 +502,12 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
         }
         let zl = if paths.len() == 1 { format!("{}{one}”", tr("Comprimir “")) } else { format!("{}{}{}", tr("Comprimir "), paths.len(), tr(" Itens")) };
         items.push(i_(zl, M_ZIP, 0xF012));
-        if paths.iter().all(|p| is_zip(p)) {
-            let el = if paths.len() == 1 { format!("{}{one}”", tr("Expandir “")) } else { format!("{}{}{}", tr("Expandir "), paths.len(), tr(" Itens")) };
-            items.push(i_(el, M_UNZIP, 0xE8B7));
+        let utility = archive_utility().is_file();
+        items.push(i_(tr("Comprimir…"), M_COMPRESS_AS, 0xF012).disabled(!utility));
+        if paths.iter().any(|p| is_archive(p)) {
+            items.push(i_(tr("Abrir no Utilitário de Arquivamento"), M_ARCHIVE, 0xE8A7).disabled(!utility));
+            items.push(i_(tr("Expandir aqui"), M_UNZIP, 0xE8B7).disabled(!utility && !paths.iter().any(|p| is_zip(p))));
+            items.push(i_(tr("Expandir para…"), M_EXPAND_TO, 0xE8B7).disabled(!utility));
         }
         items.push(i_(tr("Duplicar"), M_DUP, 0xF413));
         items.push(i_(tr("Criar Atalho"), M_ALIAS, 0xE71B));
@@ -638,8 +661,35 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
         M_TRASH => run_verb("delete"),
         M_INFO => get_info(if paths.is_empty() { vec![folder.to_string()] } else { paths.to_vec() }),
         M_RENAME => rename_path(&paths[0]),
-        M_ZIP => compress_items(paths),
-        M_UNZIP => expand_items(paths),
+        M_ZIP => {
+            if !launch_archive("--compress-quick", paths) { compress_items(paths); }
+        }
+        M_UNZIP => {
+            let mut legacy = Vec::new();
+            for p in paths.iter().filter(|p| is_archive(p)) {
+                if !launch_archive("--expand-here", std::slice::from_ref(p)) {
+                    if is_zip(p) {
+                        legacy.push(p.clone());
+                    } else {
+                        flash(&tr("Não foi possível expandir"));
+                    }
+                }
+            }
+            expand_items(&legacy);
+        }
+        M_ARCHIVE | M_EXPAND_TO => {
+            let mode = if id == M_ARCHIVE { "--open" } else { "--expand-to" };
+            for p in paths.iter().filter(|p| is_archive(p)) {
+                if !launch_archive(mode, std::slice::from_ref(p)) {
+                    flash(&tr("Não foi possível abrir o arquivo."));
+                }
+            }
+        }
+        M_COMPRESS_AS => {
+            if !launch_archive("--compress", paths) {
+                flash(&tr("Não foi possível comprimir"));
+            }
+        }
         M_DUP => duplicate_items(paths),
         M_ALIAS => make_alias(paths),
         M_QL => crate::quicklook::ql_toggle(),
@@ -802,7 +852,7 @@ pub fn show_context_menu(mut screen: POINT, keyboard: bool, keep_point: bool) {
     }
     crate::render_now();
     let shift = unsafe { GetKeyState(0x10) } < 0;
-    if !shift && s().tag_view < 0 {
+    if !shift && (s().tag_view < 0 || paths.iter().any(|p| is_archive(p))) {
         show_mac_menu(screen, &folder, &paths); // Shift: o menu completo do Windows
         return;
     }

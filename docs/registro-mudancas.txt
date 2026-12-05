@@ -2379,3 +2379,395 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   - dialogs.rs: Cancelar como clique no botão; se a original não fecha, WM_CLOSE e depois volta à tela (bipes no Adobe).
   Compila (cargo check; o erro do icone_clima no menubar.rs é de outra sessão, não commitado). Não testado na tela.
   DESFAZER: git revert 3b356c9 (ramo do Rust).
+
+[2026-12-04 06:30] Sugestões do canal feature-requests do Discord no Rust (ff19574, depois do 3b356c9)
+  - Finder vistas.rs: renomear (e desfazer) para um nome que já existe mostra o alerta do Mac em vez de apagar o
+    outro arquivo (MoveFileExW sem REPLACE_EXISTING). Correção de bug, sempre ligada.
+  - Finder: visão lembrada por pasta (finder_vista_por_pasta=0; %APPDATA%\Arquivos\vistas-pastas.txt).
+  - Dock: Alterar Ícone / Restaurar da pasta Downloads (icones-dock\Downloads.png).
+  - Ajustes > Experimental > Janelas: editor dos apps sem os botões do Mac (janelas-excluidas.txt, aplicado na hora)
+    e semáforos à direita (semaforos_direita=0).
+  - Ilha: distância do topo (ilha_desvio_y=0) e aparecer com a barra oculta (ilha_no_topo=0).
+  - HUD de brilho do Mac (brilho_mac=0), clima na barra (barra_clima=0), widget Relógio Digital (widget.digital.on=0).
+  - Papel de parede por monitor (Ajustes > Papel de Parede > Aplicar em; %APPDATA%\Shell\papel-monitores.txt;
+    "Todos os monitores" apaga o arquivo e volta ao de antes).
+  - Stage Manager: cartões entram e trocam de lugar com animação (sem chave nova).
+  - Launchpad: pastas (launchpad_pastas=0; launchpad-pastas.txt) e Fixar no Início (launchpad-fixados.txt).
+  - Três dedos no touchpad trocam de app (gesto_tres_dedos=0). Ligado, guarda HKCU\...\PrecisionTouchPad\
+    ThreeFingerSlideEnabled em %APPDATA%\Shell\gesto-tres-dedos-antes.txt e põe 0; desligar devolve o valor.
+  - Traduções nas 12 línguas. Entrou na build-67 (compilada e instalada no PC pela sessão principal, versao.txt
+    build-67 / ff19574). Não testado na tela; o PC não tem touchpad nem notebook (gesto e brilho sem teste).
+  DESFAZER: git revert ff19574 (ramo do Rust) e reinstalar; desligar as chaves acima nos Ajustes.
+
+[2026-12-04 14:15] Vazamento de memória do WacOSShell (Discord, Blitz: 212 MB -> 1,1 GB, só voltava reabrindo) - ramo do Rust df1852f + c697c33
+  - Causa principal: ilha.rs layer_op (e dock.rs no reflexo, comum barravideo.rs) passavam a máscara e o pincel de
+    opacidade ao PushLayer dentro de ManuallyDrop e nunca soltavam: cada quadro da Ilha deixava geometrias/pincéis vivos,
+    e com eles memória da GPU e a cópia do driver na memória privada (~60 MB por abertura da Ilha grande).
+  - ui::soltar_gpu (Flush + ID2D1Device::ClearResources + IDXGIDevice3::Trim) chamado por memoria.rs quando a memória
+    subiu e o Shell está parado há 2,5 s (ou +128 MB, no máximo a cada 30 s): o driver guardava as texturas soltas de
+    tamanhos variados para reusar (teste à parte: 944 MB na GPU / 1,3 GB privada -> 7 / 60 MB). gpu_soltar=0 desliga.
+  - Diagnóstico ui::diag (diag_memoria=1, desligado): soma por janela a memória que cada quadro cria; relatório no shell.log.
+  - Medido no PC (Shell recém-aberto, Ilha aberta 20x por clique postado, Central 10x, 20 s parado):
+    antes (build-67): privada 444 -> 1.647 MB, GPU 498 -> 1.506 MB, nada voltava parado.
+    depois (c697c33): privada 404 -> ~450 MB no aquecimento e plana até o 20º ciclo; terminou em 428 MB.
+  - Instalado no PC (versao.txt rust-c697c33). Não publicado.
+  DESFAZER: git revert c697c33 df1852f (ramo do Rust) e reinstalar; ou gpu_soltar=0 no ajustes.txt só para a soltura.
+
+[2026-12-04 16:30] Bugs do Discord, 3ª rodada (Rust 9b388a8; vai na próxima build, ~06/12)
+  - comum tahoe.rs Gfx::resize: Flush antes e, se o ResizeBuffers falhar, swap chain nova (o Notas não redimensionava:
+    o desenho ficava do tamanho antigo e o acrílico preenchia o resto; madenci, ILYAS).
+  - comum tahoe.rs Shadow: o buraco da sombra segue o squircle da janela (faixa clara "menos redonda" nos cantos dos
+    Ajustes/Finder/Monitor no Tahoe; ILYAS, Nile).
+  - shell genio.rs: a foto do gênio dos apps do WacOS no Tahoe/Golden Gate é recortada no squircle de 26/16 pt (cantos
+    quadrados e escuros ao minimizar/restaurar; Mahdi, Ren, Giloca).
+  - comum ctxmenu.rs: menus mais altos que a tela rolam (roda, setas, ponteiro parado na borda; Azeil).
+  - preview: GIF animado toca (quadros compostos com posição e descarte; Luv).
+  - shell apps.rs: apps do Chrome/Edge/Brave têm ícone e nome próprios cada um (ILYAS).
+  - Ajustes + 12 idiomas: os textos da atualização dizem GitLab (Austin).
+  Compilado do HEAD numa worktree limpa e instalado no PC. Não testado na tela.
+  DESFAZER: git revert 9b388a8 (ramo do Rust) e reinstalar o backup.
+
+[2026-12-04 20:40] Issues do GitLab #3, #4 e #5 (Rust a021fde; vai na próxima build, ~06/12; não instalado)
+  - #3 (atualizador ainda confiava no GitHub renzyxx): toolstualizar-github.ps1 lê o atualizacao.json do GitLab, sem
+    GitHub; recusa pacote sem SHA-256 ou fora de gitlab.com/renzyx/WacOS. O WacOSSetup não volta mais para a página de
+    releases do GitHub quando o GitLab falha e só aceita zip do projeto no GitLab. Testado: -Verificar lê build-67.
+    O toolstualizar-github.ps1 do main (empacotado pela build C++) continua o velho: copiar o do ramo do Rust na sync.
+  - #4 B / #5: @remember, @forget e @routine vindos da IA só valem se as palavras da pessoa pediram (ilha.rs
+    pedido_de_memoria); "@" no começo do fato é tirado; o prompt diz quando usar. Instruções guardadas são seguidas.
+  - #4 C: o modo agente passa por chamada (siri.rs comando_cli_modelo(..., ag)); a Siri nunca roda o CLI sem limite.
+  - #4 D: SJST de ilha_ia_agente, siri_provedor, siri_web, siri_modelo e atualiza* só de exe da pasta do WacOS.
+  - #5: modo agente ligado com Groq/Gemini não manda mais "ligar o modo agente"; @music search e YouTube não dizem
+    que estão tocando. #4 A (links buscados sozinhos) fica com o MR !33; a recusa de pacote sem SHA no Setup, com o !32.
+  Compilado (shell + setup, release). Não testado na tela.
+  DESFAZER: git revert a021fde (ramo do Rust).
+
+[2026-12-04 21:30] Bugs do Discord, rodada 4 (Rust 9d7d66d; vai na próxima build, ~06/12)
+  - shell ui.rs scale_mon + spotlight/central/alertas: o tamanho do painel usa a escala do monitor onde ele abre (no
+    monitor de 200 % ao lado de um de 100/150 % o Spotlight/Apps, a Central e os alertas abriam cortados na 1ª vez;
+    HotSauce, SE.V, zk).
+  - preview: vídeo ou música vai para o QuickTime/Música em vez de "Não foi possível abrir" (bloxxiechan); a lista do
+    Finder (setas) fica só com imagens e PDFs.
+  - shell principal.rs is_fullscreen: a marca MacJanelaAmpliada só vale com barra de título (o mpv ampliado pelo botão
+    verde e posto em tela cheia não escondia a barra de menus; Saitama). Suspeita, sem o mpv para testar.
+  - shell voz.rs: ditado que falha no idioma do WacOS tenta de novo no idioma de fala do Windows (kuronamii).
+  Compilado do HEAD numa worktree limpa e instalado no PC. Não testado na tela.
+  DESFAZER: git revert 9d7d66d (ramo do Rust) e reinstalar o backup.
+
+[2026-12-04 21:00] Merge requests do GitLab portadas para o Rust (4d08d45..8b5e635; vão na próxima build, ~06/12)
+  - !32 (OmarSeteen) setup: atualização sem SHA-256 publicado ou com SHA malformado é recusada (antes instalava sem
+    conferir).
+  - !33 (OmarSeteen) ilha_fontes + comum url_busca.rs: miniaturas das fontes da IA só por https a endereços públicos
+    (sem localhost/rede local; IP fixado com --resolve; 3 redirecionamentos conferidos; corpo até 2 MB; imagem até 25 Mpx).
+  - !34 (OmarSeteen) barra de menus: "Cor do texto" (Automático/Branco/Preto, barra_cor) e "Sigla do teclado"
+    (país ou idioma, barra_sigla_teclado) em Ajustes > Central de Controle. Padrão igual ao de antes.
+  - !1 (Pablo Valencia) memoria.rs App Nap: varreduras fora da thread da interface; subprocessos dormem e acordam com o
+    app; mantém a resolução do timer, prioridade de memória média e abaixo do normal (devolvidas ao acordar); apps em
+    soneca não são mais esvaziados à força sob pressão.
+  - !6 parcial (Pablo Valencia): TextEdit lê com checagem e salva atômico (temp + MoveFileEx); Time Machine só diz que
+    ativou se ativou e salvou. O resto da !6 (setup, trava do ajustes.txt, .gitignore, reinício) não foi portado.
+  Compilado (release) e testes novos passando numa worktree própria. Não instalado no PC, não testado na tela.
+  Nada foi aceito, comentado ou fechado no GitLab.
+  DESFAZER: git revert 4d08d45^..8b5e635 (ramo do Rust); só a soneca: git revert 85ca62d.
+
+[2026-12-04 23:30] Merge requests grandes do GitLab (Jop3r) portadas para o Rust (abdd15e..2f61841; próxima build, ~06/12)
+  - !41 Ajustes > Armazenamento no estilo macOS: categorias por disco, Aplicativos (desinstalar), Arquivos Grandes,
+    Recomendações e limpeza. Tudo destrutivo pergunta antes (Não é o padrão); Downloads começa desmarcado e vai para a
+    Lixeira. Cache em %LOCALAPPDATA%\WacOS\storage_cache.json. Novas crates: serde, serde_json. Ajuste do porte: arquivo
+    preso em Temporários/Miniaturas/cache do DirectX é pulado em vez de dar erro.
+  - !30 app novo Utilitário de Compressão (WacOSArchiveUtility.exe): ZIP (com AES), 7z, tar/gz; RAR só leitura pelo
+    WinRAR/7-Zip instalado. Finder: Comprimir, Abrir no Utilitário, Expandir aqui/para, duplo clique abre o arquivo.
+    Bloqueia Zip Slip, links e sobrescrita. 79 crates novas, todas do crates.io (Rust puro). Ajustes do porte: build.cmd
+    (C++) fora; build.rs compila sem ícone se faltar o rc.exe.
+  - !43 Ajustes > Mouse completo (velocidade, precisão, clique duplo com teste, rolagem, Avançado, dispositivos). A
+    direção da rolagem precisa de admin. Ajustes do porte: barra lateral mantém a cena de Composição do Tahoe (a MR
+    tirava); trava de clique e rolagem de janela inativa passam o valor no pvParam; clique duplo mínimo volta a 200 ms.
+  - !44 Ajustes > Acessibilidade com páginas próprias (tela, áudio, legendas, teclado, teclado na tela próprio,
+    Narrador/Lupa). Só HKCU e SystemParametersInfo. Ajustes do porte: cena do Tahoe mantida; ligar Teclas de filtragem
+    pede confirmação; "Reduzir movimento" continua só do WacOS (a MR mudava a animação global do Windows).
+  Compilado (release, workspace inteiro) e testes passando numa worktree própria. Não instalado no PC, não testado na
+  tela. Nada foi aceito, comentado ou fechado no GitLab. !42 (Executar) não portada: muda o gancho do Win+R para todos.
+  DESFAZER: git revert abdd15e^..2f61841 (ramo do Rust); uma só: git revert <commit> (!41 abdd15e, !30 b4cf63d,
+  !43 75ce100, !44 2f61841; reverter !43 antes de !41 e !44 antes de !43 se der conflito no main.rs do Ajustes).
+
+[2026-12-04 21:10] Bugs do Discord, rodada 4b (Rust 860cddc; vai na próxima build, ~06/12)
+  - shell spotlight.rs load_apps: o app do Windows com o mesmo nome de um app do WacOS (Relógio, Terminal) sai do
+    Apps; aparecia duas vezes no Golden Gate (Saar).
+  Spotlight a cada duas vezes (broco) e menu Options do Pro Tools (sin): pedido o shell.log.
+  Compilado do HEAD numa worktree limpa e instalado no PC. Não testado na tela.
+  DESFAZER: git revert 860cddc (ramo do Rust) e reinstalar o backup.
+
+[2026-12-04 21:50] Mapas: app novo WacOSMaps (Rust 87c3a6b), o Apple Maps da web (maps.apple.com) num WebView2
+  (webview2-com 0.33, loader estático, sem DLL a mais) embaixo de uma barra nossa em Direct2D: a unificada do macOS 27
+  com os semáforos no Tahoe/Golden Gate. Barra: lateral, Rotas, Minha localização, Mapa/Híbrido/Satélite e busca
+  (escreve no campo da página). CSS injetado esconde os botões da página que foram para a barra; a página avisa o tipo
+  de mapa e a lateral. Links fora da apple.com abrem no navegador; localização só para o próprio site; tema da página
+  segue claro/escuro; cookies em %LOCALAPPDATA%\WacOS\Maps. --foto usa o CapturePreview. Integrado: Launchpad/Apps,
+  Spotlight, Forçar Encerrar, Setup, tools\recursos.ps1 (Maps.png); textos nos 12 idiomas. Testado com --foto (mapa
+  escuro; claro + satélite + busca). Não instalado no PC; página do site fica em inglês mesmo com pt-BR.
+  DESFAZER: git revert 87c3a6b (ramo do Rust).
+
+[2026-12-05 00:40] Merge requests do GitLab: 6 aceitas na main pública, 7 devolvidas aos autores (pedido do usuário)
+  - Mescladas (push de 92c2479 na main do GitLab; o GitLab marcou como merged): !32, !33, !1, !34, !41, !30. Antes do push
+    elas foram mescladas juntas numa worktree, com o workspace inteiro compilando e os testes de comum, setup, shell,
+    ajustes e arquivador passando. Conflitos só no fim dos idioma_*.inc (mantidos os dois lados) e no Cargo.lock (o do
+    ramo do Rust).
+  - Não é build nova: sem tag, sem zip, atualizacao.json igual. A próxima sincronização do rust-teste troca estes
+    arquivos pelas versões do ramo do Rust (com os ajustes do porte).
+  - Comentário pedindo correção (em inglês): !43 e !44 (tiram a cena do Tahoe da barra lateral; ClickLock; Teclas de
+    filtragem; Reduzir movimento global), !42 (Win+R tomado sem opção; bloqueio na thread da interface; rolagem
+    duplicada no ctxmenu), !6 (setup sem kill trava instalação; relançamento duplo; Winlogon; .gitignore; trava do
+    ajustes.txt), !2 (muda o tema padrão da Ilha; sempre ligado; pincéis por quadro), !4 (some Vozes/Temas/Guia; código
+    morto; I/O), !5 (token na linha de comando; host não-local; injeção no PowerShell; sempre ligado).
+  - main local: merge da gitlab/main (c701642).
+  DESFAZER: na main do GitLab, git revert -m 1 92c2479 83bbbc2 444aea1 e67af43 3238fbd 00fcb3d e push (as MRs continuam
+  constando como merged).
+
+[2026-12-05 01:30] Safari: app novo WacOSSafari (Rust d93cb97, cd4b7a5, 91ce1cd, ad8181f), navegador de verdade com o
+  motor do WebView2 (Chromium) e a interface do Safari em três visuais pelo tema: Sequoia (Safari 18, botões soltos,
+  barra de abas separada), Tahoe (Safari 26, cápsulas de vidro, abas em pílulas numa canaleta, lateral flutuante) e
+  Golden Gate (macOS 27, medido nas capturas do 512 Pixels). Abas reais, Página Inicial (favoritos, frequentes,
+  relatório de privacidade, lista de leitura), lateral, Visão Geral das Abas com miniaturas, buscar na página, Leitor,
+  Destaques, zoom, downloads próprios, janela privada (InPrivate), perfis, histórico, favoritos, buscador padrão,
+  bloqueio de rastreadores e "Set Default…" (registra no HKCU e abre Aplicativos padrão). Menu da barra global pela
+  MacJanelaMenu e atalhos do Safari (Ctrl no lugar do ⌘). Integrado: Launchpad/Apps, Spotlight, Forçar Encerrar,
+  Setup, nome na barra, toolsecursos.ps1 (Safari.png). Textos traduzidos numa tabela do próprio app. Doc em
+  docs\safari-temas.md (ramo do Rust). Testado com --foto nos três temas (claro e escuro): Wikipedia, apple.com,
+  512pixels.net (barra tingida), três abas, Visão Geral, lateral, Ajustes e busca. Não instalado no PC, sem publicação.
+  DESFAZER: git revert ad8181f 91ce1cd cd4b7a5 d93cb97 (ramo do Rust); para tirar o registro de navegador:
+  WacOSSafari não deixa nada fora do HKCU (apagar HKCU\Software\Clients\StartMenuInternet\WacOSSafari,
+  HKCU\Software\Classes\WacOSSafariURL e WacOSSafariHTML e o valor WacOSSafari em RegisteredApplications).
+
+[2026-12-05 08:30] Issue do GitLab #6 (Rust 8d1a86e; vai na próxima build; não instalado)
+  - Finder "Abrir com > Finder" num .zip: o porte em Rust mandava para o Explorador (e, desde b4cf63d, para o
+    Utilitário de Compactação). Agora expande ao lado (pasta com o nome do zip, ou o item único do topo) e abre o
+    resultado no Finder, como o C++ fazia até a build-65 (acoes.rs expand_one, main.rs resolve_start). Testado:
+    --abrir num zip de teste criou a pasta com os dois arquivos.
+  - Colar e soltar numa pasta do Finder com nome repetido: o alerta do Mac (Substituir / Manter Ambos com " 2" /
+    Parar) no lugar do "Substituir ou Ignorar Arquivos" do Explorador (conflito.rs: MessageBox com os botões
+    renomeados por gancho CBT; o Shell a desenha como alerta do Mac). Sem conflito, o Windows faz como antes;
+    arrasto com o botão direito fica com o menu do Windows. Não testado na tela.
+  Compilado (Finder, release).
+  DESFAZER: git revert 8d1a86e (ramo do Rust).
+
+[2026-12-05 01:40] Bugs do Discord, rodada 5 (Rust 8cd3f37; vai na próxima build)
+  - shell som.rs: o aviso de volume do Windows também é escondido quando a tecla de volume passa pelo gancho (antes só
+    no volume mudado por fora); aceita a classe NativeHWNDHost e uma janela um pouco maior (Windows 26H2: aparecia junto
+    com o nosso; judah1232). Loga no shell.log a janela pequena achada e não escondida. Não testado no 26H2.
+  Compilado (cargo build do shell) numa worktree limpa; NÃO instalado (a outra sessão está instalando o HEAD).
+  DESFAZER: git revert 8cd3f37 (ramo do Rust).
+
+[2026-12-05 05:30] Sugestões do Discord, rodada 2 (posts de 04/12), no Rust (816d248, depois do 8cd3f37)
+  - Histórico da área de transferência no Win+V (copiados.rs; historico_copiar=0): texto e imagens, até 100 itens
+    em %APPDATA%\Shell\copiados\ (indice.bin cifrado pelo DPAPI, imagens .png); desligar apaga o histórico.
+    O Win+V só é engolido pelo gancho com o ajuste ligado.
+  - Central de Controle: símbolos no tamanho do Mac (Tahoe/Golden Gate), Timer em camadas (simbolo::draw_camadas),
+    Wi-Fi/Bluetooth/AirDrop/Foco redondos 1x1 no Editar Controles, expansão dos módulos no tempo do Mac.
+    Vale por padrão (correção de fidelidade); Sequoia e Leopard sem mudança.
+  - Brilho de cada tela na Central (cc_brilho_por_monitor=0; DDC/CI e WMI do notebook).
+  - Ilha: contorno claro (ilha_contorno=0), tamanho (ilha_escala=100, 70-150), monitor (ilha_monitor=principal;
+    "todos" segue o ponteiro).
+  - Bolinha de privacidade: ignorar a escuta da palavra de ativação do próprio WacOS (privacidade_sem_wacos=0).
+  - Traduções nas 12 línguas. Respostas em dist\discord-features-r2.md (não postadas); itens em
+    dist\notas-proxima-build.md. Não instalado no PC (a sessão principal instala); cargo check do workspace ok;
+    não testado na tela (só a Central em fotos do modo foto); sem dois monitores nem notebook para testar.
+  DESFAZER: git revert 816d248 (ramo do Rust) e reinstalar; desligar as chaves acima nos Ajustes.
+
+[2026-12-05 06:10] Windows recém-formatado: runtime do Visual C++ embutido; fontes de ferramentas no git (Rust 76757c3)
+  - Todos os .exe/.dll importavam VCRUNTIME140.dll (o Safari também VCRUNTIME140_1.dll), e o pacote não traz o
+    Visual C++ Redistributable: num Windows limpo nem o WacOSSetup abria. Agora build-rust.ps1 (RUSTFLAGS) e
+    rust-teste\.cargo\config.toml compilam com -C target-feature=+crt-static; o UCRT (api-ms-win-crt-*) já vem
+    no Windows 10/11.
+  - rust-teste\ferramentas\src\bin\*.rs (6 arquivos) estavam fora do git pela regra "bin/" do .gitignore da raiz;
+    quem clonava não compilava o workspace (Discord: Blitz). rust-teste\.gitignore agora reinclui a pasta.
+    No main público só entra na próxima sincronização do rust-teste (com a publicação).
+  DESFAZER: git revert 76757c3 (ramo do Rust) e reinstalar.
+
+[2026-12-05 07:20] Safari: ampliar certo e o que faltava do Safari original (Rust 04ec1c7, 0b33986)
+  - Ampliar (botão verde / duplo clique) cobria o monitor inteiro, por cima da barra de menus e do Dock (janela
+    WS_POPUP): o WM_GETMINMAXINFO agora limita à área de trabalho. Conferido com ShowWindow no PC.
+  - Novo: tela cheia de verdade (View > Enter Full Screen, F11/Ctrl+Alt+F; a barra volta com o mouse no alto),
+    vídeo em tela cheia (YouTube), abas fixadas (Window > Pin Tab, abrem em toda janela), alto-falante na aba e
+    no campo com Mute Tab, sugestões no campo de endereço (Principal Resultado, Busca, Favoritos e Histórico,
+    domínio completando), arrastar abas, History > Recently Closed e Reopen All Windows from Last Session,
+    File > Export as PDF, menu Develop (Web Inspector, Empty Caches), Window > Minimize/Zoom/Move Tab,
+    AutoPreenchimento ligado. Comparação completa em docs\safari-temas.md (ramo do Rust).
+  - Conferido: fotos (abas fixadas Tahoe/Sequoia, sugestões Golden) e tela cheia/ampliar com a janela real
+    (PostMessage). Não instalado no PC; não testado com cliques e digitação na tela.
+  - Arquivos novos em %APPDATA%\Shell\Safari: fixadas.txt e sessao.txt.
+  DESFAZER: git revert 0b33986 04ec1c7 (ramo do Rust) e recompilar o WacOSSafari.
+
+[2026-12-05 02:30] Mapas com o layout do Maps do macOS (Rust 211a443). Mapa de ponta a ponta: a nossa faixa de barra
+  saiu e o WebView2 cobre a janela; no Golden Gate e agora também no Tahoe a janela usa a barra unificada (52), e os
+  semáforos da WacOSWindow.dll (janela em camadas MacJanelaBarra) ficam por cima do mapa e levam o clique. A página
+  (apps\mapas\src\pagina.js) troca a coluna de ícones do site pela lateral do Mac: vidro, busca, Lugares (Fixados,
+  Lugares Salvos, Guias, Rotas), Recentes, Termos e Condições; colada no Golden Gate (macOS 27), solta no Tahoe
+  (macOS 26), sem o espaço dos semáforos nos outros temas. Cartão do site flutuando ao lado, arredondado; no lugar,
+  pílula Fixar/Salvar/Copiar Link (dados no localStorage do perfil). Botões do mapa numa coluna no alto à direita;
+  tempo + IQA do centro do mapa (Open-Meteo) no canto. Um Mapas só (abrir de novo traz a janela). Testado com --foto
+  (Golden Gate escuro/claro, busca, lugar, --modo tahoe e plano) e a janela de verdade pela WMI (semáforos sobre o
+  mapa). Não testado: arrastar a janela pela lateral (app-region). O site segue em inglês (o servidor da Apple
+  manda en-US). Não instalado no PC.
+  DESFAZER: git revert 211a443 (ramo do Rust).
+
+[2026-12-05 02:45] Bugs do Discord, rodada 6 (Rust f5d896b; vai na próxima build)
+  - finder main.rs: o Abrir/Salvar do WacOS fica "sempre na frente" quando quem pediu é uma janela sempre na frente
+    (o recorte do QQ: o Salvar abria atrás da tela do recorte e o botão parecia não fazer nada; Flying pig). Sem
+    teste com o QQ.
+  Compilado (cargo build do Finder) numa worktree limpa; NÃO instalado.
+  DESFAZER: git revert f5d896b (ramo do Rust).
+
+[2026-12-05 03:10] Mapas: bugs da lateral e do cartão (Rust fbcc1a7), achados dirigindo o WebView2 do app pelo CDP
+  (porta de depuração por WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, cliques e fotos dentro da página, sem mexer no
+  mouse do PC). Cartão do site volta a 420 px (a 380 cortava fotos, avaliações e a coluna Custo); Fixados e Lugares
+  Salvos abrem por cima do cartão do site (antes ficavam atrás); menu de Termos sem links repetidos e acima do rodapé;
+  o X da busca só fecha o cartão de busca; Guias/Rotas ficam marcados na lateral; no satélite/híbrido a lateral e o
+  tempo ficam escuros como o site; a pílula do lugar fica com Fixar e Salvar. Dados de teste tirados do perfil do app.
+  DESFAZER: git revert fbcc1a7 (ramo do Rust).
+
+[2026-12-05 03:10] Safari: extensões do Chrome, importar perfis do Chrome, sincronização e Ajustes em abas (Rust 82dbb25)
+  - Extensões do Chrome (Manifest V3) pelo motor do WebView2: faixa "Add to Safari" nas páginas da Chrome Web Store
+    (baixa o .crx de clients2.google.com e desempacota), ícones na barra com o popup numa janelinha própria,
+    Ajustes > Extensões (ligar/desligar, remover, carregar de pasta). Pastas em %LOCALAPPDATA%\WacOS\Safari\Extensoes.
+  - Importar do Google Chrome (File > Import From / Ajustes > Perfis): favoritos, histórico (SQLite, rusqlite) e
+    extensões de cada perfil do Chrome, para este perfil ou como perfil novo. Senhas e cookies não vêm (o Chrome
+    cifra para ele mesmo).
+  - Ajustes > Sincronização: perfil vinculado a um perfil do Chrome; a cada abertura puxa o que é novo (sentido único).
+  - Ajustes em abas: Geral (O Safari abre com: janela nova/última sessão), Abas, Busca (sugestões), Privacidade,
+    Perfis, Extensões, Sincronização, Avançado (endereço completo, zoom padrão, menu Develop).
+  - Dados agora por perfil (Personal continua na raiz; outros em %APPDATA%\Shell\Safari\perfis\<nome>).
+  - Conferido: uBlock Origin Lite instalado da loja; import do perfil "Profile 1" do Chrome deste PC num perfil de
+    teste (45 favoritos, 3000 visitas, 7 extensões) — perfis de teste apagados depois. Popup das extensões não testado
+    com clique na tela.
+  DESFAZER: git revert 82dbb25 (ramo do Rust) e reinstalar o WacOSSafari.exe do backup em %LOCALAPPDATA%\WacOS-backups.
+
+[2026-12-05 03:50] Mapas: sugestões enquanto digita, ícones de categoria e botão da conta (Rust 7e38b2b). A busca da
+  lateral manda o texto para o campo escondido do site e mostra a lista do autocompletar dele (ul.mw-search-list) na
+  lateral, com o ícone de categoria da Apple, nome e endereço; setas, Enter e Esc. Recentes, Fixados e Salvos com o
+  ícone da categoria (guardado como data:, o link do CDN tem chave que vence) ou a cor do marcador do mapa. Corrigido:
+  a página do lugar com o título da anterior ("Search") virava um recente. Botão da conta no alto da coluna (Fixados,
+  Lugares Salvos, Limpar Recentes, Relatar um Problema). Testado pelo CDP; dados de teste tirados do perfil do app.
+  DESFAZER: git revert 7e38b2b (ramo do Rust).
+
+[2026-12-05 02:45] Safari: cantos da janela como os da Apple (Rust 00dc808)
+  - Recorte com canto contínuo (squircle de comum::squircle): Sequoia 10 pt, Tahoe 26 pt (janela com barra),
+    Golden Gate 16 pt (MEDIDAS.md). O DWM só arredonda 8 px; o fio de 1 px da borda é desenhado pelo app.
+    Ampliada e tela cheia: sem recorte. Medido contra o Safari-v27.png do 512 Pixels: recuo do canto a menos de 1 pt.
+  - Instalado no PC só o WacOSSafari.exe (backup em %LOCALAPPDATA%\WacOS-backups\safari-20261205-0244).
+  DESFAZER: git revert 00dc808 (ramo do Rust) e devolver o WacOSSafari.exe do backup.
+
+[2026-12-05 03:20] Dock: o Mapas entra fixado por padrão (Rust 7854f89). Instalação nova: junto com o que veio da
+  barra de tarefas. Dock que já existia: uma vez só, no fim (dock_mapas=1 no ajustes.txt); tirado pela pessoa, não
+  volta. Sem o WacOSMaps.exe ou no --foto, nada muda. Código: shell/src/apps.rs (mapas_no_dock).
+  DESFAZER: git revert 7854f89 (ramo do Rust); para tirar do Dock, arrastar para fora (não volta).
+
+[2026-12-05 04:30] Barra de título do Mac e limites das janelas (Rust 0930b93, só a WacOSWindow.dll)
+  - Arrastar para um monitor em cima do outro: a trava da barra de menus usa o monitor do ponteiro (Giloca, zuno).
+  - Maximizada do Chromium arrastada (Snap ligado): sem a animação de ampliar no meio do arrasto (janela fantasma).
+  - Maximizada de verdade (Office, Firefox, Loja) arrasta para restaurar com o Snap do Windows desligado pelo WacOS.
+  - Gancho das abas: Chrome 158.0.8127.108 na tabela; a faixa só deixa de recusar depois que o Chrome chamou a função.
+  - Bloco cheio do app debaixo dos botões do Mac (aba do Brave maximizado) faz a faixa recusar.
+  - Discord: clique nos ícones levados (caixa de entrada, ajuda, setas) vai inteiro ao soltar.
+  - Janelas com Mica/Acrylic do DWM: sem recorte, quadro e cantos do DWM (a transparência sumia).
+  - Conferido: janela de teste com Mica (C:\Users\Public\tb-janela.py) com a DLL nova. Matriz em
+    rust-teste/janelas/MATRIZ-APPS.md. Nada instalado no PC por esta sessão.
+  DESFAZER: git revert 0930b93 (ramo do Rust) e reinstalar a build anterior.
+
+[2026-12-05 04:30] Otimização do Shell: medições, menos trabalho parado e animações mais polidas (Rust 6a24415 a
+  992aa27). Medições novas: diag_desempenho=1 (shell.log a cada 10 s com CPU, timers que acordam o Shell, quadros
+  perdidos e trancos por painel, tempo de abrir) e --foto --medir=N (custo de desenho; ferramentas\medir-desenho.ps1 e
+  medir-parado.ps1). Parado: Cantos Ativos e Nota Rápida sem ação conferem o ajuste 1x/s em vez de ler o ponteiro
+  6-50x/s; as threads do App Nap dormem 4 s de uma vez (eram ~20 despertares/s); os relógios dos widgets não pintam
+  cobertos por app maximizado. Por quadro: o Dock pinta no quadro da tela, não a cada evento do mouse; o vidro real de
+  peça igual só é refeito se a janela andou ou o fundo foi montado de novo; o estilo dos ícones é memorizado pela
+  geração dos ajustes; a Central não copia a capa do álbum por quadro; ícone de notificação sem logo não é procurado de
+  novo a cada quadro; o fundo de manchas da Ilha grande a 15 q/s; o fade dos menus da barra vai para a Composição
+  (antes um laço de DwmFlush parava a thread da interface 150 ms). Animações: fechar no meio da abertura sai de onde
+  estava (anim::painel); saída do Liquid Glass e da Central do Tahoe com curva (não corte/linear); relógio da abertura
+  do Spotlight e da Central de Notificações começa quando aparecem; Reduzir movimento vale no Launchpad, Espaços,
+  Dashboard, ocultar do Dock, HUD de volume, Pilhas, Nota Rápida, gênio e menus. Tabela de antes e depois em
+  docs\otimizacao-2026-12-05.md. Compilado (release) e testes do shell e do comum passando; conferido com --foto
+  (Golden Gate e Sequoia, 9 painéis). O soltar da GPU (ui::soltar_gpu, gpu_soltar) e o ManuallyDrop das camadas não
+  foram tocados. Não instalado no PC; medição ao vivo do "depois" depende de instalar.
+  DESFAZER: git revert 992aa27 19b1be1 2718c26 dfd0c40 1a95768 66399e2 3311137 c229d32 81ff857 0c89554 8e0540a 1183655 6a24415 (ramo do Rust) e recompilar.
+
+[2026-12-05 03:05] Safari: menu do botão direito próprio, atalhos com a página em foco, popup das extensões e animações (Rust f70be98)
+  - Botão direito na página: o menu do motor (cara do Edge) virou o menu de vidro do WacOS (ContextMenuRequested +
+    deferral), com os itens das extensões e os nomes/atalhos do Safari; "Inspect Element" só com Avançado >
+    recursos para desenvolvedores.
+  - Atalhos (Ctrl+T, Ctrl+W, Ctrl+L...) não funcionavam com a página em foco: liam o Ctrl com GetKeyState; agora
+    GetAsyncKeyState. No campo de endereço: Ctrl+A seleciona tudo e os atalhos do Safari seguem para a janela.
+  - Popup das extensões aparecia vazio/transparente (o motor não desenha numa janela que estava escondida): avisa
+    o controlador ao mostrar, pinta o fundo e mede o conteúdo (max-content) para o tamanho, como o Chrome.
+    Limite do motor: a página do popup não enxerga a aba atual (chrome.tabs), então algumas (uBlock) mostram
+    "not a website".
+  - Borda: a página fica 1 px (2 no escuro) para dentro e ganha o mesmo canto (região na janela-filha do
+    WebView2), então o fio da borda contorna a janela inteira.
+  - Animações: barra lateral desliza, barra de busca desce, lista de sugestões abre, Visão Geral/Ajustes/Histórico
+    esmaecem ao entrar.
+  - Instalado no PC só o WacOSSafari.exe (backup em %LOCALAPPDATA%\WacOS-backups\safari-20261205-0304).
+  DESFAZER: git revert f70be98 (ramo do Rust) e devolver o WacOSSafari.exe do backup.
+
+[2026-12-05 03:18] Safari: campo de endereço de volta, menus que fecham, vidro e molas (Rust 5d42e30)
+  - Campo de endereço sumia (f70be98): o recorte de canto da página pegava todas as janelas-filhas, inclusive o
+    campo de texto. Agora só as do motor (Chrome_WidgetWin*).
+  - Menus de vidro não fechavam ao clicar na página (a página é de outro processo): timer vigia o botão do mouse
+    em cima da janela e fecha o menu.
+  - Menu do botão direito: símbolos do Tahoe nos itens do Safari e o ícone da extensão nos itens dela.
+  - Extensões: "Ocultar na Barra" (menu da extensão e Ajustes > Extensões; extensoes_ocultas.txt do perfil).
+  - Animações com mola (resposta 0,4 s, amortecimento 0,72): barra lateral, busca, sugestões e as vistas entram
+    crescendo de 94 %.
+  - Liquid Glass: no Tahoe e no Sequoia a janela desenha pela Composição (comum::tahoe::Gfx, abaixo da página) e a
+    barra lateral é o vidro desfocado do papel de parede (tahoe::frame/set_panel), como no Finder e nos Ajustes.
+  - Abertura: medida em ~0,4 s até a página (--medir grava %TEMP%\safari-tempo.log). A sincronização com o Chrome,
+    que travava a abertura, foi para uma thread; o menu History usa o histórico em cache.
+  - Instalado no PC só o WacOSSafari.exe (backup em %LOCALAPPDATA%\WacOS-backups\safari-20261205-0317).
+  DESFAZER: git revert 5d42e30 (ramo do Rust) e devolver o WacOSSafari.exe do backup.
+
+[2026-12-05 03:30] Barra própria: cor atrás dos botões do Mac e grupo da esquerda (Rust 6314a4d, 3d346f7)
+  - 6314a4d: com o app inativo e um ponto de leitura coberto, a cor ficava a inicial (#202020); agora cada lado é
+    lido à parte e o coberto vem da foto do app. O alvo de desenho D2D da faixa é reaproveitado por thread.
+  - 3d346f7: o grupo da esquerda leva o grupo seguinte junto (ChatGPT: ícones + menus) quando não há vão logo depois.
+  - Instalado no PC: rust-6314a4d e depois rust-3d346f7 (WacOSSetup --teste instalar; Shell reaberto pelo WMI).
+    Backup do ajustes em %LOCALAPPDATA%\WacOS-backups\ajustes-titlebar-20261205-0307.txt.
+  DESFAZER: git revert 3d346f7 6314a4d (ramo do Rust) e reinstalar a build anterior.
+
+[2026-12-05 03:25] Ilha: com a forma parada (equalizador, relógio), o quadro vai ao DWM com retângulo sujo (Present1)
+  só da forma + 24 px, em vez do buffer inteiro de ~1000x650 (Rust 914c1ef; ui::gpu_end_sujo, ilha::rgn_alvo).
+  Instalado no PC: só o WacOSShell.exe (o Shell não mudou até o HEAD 87eeba1; o Safari instalado pela outra sessão
+  ficou), reiniciado pelo ShellReiniciar; o exe antigo (3d346f7) foi para %LOCALAPPDATA%\SequoiaBinariosAntigos.
+  Conferido com fotos da tela: Ilha compacta, aberta e fechando sem sobra. Não medido com música tocando.
+  Observado antes desta troca, na build 3d346f7: às 03:14:57 a interface parou >15 s dentro do D2D/D3D11 (esperando
+  um lock do dispositivo) ao montar o vidro real (WM_RG_FRAME em ShellVidroMsg) e o vigia da mesa reiniciou o Shell.
+  Não se repetiu; causa não achada (os PDB de release não têm nomes de função).
+  DESFAZER: git revert 914c1ef (ramo do Rust); para voltar o exe, copiar de volta o WacOSShell-3d346f7-*.exe de
+  %LOCALAPPDATA%\SequoiaBinariosAntigos para Programs\WacOS\bin\WacOSShell.exe e mandar ShellReiniciar.
+
+[2026-12-05 03:27] Safari: clique nas sugestões e efeito da borda de rolagem (Rust 2e132f6)
+  - Clicar numa sugestão do campo de endereço não fazia nada: fechar o campo apagava a lista antes do clique.
+  - Tahoe/Golden Gate: o efeito da borda de rolagem do Safari 26. Uma faixa de 22 px no alto da página com
+    backdrop-filter (desfoque do próprio Chromium), injetada por AddScriptToExecuteOnDocumentCreated, sem cliques,
+    que aparece ao rolar. O motor não deixa a página correr por baixo da barra; isto é o que dá para fazer dentro dela.
+  - Instalado no PC só o WacOSSafari.exe (o Safari aberto continua no antigo até fechar).
+  DESFAZER: git revert 2e132f6 (ramo do Rust) e devolver o exe de %LOCALAPPDATA%\WacOS-backups\safari-20261205-0326.
+
+[2026-12-05 03:35] Botões do Mac experimentais em WinUI 3, UWP, Terminal, Bloco de Notas, Office e Firefox (Rust d672bbf)
+  - DLL: modo barra própria também nessas classes (jogos::classe_barra_propria); sem grupo movido; com a esquerda
+    ocupada pelo app, os botões ficam na faixa da direita. WinUI 3: a faixa vai até a filha ReunionWindowingCaptionControls.
+  - Shell: o ApplicationFrameHost (fora da DLL desde o início) recebe o gancho só com barra_mac_propria=1 e só para
+    o ApplicationFrameWindow. Outlook clássico continua fora (#322).
+  - Instalado no PC: rust-d672bbf (Shell reaberto pelo WMI). Conferido no WhatsApp (botões à direita).
+  DESFAZER: git revert d672bbf (ramo do Rust) e reinstalar a build anterior; ou barra_mac_propria=0 nos Ajustes.
+
+[2026-12-05 03:45] Safari: linha clara na borda esquerda com o vidro (Rust 2ea2099)
+  - No modo de vidro (Tahoe/Sequoia) a superfície do Windows aparecia numa coluna de 1 px na borda, abaixo da
+    barra. Agora o quadro do DWM cobre a janela inteira (margens -1), como no Arquivador.
+  - Conferido: o clique nas sugestões do campo funciona (teste --testar-sugestao abre o campo, escreve "git" e
+    clica na 1a sugestão: foi para o GitLab). O Safari aberto antes da instalação seguia na versão antiga.
+  DESFAZER: git revert 2ea2099 (ramo do Rust) e devolver o WacOSSafari.exe anterior.
+
+[2026-12-05 03:55] Botões do Mac sempre à esquerda fora do Chromium; janela coberta sem medida (Rust 057a11d, cae0dcf)
+  - 057a11d: o ícone e o título do app (WhatsApp) andam para depois dos botões; clique na cópia vai para a filha do app
+    no ponto (WinUI 3/UWP: age como a barra). A direita só quando não há como levar o que está à esquerda.
+  - cae0dcf: janela de barra própria toda coberta não é medida nem tem a cor trocada pela foto (vinha cinza).
+  - Instalado no PC: rust-cae0dcf (Shell reaberto pelo WMI). Conferido no WhatsApp e no ChatGPT.
+  DESFAZER: git revert cae0dcf 057a11d (ramo do Rust) e reinstalar a build anterior.

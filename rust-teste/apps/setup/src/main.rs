@@ -199,6 +199,8 @@ fn run_wait(exe: &str, args: &str, ms: u32, hide: bool) -> u32 {
 }
 // numa thread: com o antivírus olhando o .exe recém-instalado, o ShellExecute levava segundos (issue #8)
 static ABRINDO: AtomicI32 = AtomicI32::new(0);
+/// a tela final já está fechando (pelo botão ou pelo X): o WM_CLOSE seguinte só destrói a janela
+static FECHANDO: AtomicBool = AtomicBool::new(false);
 fn launch(exe: &str, args: &str) {
     ABRINDO.fetch_add(1, Ordering::SeqCst);
     let (exe, args) = (exe.to_string(), args.to_string());
@@ -444,9 +446,9 @@ struct AppInfo {
     name: &'static str,
     on: bool,
 }
-const OUR_PROCS: [&str; 20] = [
-    "WacOSFinder.exe", "WacOSSettings.exe", "WacOSActivityMonitor.exe", "WacOSTerminal.exe", "WacOSCalculator.exe", "WacOSNotes.exe", "WacOSScreenshot.exe", "WacOSWindow32Host.exe", "WacOSPreview.exe", "WacOSReminders.exe", "WacOSCalendar.exe", "WacOSTextEdit.exe", "WacOSClock.exe",
-    "WacOSWeather.exe", "WacOSContacts.exe", "WacOSPhotos.exe", "WacOSTimeMachine.exe", "WacOSMusic.exe", "WacOSQuickTime.exe", "WacOSForceQuit.exe",
+const OUR_PROCS: [&str; 23] = [
+    "WacOSFinder.exe", "WacOSSettings.exe", "WacOSActivityMonitor.exe", "WacOSTerminal.exe", "WacOSCalculator.exe", "WacOSNotes.exe", "WacOSScreenshot.exe", "WacOSWindow32Host.exe", "WacOSPreview.exe", "WacOSArchiveUtility.exe", "WacOSReminders.exe", "WacOSCalendar.exe", "WacOSTextEdit.exe", "WacOSClock.exe",
+    "WacOSWeather.exe", "WacOSMaps.exe", "WacOSSafari.exe", "WacOSContacts.exe", "WacOSPhotos.exe", "WacOSTimeMachine.exe", "WacOSMusic.exe", "WacOSQuickTime.exe", "WacOSForceQuit.exe",
 ];
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -1486,35 +1488,6 @@ fn json_str(j: &str, key: &str, from: usize) -> Option<(String, usize)> {
     Some((out.trim_start_matches('\u{FEFF}').to_string(), q))
 }
 /// sem a API (limite de 60 por hora por IP): a página pública da release tem o mesmo
-fn check_github_pagina() -> Option<Release> {
-    let pg = String::from_utf8_lossy(&http_get("github.com", "/renzyxx/WacOS/releases/latest", "text/html", None, &|_, _| {})).to_string();
-    let ea = "/renzyxx/WacOS/releases/expanded_assets/";
-    let i = pg.find(ea)? + ea.len();
-    let e = pg[i..].find(['"', '\'', '?', '#'])? + i;
-    let tag = pg[i..e].to_string();
-    let as_ = String::from_utf8_lossy(&http_get("github.com", &format!("{ea}{tag}"), "text/html", None, &|_, _| {})).to_string();
-    let dl = format!("/renzyxx/WacOS/releases/download/{tag}/");
-    let mut from = 0;
-    while let Some(q) = as_[from..].find(&dl).map(|x| x + from) {
-        let qe = as_[q..].find('"')? + q;
-        let href = &as_[q..qe];
-        from = q + 1;
-        if !href.ends_with(".zip") {
-            continue;
-        }
-        let mut r = Release { tag: tag.clone(), url: format!("https://github.com{href}"), ..Default::default() };
-        if let Some(h) = as_[qe..].find("sha256:").map(|x| x + qe) {
-            if h + 71 <= as_.len() {
-                r.sha = as_[h + 7..h + 71].to_lowercase();
-            }
-        }
-        if !r.sha.chars().all(|c| c.is_ascii_hexdigit()) {
-            r.sha.clear();
-        }
-        return Some(r);
-    }
-    None
-}
 fn check_github() {
     if !comum::edicao::ATUALIZA_PELO_GITHUB {
         // edição em Rust: as releases do GitHub são do C++; instala só do pacote local (build-rust.ps1)
@@ -1526,13 +1499,10 @@ fn check_github() {
     let mut r = Release::default();
     let mut err = String::new();
     if j.is_empty() {
+        // GitLab #3 (04/12/2026): sem o GitLab, nada de voltar para a página de releases do GitHub (a conta renzyxx foi
+        // suspensa; se o nome um dia ficar livre, quem o pegar publicaria "atualizações" para todo mundo)
         let api = HTTP_CODE.load(Ordering::SeqCst);
-        match check_github_pagina() {
-            Some(x) => r = x,
-            None => {
-                err = if api > 0 { cf!(t("O GitHub recusou a consulta (HTTP %lu). Tente de novo em alguns minutos.", "GitHub refused the request (HTTP %lu). Try again in a few minutes."), api as i32) } else { t("Não deu para falar com o GitHub. Confira a internet e tente de novo.", "Couldn't reach GitHub. Check your connection and try again.") };
-            }
-        }
+        err = if api > 0 { cf!(t("O GitLab recusou a consulta (HTTP %lu). Tente de novo em alguns minutos.", "GitLab refused the request (HTTP %lu). Try again in a few minutes."), api as i32) } else { t("Não deu para falar com o GitLab. Confira a internet e tente de novo.", "Couldn't reach GitLab. Check your connection and try again.") };
         *REL.lock().unwrap() = Some((r, err));
         return;
     }
@@ -1566,8 +1536,12 @@ fn check_github() {
         }
         p_ = at + 1;
     }
+    // o pacote só do próprio projeto no GitLab (GitLab #3): o atualizacao.json não pode mandar baixar de outro lugar
+    if !r.url.starts_with("https://gitlab.com/renzyx/WacOS/") {
+        r.url.clear();
+    }
     if r.tag.is_empty() || r.url.is_empty() {
-        err = t("A versão mais nova no GitHub não tem o pacote .zip.", "The latest release on GitHub has no .zip package.");
+        err = t("A versão mais nova no GitLab não tem o pacote .zip.", "The latest release on GitLab has no .zip package.");
     }
     *REL.lock().unwrap() = Some((r, err));
 }
@@ -1609,6 +1583,38 @@ fn sha256_file(path: &str) -> String {
         let _ = BCryptDestroyHash(h);
         let _ = BCryptCloseAlgorithmProvider(alg, 0);
         String::new()
+    }
+}
+/// The package is installed only when the release published a SHA-256 and the download matches it. A missing or
+/// malformed digest fails closed: an empty one used to skip the check, so a release without a digest installed unchecked.
+fn package_matches(published: &str, actual: &str) -> bool {
+    published.len() == 64 && published.bytes().all(|b| b.is_ascii_hexdigit()) && published.eq_ignore_ascii_case(actual)
+}
+#[cfg(test)]
+mod tests {
+    use super::package_matches;
+    const GOOD: &str = "debe85f48db809eaf93ae180e251699262a856ecc9ac49dda41976708137bd3b";
+    #[test]
+    fn accepts_a_matching_digest_in_any_case() {
+        assert!(package_matches(GOOD, GOOD));
+        assert!(package_matches(&GOOD.to_uppercase(), GOOD));
+    }
+    #[test]
+    fn refuses_when_either_side_is_empty() {
+        // no digest published (the old unchecked install), or hashing the download failed
+        assert!(!package_matches("", GOOD));
+        assert!(!package_matches(GOOD, ""));
+        assert!(!package_matches("", ""));
+    }
+    #[test]
+    fn refuses_a_malformed_digest() {
+        assert!(!package_matches(&GOOD[..63], &GOOD[..63]));
+        assert!(!package_matches(&format!("{GOOD}0"), &format!("{GOOD}0")));
+        assert!(!package_matches(&"g".repeat(64), &"g".repeat(64)));
+    }
+    #[test]
+    fn refuses_a_different_digest() {
+        assert!(!package_matches(GOOD, &"0".repeat(64)));
     }
 }
 fn split_url(u: &str) -> (String, String) {
@@ -1746,15 +1752,15 @@ fn do_update() {
     });
     if ok.is_empty() {
         let code = HTTP_CODE.load(Ordering::SeqCst);
-        fail(&if code > 0 && code != 200 { cf!(t("O download falhou (HTTP %lu). Tente de novo.", "The download failed (HTTP %lu). Try again."), code as i32) } else { t("O download falhou (sem conexão com o GitHub). Tente de novo.", "The download failed (couldn't reach GitHub). Try again.") });
+        fail(&if code > 0 && code != 200 { cf!(t("O download falhou (HTTP %lu). Tente de novo.", "The download failed (HTTP %lu). Try again."), code as i32) } else { t("O download falhou (sem conexão com o GitLab). Tente de novo.", "The download failed (couldn't reach GitLab). Try again.") });
         shell_delete(&tmp);
         done(false);
         return;
     }
     status(&t("Conferindo o pacote (SHA-256)…", "Checking the package (SHA-256)…"));
     set_prog(0.54);
-    if sha256_file(&zip) != sha {
-        fail(&t("O arquivo baixado não bate com o publicado (SHA-256). Nada foi instalado.", "The download doesn't match the published package (SHA-256). Nothing was installed."));
+    if !package_matches(&r.sha, &sha256_file(&zip)) {
+        fail(&if r.sha.is_empty() { t("A versão publicada não traz o SHA-256 do pacote. Nada foi instalado.", "The release has no SHA-256 for the package. Nothing was installed.") } else { t("O arquivo baixado não bate com o publicado (SHA-256). Nada foi instalado.", "The download doesn't match the published package (SHA-256). Nothing was installed.") });
         shell_delete(&tmp);
         done(false);
         return;
@@ -2180,7 +2186,7 @@ fn paint() {
             yy += 4.0;
             let novo = a().from_pkg && a().pkg_ver != a().inst_ver && !a().pkg_ver.is_empty();
             let upd = if novo { format!("{}{}", t("Atualizar para ", "Update to "), a().pkg_ver) } else { t("Procurar atualizações", "Check for updates") };
-            let upd_d = if novo { t("Troca os programas por estes, com os seus ajustes e escolhas mantidos.", "Replaces the programs with these ones; your settings and choices stay.") } else { t("Procura a versão mais nova no GitHub e instala, com os seus ajustes mantidos.", "Looks for the latest version on GitHub and installs it; your settings stay.") };
+            let upd_d = if novo { t("Troca os programas por estes, com os seus ajustes e escolhas mantidos.", "Replaces the programs with these ones; your settings and choices stay.") } else { t("Procura a versão mais nova no GitLab e instala, com os seus ajustes mantidos.", "Looks for the latest version on GitLab and installs it; your settings stay.") };
             let hs = a().home_sel;
             radio_card(rf(l, yy, r_, yy + 64.0), &upd, &upd_d, hs == 0, B_HOME0);
             yy += 76.0;
@@ -2483,6 +2489,7 @@ fn next() {
         }
         Page::Uninst => start_work(do_uninstall),
         Page::Done => {
+            FECHANDO.store(true, Ordering::SeqCst); // o WM_CLOSE que vem daqui não repete a tela final
             let (ok, flow, mode) = (WORK_OK.load(Ordering::SeqCst), a().flow, a().ch.mode);
             if ok && flow != Flow::Uninstall && a().ch.launch {
                 if mode == Mode::Full || flow == Flow::Update {
@@ -2687,6 +2694,12 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_CLOSE => {
                 if !busy {
+                    // fechar pelo X na tela final = o botão Fechar: reabre o WacOS se a caixa estiver marcada
+                    // (antes o X saía sem abrir o Shell, e a pessoa ficava sem barra e sem Dock depois de atualizar)
+                    if a().page == Page::Done && !FECHANDO.swap(true, Ordering::SeqCst) {
+                        next();
+                        return LRESULT(0);
+                    }
                     let _ = DestroyWindow(h);
                 }
             }
@@ -2830,11 +2843,14 @@ fn main() {
             ("WacOSNotes", "Notes"),
             ("WacOSScreenshot", "Screenshot"),
             ("WacOSPreview", "Preview"),
+            ("WacOSArchiveUtility", "Archive Utility"),
             ("WacOSReminders", "Reminders"),
             ("WacOSCalendar", "Calendar"),
             ("WacOSTextEdit", "TextEdit"),
             ("WacOSClock", "Clock"),
             ("WacOSWeather", "Weather"),
+            ("WacOSMaps", "Maps"),
+            ("WacOSSafari", "Safari"),
             ("WacOSContacts", "Contacts"),
             ("WacOSPhotos", "Photos"),
             ("WacOSTimeMachine", "Time Machine"),
@@ -2900,6 +2916,8 @@ fn main() {
         }
         let mut r = format!("acao={acao}\r\norigem={}\r\nautostart={}\r\nassoc={}\r\ncursor={}\r\nmodo={}\r\n", p().src, ch.autostart as i32, ch.assoc as i32, ch.cursor as i32, MODE_ID[mode_idx(ch.mode)]);
         let t0 = std::time::Instant::now();
+        // o WacOS estava aberto: depois de instalar/atualizar ele volta, como na tela final da janela normal
+        let shell_antes = running("WacOSShell.exe");
         match acao.as_str() {
             "atualizar" => {
                 check_github();
@@ -2920,6 +2938,20 @@ fn main() {
             _ => {}
         }
         let (st, er) = STATUS.lock().unwrap().clone();
+        let shell = format!("{dest}\\bin\\WacOSShell.exe");
+        let modo_completo = lines(&read_text(&format!("{dest}\\modo.txt"))).first().map(|m| m.trim() == "completo").unwrap_or(true);
+        let mut reaberto = false;
+        if shell_antes && acao != "desinstalar" && WORK_OK.load(Ordering::SeqCst) && modo_completo && exists(&shell) && !running("WacOSShell.exe") {
+            launch(&shell, "");
+            for _ in 0..300 {
+                if ABRINDO.load(Ordering::SeqCst) <= 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            reaberto = true;
+        }
+        r += &format!("shell_antes={}\r\nshell_reaberto={}\r\n", shell_antes as i32, reaberto as i32);
         r += &format!("ok={}\r\nstatus={st}\r\nerro={er}\r\nsegundos={}\r\n", WORK_OK.load(Ordering::SeqCst) as i32, t0.elapsed().as_secs());
         if !out.is_empty() {
             write_text(&out, &r);
