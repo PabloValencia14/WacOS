@@ -113,6 +113,7 @@ pub fn personalizar_dock() -> Page {
         flag("Mostrar a divisória", "dock_separador", "1", ""),
         flag("Separar os apps abertos que não estão no Dock", "dock_separar_abertos", "1", ""),
         flag("Pôr os ícones fora do formato num quadrado cinza (Tahoe e Golden Gate)", "dock_icones_cinza", "1", ""),
+        flag("Ícones tintados quando o ponteiro está fora", "dock_icones_tintados_hover", "0", "Quando o ponteiro não está sobre o Dock, os ícones assumem aparência tintada e voltam às cores ao passar o cursor."),
         flag("Mostrar o nome ao passar o ponteiro", "dock_rotulos", "1", ""),
         ind,
         // issue #444: o ponto do Mac é pequeno demais para alguns
@@ -133,6 +134,7 @@ pub fn personalizar_dock() -> Page {
         for k in ["dock_espaco", "dock_margem", "dock_folga", "dock_raio", "dock_opacidade"] {
             set_setting(k, "");
         }
+        set_setting("dock_icones_tintados_hover", "0");
         set_setting("dock_cor", "auto");
         set_setting("dock_indicador", "ponto");
         for k in ["dock_launchpad", "dock_separador", "dock_separar_abertos", "dock_rotulos"] {
