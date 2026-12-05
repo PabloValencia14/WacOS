@@ -1059,7 +1059,9 @@ fn reload() {
             it.name = display_name(&path, &fname);
             it.path = path;
             if let Some(o) = old.get_mut(&it.key) {
-                (it.col, it.row, it.sel, it.loading) = (o.col, o.row, o.sel, o.loading);
+                // o deslocamento livre (Ordenar Por > Nenhum) vem junto: sem ele, o arrange via ox = oy = 0, achava a casa
+                // ocupada, mandava o ícone para a primeira livre (todos numa coluna, parecendo pilhas) e gravava assim
+                (it.col, it.row, it.ox, it.oy, it.sel, it.loading) = (o.col, o.row, o.ox, o.oy, o.sel, o.loading);
                 if o.mtime == it.mtime {
                     it.px = std::mem::take(&mut o.px);
                     (it.iw, it.ih) = (o.iw, o.ih);
@@ -1139,7 +1141,9 @@ fn queue_icons() {
                 break;
             }
             let is_dir_plain = !pasta_tema.is_empty() && std::path::Path::new(p).is_dir() && !icone_proprio(p);
-            let img = if is_dir_plain { ui::load_png(&pasta_tema) } else { None }.or_else(|| ui::file_image(p, px));
+            // a pasta do tema é um PNG de 256 a 512 px e o ícone da mesa tem uns 60: o Direct2D reduzia 8x de uma vez (só
+            // interpola 2x2 pixels) e os cantos e a borda saíam serrilhados. Reduz aqui, por média de área, para o tamanho exato
+            let img = if is_dir_plain { ui::load_png(&pasta_tema).map(|mut i| { ui::downscale(&mut i, px as u32); i }) } else { None }.or_else(|| ui::file_image(p, px));
             if let Some(i) = img {
                 LOADED.lock().unwrap().push(Loaded { gen, key: lower(p), w: i.w, h: i.h, px: i.px });
             }
@@ -2090,7 +2094,49 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             let _ = PostMessageW(p.h, WM_MS_ENDEDIT, WPARAM(1), LPARAM(0));
         }
     }
-    CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(s().edit_old), h, m, wp, l)
+    let r = CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(s().edit_old), h, m, wp, l);
+    if matches!(m, WM_CHAR | WM_KEYDOWN | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | WM_SETTEXT) {
+        ajusta_campo(); // o campo cresce e encolhe com o nome, como no Finder do Mac
+    }
+    r
+}
+/// (centro x, topo, largura máxima) do campo de renomear, em px do pai
+static CAMPO: Mutex<(i32, i32, i32)> = Mutex::new((0, 0, 0));
+/// o campo do tamanho do texto (mais um respiro), centrado embaixo do ícone: no Mac ele não ocupa a célula inteira
+fn ajusta_campo() {
+    let st = s();
+    if st.edit.0.is_null() {
+        return;
+    }
+    let (cx, top, maxw) = *CAMPO.lock().unwrap();
+    let k = sc();
+    unsafe {
+        let n = GetWindowTextLengthW(st.edit).max(0) as usize;
+        let mut buf = vec![0u16; n + 1];
+        let n = GetWindowTextW(st.edit, &mut buf) as usize;
+        let dc = GetDC(st.edit);
+        let old = SelectObject(dc, st.edit_font);
+        let mut sz = SIZE::default();
+        let txt: Vec<u16> = if n == 0 { vec![b' ' as u16] } else { buf[..n].to_vec() };
+        let _ = GetTextExtentPoint32W(dc, &txt, &mut sz);
+        SelectObject(dc, old);
+        ReleaseDC(st.edit, dc);
+        let ww = (sz.cx + (14.0 * k) as i32).clamp((36.0 * k) as i32, maxw.max((36.0 * k) as i32));
+        let hh = (sz.cy + (3.0 * k) as i32).max((16.0 * k) as i32);
+        // onde o campo estava (no pai): encolhendo, a área que ele deixa precisa ser redesenhada, senão sobravam pontos
+        let mut antes = RECT::default();
+        let _ = GetWindowRect(st.edit, &mut antes);
+        let pai = GetParent(st.edit).unwrap_or_default();
+        let mut pts = [POINT { x: antes.left, y: antes.top }, POINT { x: antes.right, y: antes.bottom }];
+        MapWindowPoints(None, pai, &mut pts);
+        let antes = RECT { left: pts[0].x - 2, top: pts[0].y - 2, right: pts[1].x + 2, bottom: pts[1].y + 2 };
+        let _ = SetWindowPos(st.edit, None, cx - ww / 2, top, ww, hh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        let rad = (5.0 * k).round() as i32;
+        let _ = SetWindowRgn(st.edit, CreateRoundRectRgn(0, 0, ww + 1, hh + 1, rad, rad), true);
+        let _ = InvalidateRect(pai, Some(&antes), false);
+        let _ = RedrawWindow(st.edit, None, None, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
+    }
+    redraw();
 }
 fn begin_edit_at(idx: i32) {
     let st = s();
@@ -2106,14 +2152,21 @@ fn begin_edit_at(idx: i32) {
         if !st.edit_font.is_invalid() {
             let _ = DeleteObject(st.edit_font);
         }
-        st.edit_font = CreateFontW(-((12.0 * k).round() as i32), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET.0 as u32, 0, 0, CLEARTYPE_QUALITY.0 as u32, 0, w!("Segoe UI"));
+        // o campo de renomear como o do Finder do Mac: a fonte da interface, sem a borda branca do Windows, as cores do
+        // tema (WM_CTLCOLOREDIT) e cantos arredondados
+        let fam = wz(&ui::family());
+        st.edit_font = CreateFontW(-((12.0 * k).round() as i32), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET.0 as u32, 0, 0, CLEARTYPE_QUALITY.0 as u32, 0, pc(&fam));
         let (x, ww, hh) = (lb.left as i32 - (4.0 * k) as i32, (lb.right - lb.left + 8.0 * k) as i32, (20.0 * k) as i32);
-        st.edit = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), pc(&wz(&it.name)), WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE((ES_CENTER | ES_AUTOHSCROLL) as u32), x, lb.top as i32 - (2.0 * k) as i32, ww, hh, p.h, None, st.hi, None).unwrap_or_default();
+        st.edit = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), pc(&wz(&it.name)), WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_CENTER | ES_AUTOHSCROLL) as u32), x, lb.top as i32 - (2.0 * k) as i32, ww, hh, p.h, None, st.hi, None).unwrap_or_default();
         if st.edit.0.is_null() {
             return;
         }
         st.edit_idx = idx;
         SendMessageW(st.edit, WM_SETFONT, WPARAM(st.edit_font.0 as usize), LPARAM(1));
+        // do tamanho do nome (ajusta_campo), não da célula inteira; no máximo a largura da célula com folga
+        *CAMPO.lock().unwrap() = (x + ww / 2, lb.top as i32 - (1.0 * k) as i32, ww + (24.0 * k) as i32);
+        let _ = hh;
+        ajusta_campo();
         st.edit_old = SetWindowLongPtrW(st.edit, GWLP_WNDPROC, edit_proc as *const () as usize as isize);
         let n = it.name.encode_utf16().count();
         let dot = if it.dir { None } else { it.name.rfind('.').map(|d| it.name[..d].encode_utf16().count()) };
@@ -2601,6 +2654,21 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_ACTIVATE as isize),
+        WM_CTLCOLOREDIT if !st.edit.0.is_null() && HWND(l.0 as *mut std::ffi::c_void) == st.edit => {
+            // as cores do campo de renomear: claro no tema claro, grafite no escuro (era sempre o branco do Windows)
+            static PINCEIS: std::sync::Mutex<[isize; 2]> = std::sync::Mutex::new([0, 0]);
+            let dark = ui::dark();
+            let (fundo, texto) = if dark { (0x003A_3A3Cu32, 0x00F5_F5F5u32) } else { (0x00FF_FFFFu32, 0x001C_1C1Eu32) };
+            let hdc = HDC(wp.0 as *mut std::ffi::c_void);
+            SetTextColor(hdc, COLORREF(texto));
+            SetBkColor(hdc, COLORREF(fundo));
+            let mut p = PINCEIS.lock().unwrap();
+            let i = dark as usize;
+            if p[i] == 0 {
+                p[i] = CreateSolidBrush(COLORREF(fundo)).0 as isize;
+            }
+            return LRESULT(p[i]);
+        }
         WM_SETTINGCHANGE => {
             if wp.0 == SPI_SETDESKWALLPAPER.0 as usize && is_primary {
                 load_wallpapers();
@@ -3205,7 +3273,7 @@ fn tick() {
             let p = std::mem::take(&mut *UWP_PENDING.lock().unwrap());
             if !p.is_empty() {
                 log!("mesa: Explorador pronto; abrindo de novo {p}");
-                apps::activate_packaged(&format!("shell:AppsFolder\\{p}"), "");
+                apps::activate_packaged_retry(&format!("shell:AppsFolder\\{p}"));
             }
             if process_age_sec(pid_of(ex)) > 20.0 {
                 let idle = UWP_IDLE_SINCE.load(Ordering::Relaxed);
@@ -3340,6 +3408,22 @@ fn tick() {
         create_desk();
     }
 }
+// A pasta mudou: relê já. Antes cada aviso (do vigia e do Shell, das duas mesas, LAST_WRITE repetido durante a cópia)
+// recomeçava um timer de 250 ms e o ícone só mudava de lugar depois que os avisos paravam. Agora o primeiro relê na
+// hora e os que vêm logo depois são juntados num só, 100 ms depois.
+static RELEU_AT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+unsafe fn reload_logo(h: HWND) {
+    let now = GetTickCount();
+    if now.wrapping_sub(RELEU_AT.load(Ordering::Relaxed)) > 300 {
+        RELEU_AT.store(now, Ordering::Relaxed);
+        let _ = KillTimer(h, 2);
+        if desk_exists() {
+            reload();
+        }
+    } else {
+        SetTimer(h, 2, 100, None);
+    }
+}
 unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESULT {
     let st = s();
     match m {
@@ -3348,6 +3432,7 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LR
                 1 => tick(),
                 2 => {
                     let _ = KillTimer(h, 2);
+                    RELEU_AT.store(GetTickCount(), Ordering::Relaxed);
                     if desk_exists() {
                         reload();
                     }
@@ -3370,7 +3455,7 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_MS_CHANGED => {
-            SetTimer(h, 2, 250, None);
+            reload_logo(h);
             return LRESULT(0);
         }
         WM_MS_SHN => {
@@ -3385,7 +3470,7 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LR
                 queue_icons();
                 redraw();
             }
-            SetTimer(h, 2, 250, None);
+            reload_logo(h);
             return LRESULT(0);
         }
         WM_MS_ICONS => {
@@ -3900,8 +3985,12 @@ pub fn watchdog(args: &[String]) -> bool {
                 }
             }
             let st = GetLocalTime();
-            let caminho = format!("{dir}\travou-{:02}{:02}{:02}.dmp", st.wHour, st.wMinute, st.wSecond);
-            let Ok(hp) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else { return };
+            // (05/12/2026) era "{dir}\travou-": o \t virava um TAB no nome, o CreateFileW falhava calado e nunca saiu um dump
+            let caminho = format!("{dir}\\travou-{:02}{:02}{:02}.dmp", st.wHour, st.wMinute, st.wSecond);
+            let Ok(hp) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
+                vlog(&format!("{motivo}: sem acesso ao Shell para gravar o minidump"));
+                return;
+            };
             if let Ok(hf) = CreateFileW(pc(&wz(&caminho)), FILE_GENERIC_WRITE.0, FILE_SHARE_NONE, None, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, None) {
                 let ok = MiniDumpWriteDump(hp, pid, hf, MINIDUMP_TYPE(MiniDumpWithThreadInfo.0 | MiniDumpWithUnloadedModules.0), None, None, None).is_ok();
                 let _ = CloseHandle(hf);
@@ -4006,10 +4095,17 @@ pub fn watchdog(args: &[String]) -> bool {
                 let (mut c, mut e, mut k, mut u) = Default::default();
                 let lived = if GetProcessTimes(proc_, &mut c, &mut e, &mut k, &mut u).is_ok() { (ft64(e) - ft64(c)) as f64 / 1e7 } else { 0.0 };
                 std::thread::sleep(std::time::Duration::from_millis(1500));
-                if GetSystemMetrics(SM_SHUTTINGDOWN) == 0 && GetShellWindow().0.is_null() {
-                    if winlogon_is_ours() && lived > 30.0 {
-                        let _ = std::process::Command::new(&exe).current_dir(parent(&exe)).spawn();
-                    } else {
+                if GetSystemMetrics(SM_SHUTTINGDOWN) == 0 {
+                    // queda real (NTSTATUS 0xCxxxxxxx como pânico/fast-fail 0xC0000409, AV 0xC0000005, heap 0xC0000374,
+                    // pilha 0xC00000FD, ou abort 3): reinicia também no modo explorer=fundo se rodou por >30 s.
+                    // Encerramento externo (Task Manager = 1, Stop-Process = 0xFFFFFFFF) não dispara reinício.
+                    let caiu = (codigo & 0xF000_0000) == 0xC000_0000 || codigo == 3;
+                    if lived > 30.0 && (caiu || (winlogon_is_ours() && GetShellWindow().0.is_null())) {
+                        vlog("reiniciando o Shell após queda");
+                        if std::process::Command::new(&exe).current_dir(parent(&exe)).spawn().is_err() && GetShellWindow().0.is_null() {
+                            start_explorer("vigia: o Shell não reabriu");
+                        }
+                    } else if GetShellWindow().0.is_null() {
                         start_explorer("vigia: o Shell caiu");
                     }
                 }

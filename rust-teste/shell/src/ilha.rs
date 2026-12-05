@@ -10157,6 +10157,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             if st.on && st.vol_on && !st.full && !st.peek_on && st.mode != Mode::Open && !central::is_open() {
                 st.bri = (wp.0 as i32).clamp(0, 100) as f32 / 100.0;
                 show_hud(Hud::Bri, 1500);
+                crate::brilho::hide_duplicate();
             }
             return LRESULT(0);
         }
@@ -11231,6 +11232,10 @@ fn apply_full(on: bool) {
         }
         st.shown = false;
         st.rgn = RECT::default();
+        // com ilha_vidro=1 o fundo de vidro é outra janela: só o vidro_segue a esconde, e o caminho que o chama
+        // (fim da animação para Hidden) não roda aqui, porque o modo já foi trocado à força. Sem isto a pílula de
+        // vidro ficava por cima do vídeo em tela cheia
+        vidro_segue();
         st.mode = Mode::Hidden;
         st.prev = Mode::Hidden;
         st.open_on = false;
@@ -11267,7 +11272,8 @@ pub fn set_fullscreen(locked: bool) {
     apply_full(full_on_primary());
 }
 /// a notificação na Ilha (no lugar do banner do canto); false = a Ilha está desligada
-pub fn notificacao(app: &str, titulo: &str, texto: &str) -> bool {
+/// `clique`: o que um clique na espiada faz (abrir o app da notificação)
+pub fn notificacao(app: &str, titulo: &str, texto: &str, clique: Option<Box<dyn Fn()>>) -> bool {
     let st = s();
     if st.wnd.0.is_null() || !st.on || !st.notes_on || st.full {
         return false;
@@ -11281,7 +11287,7 @@ pub fn notificacao(app: &str, titulo: &str, texto: &str) -> bool {
         app.to_string()
     };
     px_toca("Pop"); // ilha_sons
-    show_peek(Peek { title, sub, glyph: 0xEA8F, color: WHITE, ..Default::default() }, 4500);
+    show_peek(Peek { title, sub, glyph: 0xEA8F, color: WHITE, click: clique, ..Default::default() }, 4500);
     true
 }
 pub fn volume(level: f32, mute: bool) -> bool {

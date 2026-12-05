@@ -865,7 +865,10 @@ unsafe fn paint_weather(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool) {
         for i in 0..6 {
             let Some(hr) = wx.hours.get(first + f * 6 + i) else { break };
             let cx = 17.0 + pitch * (i as f32 + 0.5);
-            txt(dc, br, &format!("{}h", local_minute_of_day(hr.t, wx.utc_offset) / 60), 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rf(cx - 30.0, 92.0 + dy, cx + 30.0, 108.0 + dy), c(1.0, 1.0, 1.0, 0.75), false);
+            // a hora como no widget do Mac: "14" (24 h) ou "2 PM" (12 h), sem o "h"
+            let hh = local_minute_of_day(hr.t, wx.utc_offset) / 60;
+            let rotulo = if crate::shell::hora12() { format!("{} {}", if hh % 12 == 0 { 12 } else { hh % 12 }, if hh < 12 { "AM" } else { "PM" }) } else { format!("{hh:02}") };
+            txt(dc, br, &rotulo, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rf(cx - 30.0, 92.0 + dy, cx + 30.0, 108.0 + dy), c(1.0, 1.0, 1.0, 0.75), false);
             draw_icon(dc, br, icon_of(hr.code, hr.day), cx, 125.0 + dy, 21.0, dark);
             txt(dc, br, &deg(hr.temp), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rf(cx - 30.0, 144.0 + dy, cx + 30.0, 162.0 + dy), WHITE, false);
         }
@@ -1739,7 +1742,9 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 if !st.w[i].on {
                     continue;
                 }
-                if below {
+                // arrastando: o arrastado fica por cima dos outros até soltar. Refazer a ordem aqui punha, um por um, os
+                // outros widgets acima dele, e ele passava por trás deles
+                if below && st.drag.is_none() {
                     place_at_desktop(i);
                 }
                 // o digital sem segundos só muda na virada do minuto (all)

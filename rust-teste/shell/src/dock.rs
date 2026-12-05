@@ -3805,6 +3805,35 @@ fn read_settings() {
     st.custom_icon.clear();
     fit_tile();
 }
+fn clear_icons_v() {
+    d().bmps.clear();
+    d().custom_icon.clear();
+}
+fn redraw_updated_v() {
+    d().last_frame = 0.0;
+    if animating() {
+        ui::frame_clock(d().icons, WM_DOCKFRAME, true);
+    }
+    paint_v();
+}
+pub fn apps_changed(clear_icons: bool) {
+    let views = views();
+    for &view in &views {
+        let _view = UseView::new(view);
+        if clear_icons {
+            clear_icons_v();
+        }
+        if d().built_once {
+            build_items();
+        }
+    }
+    for view in views {
+        let _view = UseView::new(view);
+        if d().built_once && !d().icons.0.is_null() {
+            redraw_updated_v();
+        }
+    }
+}
 /// chegou ou saiu notificação: redesenha os badges (o número subiu: o ícone dá um pulo)
 pub fn badges_changed() {
     each(badges_changed_v); // PR #355: em todos os Docks

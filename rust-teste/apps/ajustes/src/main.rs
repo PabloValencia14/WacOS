@@ -72,6 +72,8 @@ const T_ANIM: usize = 2;
 const WM_QUADRO: u32 = WM_APP + 77;
 static RELOGIO: AtomicBool = AtomicBool::new(false);
 static QUADRO_PENDENTE: AtomicBool = AtomicBool::new(false);
+// o último passo da animação de rolagem (T_ANIM), para medir o tempo real entre quadros
+thread_local!(static ANIM_ULT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
 fn liga_relogio(h: HWND) {
     if RELOGIO.swap(true, Ordering::SeqCst) {
         return;
@@ -1688,6 +1690,7 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
     };
     let cs = sdc.as_ref().map(|d| make_ctx(&d.cast().unwrap(), &c0.br, pal));
     let c = cs.as_ref().unwrap_or(c0);
+    let clipped = tahoe && !golden() && unsafe { push_round(c0, panel, panel_r()) };
     unsafe {
         c.rt.PushAxisAlignedClip(&rf(0.0, if sdc.is_some() { panel.top } else { m.search_y + SEARCH_H + 6.0 }, m.side_w, hh - if tahoe && !golden() { 9.0 } else { 0.0 }), D2D1_ANTIALIAS_MODE_ALIASED);
     }
@@ -1769,6 +1772,9 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
             comum::tahoe::scene_end(1);
             comum::tahoe::scene_draw(d, 1, panel, m.search_y + SEARCH_H + 12.0 - panel.top, col(0.0, 0.0, 0.0, 0.0));
         }
+    }
+    if clipped {
+        unsafe { c0.rt.PopLayer(); }
     }
     draw_lights(c0);
     draw_search(c0, pal);
@@ -2257,11 +2263,17 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
     unsafe {
         // fundo: barra lateral translúcida (com a Composição, o acrílico do sistema; sem ela, chapado) e conteúdo opaco
         let hw = a().hwnd;
-        let win_r = if tahoe && main_dc.is_some() { comum::tahoe::radius(hw, golden()) } else { 0.0 };
+        let win_r = if tahoe && main_dc.is_some() {
+            comum::tahoe::radius(hw, golden())
+        } else if main_dc.is_some() && cantos_win10() && !IsZoomed(hw).as_bool() {
+            10.0 // Sequoia
+        } else {
+            0.0
+        };
         let win_clip = match &main_dc {
             Some(d) => {
                 rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-                tahoe && comum::tahoe::push_window_clip(d, sw, sh, win_r)
+                comum::tahoe::push_window_clip(d, sw, sh, win_r) // raio 0 (sem recorte): false
             }
             None => false,
         };
@@ -2300,7 +2312,9 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
                 fill_rr(&c, panel, panel_r(), if dark { col(0.0, 0.0, 0.0, 0.1) } else { col(1.0, 1.0, 1.0, 0.18) });
             }
         } else {
-            if main_dc.is_none() {
+            // sem a Composição, ou no Windows 10 com os cantos desenhados (cantos_win10: sem o quadro do DWM não há mais
+            // fundo atrás da lateral translúcida, que ficava quase transparente): o acrílico chapado por baixo
+            if main_dc.is_none() || cantos_win10() {
                 br.SetColor(&acrilico());
                 rt.FillRectangle(&rf(0.0, 0.0, m.side_w, sh), &br);
             }
@@ -2463,7 +2477,11 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
     if win_clip {
         unsafe {
             rt.PopLayer();
-            comum::tahoe::window_rim(rt, &br, sw, sh, win_r, dark);
+            if tahoe {
+                comum::tahoe::window_rim(rt, &br, sw, sh, win_r, dark);
+            } else {
+                comum::tahoe::sequoia_rim(rt, &br, sw, sh, win_r, dark);
+            }
         }
     }
     if !a().toggle_anim.is_empty() && !a().hwnd.0.is_null() {
@@ -2879,6 +2897,24 @@ fn apply_window_theme() {
             let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(38), &backdrop as *const _ as *const c_void, 4);
         }
     }
+    if !comum::squircle::win11() {
+        // Windows 10: sem o quadro do DWM quando a janela desenha os próprios cantos (senão ele pinta o retângulo inteiro
+        // por trás dos cantos transparentes); a sombra própria acompanha o raio
+        let w10 = cantos_win10();
+        let p = if w10 { DWMNCRP_DISABLED } else { DWMNCRP_USEWINDOWSTYLE };
+        unsafe {
+            let _ = DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &p as *const _ as *const c_void, 4);
+        }
+        if let Some(sh) = SOMBRA.get().as_mut() {
+            sh.set_radius(if w10 { 10.0 } else { 0.0 });
+        }
+    }
+}
+/// Windows 10 no Sequoia: o DWMWCP_ROUND acima só existe no Windows 11 e a janela ficava com cantos retos. Com a
+/// Composição (swap chain com transparência) ela mesma recorta o conteúdo no canto contínuo de 10 pt, com borda
+/// suavizada, e desenha o contorno do Mac (tahoe::sequoia_rim), como o Tahoe já fazia. No Windows 11 nada muda.
+fn cantos_win10() -> bool {
+    !comum::squircle::win11() && !a().tahoe && GFX.get().is_some() && !leo() && !modo_foto()
 }
 /// Renomear um app (pedido no Discord, 24/11/2026): o Dock e o Launchpad abrem os Ajustes com
 /// --pagina="renomear:<nome atual>|<chave>|<chave>...". O nome novo vai para %APPDATA%\Shell\nomes-apps.txt
@@ -3161,10 +3197,21 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_MOUSEWHEEL => {
                 let p_ = app2d::screen_to_client(h, l);
-                let d = -app2d::wheel_delta(w_) / 120.0 * 48.0;
+                // a rolagem do Windows (3 linhas por dente, por padrão) a ~40 pt por linha; eram 48 pt por dente, quase nada
+                let linhas = {
+                    let mut n = 3u32;
+                    let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut n as *mut u32 as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+                    if n == 0 || n > 20 { 3.0 } else { n as f32 }
+                };
+                let d = -app2d::wheel_delta(w_) / 120.0 * linhas * 40.0;
                 if (p_.x as f32 / s) < a().m.side_w {
                     a().side_scroll = (a().side_scroll + d).clamp(0.0, side_max_scroll());
                 } else {
+                    if a().scroll == a().scroll_target {
+                        // parada: o relógio da animação recomeça daqui (o último quadro era de muito antes e o
+                        // primeiro passo pulava quase tudo de uma vez, e a rolagem parecia travar)
+                        ANIM_ULT.with(|u| u.set(None));
+                    }
                     a().scroll_target = (a().scroll_target + d).clamp(0.0, max_scroll());
                     a().barra_ate = GetTickCount() + 900;
                     SetTimer(h, T_BARRA, 950, None);
@@ -3216,9 +3263,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         // passo pelo tempo real
                         // relógio fino (o GetTickCount anda de 15,6 em 15,6 ms: com um passo por quadro a 144 Hz, o
                         // tempo vinha 0 ou 16 e a rolagem andava aos saltos)
-                        thread_local!(static ULT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
                         let agora = std::time::Instant::now();
-                        let dt = ULT.with(|u| u.replace(Some(agora))).map(|t| agora.duration_since(t).as_secs_f64() * 1000.0).unwrap_or(15.0).clamp(1.0, 60.0);
+                        let dt = ANIM_ULT.with(|u| u.replace(Some(agora))).map(|t| agora.duration_since(t).as_secs_f64() * 1000.0).unwrap_or(15.0).clamp(1.0, 60.0);
                         let diff = a().scroll_target - a().scroll;
                         if diff.abs() < 0.5 {
                             a().scroll = a().scroll_target;

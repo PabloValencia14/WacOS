@@ -75,11 +75,9 @@ pub unsafe fn draw_list_header(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1S
             let (ax, cy) = (if right { r - 6.0 } else { r - 12.0 }, (top + bottom) / 2.0);
             b.SetColor(&pal.text2);
             if s().sort_asc {
-                line(rt, &bb, ax - 3.0, cy + 1.5, ax, cy - 1.5, 1.3);
-                line(rt, &bb, ax, cy - 1.5, ax + 3.0, cy + 1.5, 1.3);
+                polyline(rt, &bb, &[pt(ax - 3.0, cy + 1.5), pt(ax, cy - 1.5), pt(ax + 3.0, cy + 1.5)], 1.3, false);
             } else {
-                line(rt, &bb, ax - 3.0, cy - 1.5, ax, cy + 1.5, 1.3);
-                line(rt, &bb, ax, cy + 1.5, ax + 3.0, cy - 1.5, 1.3);
+                polyline(rt, &bb, &[pt(ax - 3.0, cy - 1.5), pt(ax, cy + 1.5), pt(ax + 3.0, cy - 1.5)], 1.3, false);
             }
         }
         if id != SortCol::Name {
@@ -161,7 +159,7 @@ pub unsafe fn draw_list_rows(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Sol
                 lr.right -= dots + 8.0;
             }
             b.SetColor(&main);
-            text(rt, &e.label, &tf_row, lr, &bb);
+            name_text(rt, &e.label, &tf_row, lr, &bb);
             if dots > 0.0 {
                 // etiquetas logo depois do nome
                 draw_tag_dots(rt, b, (lr.left + text_width(&e.label, &tf_row) + 6.0).min(lr.right + 6.0), (lr.top + lr.bottom) / 2.0, e.tags, if e.sel { if active { pal.accent } else { pal.inactive_sel } } else { pal.content });
@@ -195,8 +193,7 @@ pub unsafe fn draw_list_rows(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Sol
 
 // ---- colunas
 fn chevron(rt: &ID2D1RenderTarget, b: &ID2D1Brush, x: f32, cy: f32) {
-    line(rt, b, x - 1.5, cy - 3.5, x + 2.0, cy, 1.4);
-    line(rt, b, x + 2.0, cy, x - 1.5, cy + 3.5, 1.4);
+    polyline(rt, b, &[pt(x - 1.5, cy - 3.5), pt(x + 2.0, cy), pt(x - 1.5, cy + 3.5)], 1.4, false);
 }
 /// Uma coluna. items: conteúdo; selected(j): destaque; active: azul (foco) ou cinza (caminho aberto).
 pub unsafe fn draw_column(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidColorBrush, x: f32, items: &[Entry], scroll: f32, selected: &dyn Fn(usize) -> bool, active: bool, skip_label: i32) {
@@ -228,7 +225,7 @@ pub unsafe fn draw_column(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidC
         let dots = tag_dots_width(e.tags);
         if j as i32 != skip_label {
             b.SetColor(&if blue { col(1.0, 1.0, 1.0, 1.0) } else { pal.text });
-            text(rt, &e.label, &tf_row, rf(x + if s().col_icons { 35.0 } else { 14.0 }, top, x + col_w() - 22.0 - if dots > 0.0 { dots + 6.0 } else { 0.0 }, top + ROW_H), &bb);
+            name_text(rt, &e.label, &tf_row, rf(x + if s().col_icons { 35.0 } else { 14.0 }, top, x + col_w() - 22.0 - if dots > 0.0 { dots + 6.0 } else { 0.0 }, top + ROW_H), &bb);
         }
         if dots > 0.0 {
             draw_tag_dots(rt, b, x + col_w() - 24.0 - dots, cy, e.tags, if sel { if blue { pal.accent } else { pal.inactive_sel } } else { pal.content });
