@@ -1070,6 +1070,8 @@
 { L"Trazer Todos", L"Tümünü Geri Getir" },
 { L"O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.", L"Arka plan camın içinden görünür ve kenarlarda bükülür, kenarda ışık parlaması olur; Tahoe’daki gibi. Kapalıyken cam buzludur." },
 { L"Estilo de ícones e widgets", L"Simge ve widget stili" },
+{ L"Ícones de apps e Dock", L"Uygulama ve Dock simgeleri" },
+{ L"Widgets da mesa", L"Masaüstü araç takımları" },
 { L"Buscar Controles", L"Denetimleri Ara" },
 { L"Todos os Controles", L"Tüm Denetimler" },
 { L"Concluído", L"Bitti" },

@@ -60,7 +60,6 @@ $mapa = [ordered]@{
     "folder cloud"      = "folder-cloud", "blue-folder-cloud"
     "folder games"      = "folder-games", "blue-folder-games"
     "folder library"    = "folder-library"
-    "trashempty@2x"     = "user-trash"
     "trashfull@2x"      = "user-trash-full"
 }
 
@@ -98,6 +97,18 @@ foreach ($alvo in $mapa.Keys) {
     $k = if ($alvo -like "folder *" -or $alvo -like "trash*") { 1 } else { $EscalaApps }
     & $svg2png $src $out $Tamanho $k
     if ($LASTEXITCODE -eq 0) { $ok++; $cred += "$alvo`t$(Split-Path $src -Leaf)" } else { $faltam += "$alvo (SVG nao desenhou)" }
+}
+# Keep the empty Trash asset as original WacOS artwork based on Apple's macOS 27 Dock reference.
+# It is intentionally not copied from the Apple Design Resources, whose license excludes Windows products.
+$trashSvg = Join-Path (Split-Path $PSScriptRoot -Parent) "icones\tahoe\trashempty@2x.svg"
+if (Test-Path $trashSvg) {
+    & $svg2png $trashSvg (Join-Path $Pasta "trashempty@2x.png") $Tamanho 1
+    if ($LASTEXITCODE -eq 0) {
+        $ok++
+        $cred += "trashempty@2x`tOriginal WacOS vector artwork, based on the Apple macOS 27 Dock reference (no Apple artwork reused)."
+    } else {
+        $faltam += "trashempty@2x (WacOS SVG did not render)"
+    }
 }
 Set-Content -Encoding UTF8 (Join-Path $Pasta "CREDITOS.txt") $cred
 Write-Output "convertidos: $ok"

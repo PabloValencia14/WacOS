@@ -23,6 +23,7 @@ use comum::*;
 
 use crate::modelo::*;
 static ESTILO_PASSO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ESTILO_PASSO_WIDGET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Sempre/Automático do estilo Escuro: distância das bolinhas à borda direita (x2, 16 bits cada), para o clique
 static RADIOS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 use crate::sistema as sys;
@@ -1179,6 +1180,92 @@ const GG_KEYS: [&str; 10] = ["multicor", "azul", "roxo", "rosa", "vermelho", "la
 const GG_NAMES: [&str; 10] = ["Multicor", "Azul", "Roxo", "Rosa", "Vermelho", "Laranja", "Amarelo", "Verde", "Grafite", "Lavanda"];
 const ESTILOS: [&str; 4] = ["padrao", "escuro", "transparente", "tingido"];
 const GG_PASTAS: [u32; 9] = [0xFF453A, 0xFF9F0A, 0xFFD60A, 0x30D158, 0x64D2FF, 0x0A84FF, 0xBF5AF2, 0xFF375F, 0x8E8E93];
+fn icon_style_selector(label: &'static str, setting_key: &'static str, auto_key: &'static str) -> Row {
+    let height = if setting(setting_key, "padrao") == "escuro" { 102.5 } else { 87.5 };
+    let style_step = if setting_key == "widget_estilo_icones" { &ESTILO_PASSO_WIDGET } else { &ESTILO_PASSO };
+    let row = custom(height, move |c, rr| unsafe {
+        let label = tr(label);
+        text(c, &label, rf(rr.left + 10.0, rr.top + 8.0, rr.left + 220.0, rr.top + 28.0), &c.body, c.text);
+        let names = ["Padrão", "Escuro", "Transparente", "Tingido"].map(tr);
+        let value = setting(setting_key, "padrao");
+        let selected = ESTILOS.iter().position(|style| *style == value).unwrap_or(0);
+        let mut pitch: f32 = 51.5;
+        for k in 0..4 {
+            pitch = pitch.max(crate::text_width(&names[k], if k == selected { &c.note_bold_center } else { &c.note_center }) + 6.0);
+        }
+        style_step.store(pitch.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let size = 29.5;
+        for k in 0..4 {
+            let x = rr.right - 13.0 - size - (3 - k) as f32 * pitch;
+            let tile_rect = rf(x, rr.top + 13.0, x + size, rr.top + 13.0 + size);
+            let accent = c.accent;
+            let (top, bottom) = match k {
+                0 => (gg_rgb(0x5AB8F5), gg_rgb(0x1E7AE6)),
+                1 => (gg_rgb(0x2A2A2C), gg_rgb(0x0E0E10)),
+                2 => (gg_rgb(0xA9A9AE), gg_rgb(0x7E7E84)),
+                _ => (col((accent.r + 0.25).min(1.0), (accent.g + 0.25).min(1.0), (accent.b + 0.25).min(1.0), 1.0), accent),
+            };
+            if let Some(brush) = gradient(c, &[(0.0, top), (1.0, bottom)], pt(tile_rect.left, tile_rect.top), pt(tile_rect.left, tile_rect.bottom)) {
+                c.rt.FillRoundedRectangle(&comum::rr(tile_rect, 7.0, 7.0), &brush);
+            }
+            let (cx, cy) = ((tile_rect.left + tile_rect.right) / 2.0, (tile_rect.top + tile_rect.bottom) / 2.0);
+            if k <= 1 {
+                fill_ellipse(c, pt(cx + 4.5, cy - 4.0), 5.5, gg_rgb(0xFFC52E));
+            }
+            c.br.SetColor(&if k == 2 { col(0.93, 0.93, 0.95, 1.0) } else { col(1.0, 1.0, 1.0, 1.0) });
+            c.rt.FillEllipse(&ell(pt(cx - 4.0, cy + 2.5), 5.0, 4.5), &c.br);
+            c.rt.FillEllipse(&ell(pt(cx + 1.0, cy), 5.5, 5.5), &c.br);
+            c.rt.FillRoundedRectangle(&comum::rr(rf(cx - 9.0, cy + 1.5, cx + 9.0, cy + 7.5), 3.0, 3.0), &c.br);
+            if k == selected {
+                stroke_rr(c, inflate(tile_rect, 2.5), 9.0, c.accent, 3.0);
+            }
+            text(c, &names[k], rf((tile_rect.left + tile_rect.right) / 2.0 - pitch / 2.0, rr.top + 46.0, (tile_rect.left + tile_rect.right) / 2.0 + pitch / 2.0, rr.top + 62.0), if k == selected { &c.note_bold_center } else { &c.note_center }, if k == selected { c.text } else { c.text2 });
+        }
+        if selected == 1 {
+            let auto_on = setting(auto_key, "0") == "1";
+            let cy = rr.top + 85.5;
+            let always = tr("Sempre");
+            let automatic = tr("Automático");
+            let (always_width, auto_width) = (crate::text_width(&always, &c.body), crate::text_width(&automatic, &c.body));
+            let x_auto = (rr.right - 14.0 - auto_width - 13.0).min(rr.right - 52.5);
+            let x_always = (x_auto - 7.0 - 18.0 - always_width - 13.0).min(rr.right - 123.5);
+            RADIOS.store(((((rr.right - x_always) * 2.0) as u32) << 16) | ((rr.right - x_auto) * 2.0) as u32, std::sync::atomic::Ordering::Relaxed);
+            for (enabled, label, x, text_width) in [(auto_on, &automatic, x_auto, auto_width), (!auto_on, &always, x_always, always_width)] {
+                let center = pt(x, cy);
+                if enabled {
+                    fill_ellipse(c, center, 7.0, c.accent);
+                    fill_ellipse(c, center, 2.8, col(1.0, 1.0, 1.0, 1.0));
+                } else {
+                    fill_ellipse(c, center, 7.0, if c.dark { col(1.0, 1.0, 1.0, 0.16) } else { col(0.0, 0.0, 0.0, 0.08) });
+                }
+                text(c, label, rf(center.x + 13.0, cy - 10.0, center.x + 13.0 + text_width.max(67.0) + 6.0, cy + 10.0), &c.body, c.text);
+            }
+        }
+    });
+    on_click_at(row, move |point, rr| {
+        let style_step = if setting_key == "widget_estilo_icones" { &ESTILO_PASSO_WIDGET } else { &ESTILO_PASSO };
+        let (size, pitch) = (29.5, f32::from_bits(style_step.load(std::sync::atomic::Ordering::Relaxed)).max(51.5));
+        for k in 0..4 {
+            let x = rr.right - 13.0 - size - (3 - k) as f32 * pitch;
+            if point.x >= x - 10.0 && point.x <= x + size + 10.0 && point.y >= rr.top + 8.0 && point.y <= rr.top + 64.0 {
+                set_setting(setting_key, ESTILOS[k]);
+                rebuild();
+                return;
+            }
+        }
+        if setting(setting_key, "padrao") == "escuro" && (point.y - (rr.top + 85.5)).abs() <= 10.0 {
+            let radios = RADIOS.load(std::sync::atomic::Ordering::Relaxed);
+            let (distance_always, distance_auto) = if radios == 0 { (123.5, 52.5) } else { ((radios >> 16) as f32 / 2.0, (radios & 0xFFFF) as f32 / 2.0) };
+            if point.x >= rr.right - distance_always - 9.0 && point.x < rr.right - distance_auto - 8.0 {
+                set_setting(auto_key, "0");
+                rebuild();
+            } else if point.x >= rr.right - distance_auto - 8.0 {
+                set_setting(auto_key, "1");
+                rebuild();
+            }
+        }
+    })
+}
 fn wtof(s: &str) -> f32 {
     s.trim().parse().unwrap_or(0.0)
 }
@@ -1396,91 +1483,9 @@ pub fn aparencia_golden() -> Page {
     hl.dot = Some(Rc::new(|i| if i <= 0 { col(0.0, 0.0, 0.0, -1.0) } else { gg_rgb(GG_REALCE[i.clamp(0, 8) as usize]) }));
     p.groups.push(g(vec![color, hl], "Tema", ""));
 
-    // ---- Estilo de ícones e widgets (o símbolo do Tempo em cada estilo) e cor das pastas
-    let icons_h = if setting("estilo_icones", "padrao") == "escuro" { 102.5 } else { 87.5 };
-    let icons = custom(icons_h, |c, rr| unsafe {
-        text(c, "Estilo de ícones e widgets", rf(rr.left + 10.0, rr.top + 8.0, rr.left + 220.0, rr.top + 28.0), &c.body, c.text);
-        let names = ["Padrão", "Escuro", "Transparente", "Tingido"];
-        let v = setting("estilo_icones", "padrao");
-        let cur = ESTILOS.iter().position(|e| *e == v).unwrap_or(0);
-        // issue #346: os nomes passavam um por cima do outro nos idiomas de palavras compridas (vietnamita): o espaço
-        // entre as miniaturas cresce com o nome mais largo
-        let mut pitch: f32 = 51.5;
-        for k in 0..4 {
-            pitch = pitch.max(crate::text_width(names[k], if k == cur { &c.note_bold_center } else { &c.note_center }) + 6.0);
-        }
-        ESTILO_PASSO.store(pitch.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        let s = 29.5;
-        for k in 0..4 {
-            let x = rr.right - 13.0 - s - (3 - k) as f32 * pitch;
-            let t = rf(x, rr.top + 13.0, x + s, rr.top + 13.0 + s);
-            let a = c.accent;
-            let (top, bot) = match k {
-                0 => (gg_rgb(0x5AB8F5), gg_rgb(0x1E7AE6)),
-                1 => (gg_rgb(0x2A2A2C), gg_rgb(0x0E0E10)),
-                2 => (gg_rgb(0xA9A9AE), gg_rgb(0x7E7E84)),
-                _ => (col((a.r + 0.25).min(1.0), (a.g + 0.25).min(1.0), (a.b + 0.25).min(1.0), 1.0), a),
-            };
-            if let Some(lb) = gradient(c, &[(0.0, top), (1.0, bot)], pt(t.left, t.top), pt(t.left, t.bottom)) {
-                c.rt.FillRoundedRectangle(&comum::rr(t, 7.0, 7.0), &lb);
-            }
-            // nuvem com o sol atrás (o ícone do Tempo da referência)
-            let (cx, cy) = ((t.left + t.right) / 2.0, (t.top + t.bottom) / 2.0);
-            if k <= 1 {
-                fill_ellipse(c, pt(cx + 4.5, cy - 4.0), 5.5, gg_rgb(0xFFC52E));
-            }
-            c.br.SetColor(&if k == 2 { col(0.93, 0.93, 0.95, 1.0) } else { col(1.0, 1.0, 1.0, 1.0) });
-            c.rt.FillEllipse(&ell(pt(cx - 4.0, cy + 2.5), 5.0, 4.5), &c.br);
-            c.rt.FillEllipse(&ell(pt(cx + 1.0, cy), 5.5, 5.5), &c.br);
-            c.rt.FillRoundedRectangle(&comum::rr(rf(cx - 9.0, cy + 1.5, cx + 9.0, cy + 7.5), 3.0, 3.0), &c.br);
-            if k == cur {
-                stroke_rr(c, inflate(t, 2.5), 9.0, c.accent, 3.0);
-            }
-            text(c, names[k], rf((t.left + t.right) / 2.0 - pitch / 2.0, rr.top + 46.0, (t.left + t.right) / 2.0 + pitch / 2.0, rr.top + 62.0), if k == cur { &c.note_bold_center } else { &c.note_center }, if k == cur { c.text } else { c.text2 });
-        }
-        if cur == 1 {
-            // medido: bolinhas a 123,5 e 52,5 da borda, textos a 13 delas, centro a 85,5 do alto
-            let auto_on = setting("estilo_escuro_auto", "0") == "1";
-            let cy = rr.top + 85.5;
-            // issue #515: em vietnamita "Luôn luôn" passava por cima de "Tự động": as bolinhas abrem espaço pelo nome
-            let (w_sem, w_auto) = (crate::text_width("Sempre", &c.body), crate::text_width("Automático", &c.body));
-            let x_auto = (rr.right - 14.0 - w_auto - 13.0).min(rr.right - 52.5);
-            let x_sem = (x_auto - 7.0 - 18.0 - w_sem - 13.0).min(rr.right - 123.5);
-            RADIOS.store(((((rr.right - x_sem) * 2.0) as u32) << 16) | ((rr.right - x_auto) * 2.0) as u32, std::sync::atomic::Ordering::Relaxed);
-            for (k, (l, x, tw)) in [("Sempre", x_sem, w_sem), ("Automático", x_auto, w_auto)].iter().enumerate() {
-                let on = (k == 1) == auto_on;
-                let m = pt(*x, cy);
-                if on {
-                    fill_ellipse(c, m, 7.0, c.accent);
-                    fill_ellipse(c, m, 2.8, col(1.0, 1.0, 1.0, 1.0));
-                } else {
-                    fill_ellipse(c, m, 7.0, if c.dark { col(1.0, 1.0, 1.0, 0.16) } else { col(0.0, 0.0, 0.0, 0.08) });
-                }
-                text(c, l, rf(m.x + 13.0, cy - 10.0, m.x + 13.0 + tw.max(67.0) + 6.0, cy + 10.0), &c.body, c.text);
-            }
-        }
-    });
-    let icons = on_click_at(icons, |p, rr| {
-        let (s, pitch) = (29.5, f32::from_bits(ESTILO_PASSO.load(std::sync::atomic::Ordering::Relaxed)).max(51.5));
-        for k in 0..4 {
-            let x = rr.right - 13.0 - s - (3 - k) as f32 * pitch;
-            if p.x >= x - 10.0 && p.x <= x + s + 10.0 && p.y >= rr.top + 8.0 && p.y <= rr.top + 64.0 {
-                set_setting("estilo_icones", ESTILOS[k]);
-                rebuild();
-            }
-        }
-        if setting("estilo_icones", "padrao") == "escuro" && (p.y - (rr.top + 85.5)).abs() <= 10.0 {
-            let rd = RADIOS.load(std::sync::atomic::Ordering::Relaxed);
-            let (d_sem, d_auto) = if rd == 0 { (123.5, 52.5) } else { ((rd >> 16) as f32 / 2.0, (rd & 0xFFFF) as f32 / 2.0) };
-            if p.x >= rr.right - d_sem - 9.0 && p.x < rr.right - d_auto - 8.0 {
-                set_setting("estilo_escuro_auto", "0");
-                rebuild();
-            } else if p.x >= rr.right - d_auto - 8.0 {
-                set_setting("estilo_escuro_auto", "1");
-                rebuild();
-            }
-        }
-    });
+    // Keep Dock icons and desktop widget appearance independent.
+    let dock_style = icon_style_selector("Ícones de apps e Dock", "estilo_icones", "estilo_escuro_auto");
+    let widget_style = icon_style_selector("Widgets da mesa", "widget_estilo_icones", "widget_estilo_escuro_auto");
     // Cor das pastas: "Automática" segue a cor de destaque; as outras retingem as pastas comuns do Finder
     let mut folder = popup("Cor das pastas", &["Automática", "Vermelho", "Laranja", "Amarelo", "Verde", "Menta", "Azul", "Roxo", "Rosa", "Cinza"], || (setting("cor_pastas", "-1").trim().parse::<i32>().unwrap_or(-1) + 1).clamp(0, 9), |i| {
         set_setting("cor_pastas", &(i - 1).to_string());
@@ -1489,7 +1494,7 @@ pub fn aparencia_golden() -> Page {
     folder.gg = true;
     folder.height = 40.0;
     folder.dot = Some(Rc::new(|i| if i <= 0 { crate::accent() } else { gg_rgb(GG_PASTAS[(i - 1).clamp(0, 8) as usize]) }));
-    p.groups.push(g0(vec![icons, folder]));
+    p.groups.push(g0(vec![dock_style, widget_style, folder]));
 
     // ---- Janelas (barras de rolagem), Transparência e Efeitos e o tema do WacOS
     p.groups.push(g(vec![barras_rolagem_row()], "Janelas", ""));

@@ -1055,7 +1055,7 @@ unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (boo
     let Ok(br) = dc.CreateSolidColorBrush(&WHITE, None) else { return (false, WHITE) };
     let caps = round_caps();
     let caps = caps.as_ref();
-    let est = ui::icon_style(); // Tahoe/Golden Gate: Aparência > Estilo de ícones e widgets
+    let est = ui::widget_icon_style();
     // só há vidro de verdade com o backdrop ligado e sem "Reduzir transparência" (com ela a tinta vira cor sólida e o
     // vidro claro saía branco, com o conteúdo branco por cima)
     st.vidro_widgets = (est == "transparente" || est == "tingido") && glass && !backdrop::current().reduce;
@@ -1940,7 +1940,7 @@ pub fn foto(tela_w: f32, tela_h: f32, barra_h: f32, dock_h: f32, todos: bool) {
         let Some(dc) = ui::gpu_begin(&mut surf, (ww_ * k) as i32, (hh_ * k) as i32, k) else { continue };
         unsafe {
             // o vidro de trás (no Shell é o desfoque do DWM): um véu na tinta dele
-            let est = ui::icon_style();
+            let est = ui::widget_icon_style();
             let vidro = (est == "transparente" || est == "tingido") && !backdrop::current().reduce;
             let veu = if st.dark || vidro { c(0.12, 0.12, 0.13, 0.55) } else if kind == Kind::Clock || kind == Kind::Digital { c(0.96, 0.95, 1.0, 0.55) } else { c(1.0, 1.0, 1.0, 0.0) };
             if let Ok(br) = dc.CreateSolidColorBrush(&veu, None) {

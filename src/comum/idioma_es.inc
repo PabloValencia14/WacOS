@@ -1071,6 +1071,8 @@
 { L"Trazer Todos", L"Recuperar todos" },
 { L"O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.", L"El fondo se ve a través del cristal y se curva en los bordes, con el brillo de la luz en el borde, como en Tahoe. Si está desactivado, el cristal es esmerilado." },
 { L"Estilo de ícones e widgets", L"Estilo de iconos y widgets" },
+{ L"Ícones de apps e Dock", L"Iconos de apps y Dock" },
+{ L"Widgets da mesa", L"Widgets del escritorio" },
 { L"Buscar Controles", L"Buscar controles" },
 { L"Todos os Controles", L"Todos los controles" },
 { L"Concluído", L"OK" },
