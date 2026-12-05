@@ -1225,9 +1225,9 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
             f = (f + edge * 0.22 * (1.0 - f)).clamp(0.0, 1.0);
             fm[i] = f;
             tone_m[i] = if dark_on_light {
-                (1.0 - l_norm * 0.70).clamp(0.35, 1.0)
+                (1.0 - l_norm * 0.85).clamp(0.15, 1.0)
             } else {
-                (0.28 + 0.72 * l_norm).clamp(0.28, 1.0)
+                l_norm
             };
         }
     }
@@ -1333,8 +1333,9 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
         return;
     }
 
-    // Claro (Liquid Glass): corpo translúcido luminoso + desenho branco fosco com sombra e brilho especular
-    let body_a = if tinted { 0.56 } else { 0.16 };
+    // Claro (Liquid Glass): vidro translúcido luminoso + mapeamento tonal completo (sombras em tinte profundo,
+    // médios na cor de destaque, luzes em branco fosco) + brilho especular anisotrópico
+    let body_a = if tinted { 0.38 } else { 0.16 };
     let (b_r, b_g, b_b) = if tinted { (tr, tg, tb) } else { (1.0, 1.0, 1.0) };
     for i in 0..n {
         let a = px[i * 4 + 3] as f32 / 255.0;
@@ -1350,35 +1351,63 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
         let (x, y) = (i % w_, i / w_);
         let (f, t, d, edge) = (fm[i], tone_m[i], dist[i], edge_m[i]);
         let shadow = if y >= sh { fm[i - sh * w_] * (1.0 - f) } else { 0.0 };
-        let yy = y as f32 / h as f32;
+        let (xx, yy) = (x as f32 / w as f32, y as f32 / h as f32);
 
-        // gradiente vertical do vidro + brilho superior + profundidade de borda
-        let lift = if tinted { 0.22 * (1.0 - yy).powi(2) } else { 0.0 };
-        let shade = if tinted { 0.88 + 0.12 * (1.0 - yy) } else { 1.0 };
+        // gradiente vertical do vidro + reflexo diagonal suave + profundidade de borda
+        let lift = if tinted { 0.28 * (1.0 - yy).powi(2) } else { 0.0 };
+        let shade = if tinted { 0.84 + 0.16 * (1.0 - yy) } else { 1.0 };
         let mut o_r = (b_r * shade + (1.0 - b_r * shade) * lift).clamp(0.0, 1.0);
         let mut o_g = (b_g * shade + (1.0 - b_g * shade) * lift).clamp(0.0, 1.0);
         let mut o_b = (b_b * shade + (1.0 - b_b * shade) * lift).clamp(0.0, 1.0);
-        let top = 0.16 * (1.0 - yy / 0.52).clamp(0.0, 1.0).powi(2);
-        let bezel_ao = (-((d - 3.0 * s).abs()) / (2.4 * s)).exp() * 0.10;
-        let mut oa = body_a + top * 0.6;
+        let sheen = (0.14 * ((1.0 - yy) * 0.70 + (1.0 - xx) * 0.30).powi(2)).clamp(0.0, 0.16);
+        o_r += (1.0 - o_r) * sheen;
+        o_g += (1.0 - o_g) * sheen;
+        o_b += (1.0 - o_b) * sheen;
+        let bezel_ao = (-((d - 3.0 * s).abs()) / (2.4 * s)).exp() * 0.12;
+        let mut oa = body_a + sheen * 0.75;
 
-        o_r *= (1.0 - bezel_ao) * (1.0 - 0.45 * shadow);
-        o_g *= (1.0 - bezel_ao) * (1.0 - 0.45 * shadow);
-        o_b *= (1.0 - bezel_ao) * (1.0 - 0.45 * shadow);
-        oa += 0.16 * shadow;
+        o_r *= (1.0 - bezel_ao) * (1.0 - 0.42 * shadow);
+        o_g *= (1.0 - bezel_ao) * (1.0 - 0.42 * shadow);
+        o_b *= (1.0 - bezel_ao) * (1.0 - 0.42 * shadow);
+        oa += 0.14 * shadow;
 
-        // glifo em primeiro plano: branco luminoso preservando relevo tonal e bordas internas
-        let gv = (0.76 + 0.24 * t + edge * 0.08).clamp(0.0, 1.0);
-        let (g_r, g_g, g_b) = if tinted {
-            (
-                gv * (0.90 + 0.10 * tr) + 0.10 * (1.0 - gv),
-                gv * (0.90 + 0.10 * tg) + 0.10 * (1.0 - gv),
-                gv * (0.90 + 0.10 * tb) + 0.10 * (1.0 - gv),
-            )
+        // glifo em primeiro plano: rampa tonal de 3 faixas (sombras em tinte profundo -> médios -> branco fosco)
+        let (g_r, g_g, g_b, ga) = if tinted {
+            let tc = (t + edge * 0.08).clamp(0.0, 1.0);
+            if tc < 0.42 {
+                let u = tc / 0.42;
+                let k = 0.28 + 0.64 * u;
+                (tr * k, tg * k, tb * k, 0.86)
+            } else if tc < 0.76 {
+                let u = (tc - 0.42) / 0.34;
+                let mid_r = tr * 0.92;
+                let mid_g = tg * 0.92;
+                let mid_b = tb * 0.92;
+                let hi_r = tr + (1.0 - tr) * 0.62;
+                let hi_g = tg + (1.0 - tg) * 0.62;
+                let hi_b = tb + (1.0 - tb) * 0.62;
+                (
+                    mid_r + (hi_r - mid_r) * u,
+                    mid_g + (hi_g - mid_g) * u,
+                    mid_b + (hi_b - mid_b) * u,
+                    0.92,
+                )
+            } else {
+                let u = (tc - 0.76) / 0.24;
+                let hi_r = tr + (1.0 - tr) * 0.62;
+                let hi_g = tg + (1.0 - tg) * 0.62;
+                let hi_b = tb + (1.0 - tb) * 0.62;
+                (
+                    hi_r + (1.0 - hi_r) * u,
+                    hi_g + (1.0 - hi_g) * u,
+                    hi_b + (1.0 - hi_b) * u,
+                    0.98,
+                )
+            }
         } else {
-            (gv, gv, gv)
+            let gv = (0.76 + 0.24 * t + edge * 0.08).clamp(0.0, 1.0);
+            (gv, gv, gv, 0.95)
         };
-        let ga = if tinted { 0.98 } else { 0.95 };
         o_r += (g_r - o_r) * f;
         o_g += (g_g - o_g) * f;
         o_b += (g_b - o_b) * f;
