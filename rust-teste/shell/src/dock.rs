@@ -263,6 +263,9 @@ struct D {
     mouse_x: f32,
     last_mouse_x: f32,
     mag_amt: f32,
+    tint_amt: f32,
+    tint_fx_dc: usize,
+    tint_fx: Option<ID2D1Effect>,
     last_frame: f64,
     hover: i32,
     press: i32,
@@ -411,6 +414,9 @@ fn new_d() -> D {
         mouse_x: -1.0,
         last_mouse_x: -1.0,
         mag_amt: 0.0,
+        tint_amt: 0.0,
+        tint_fx_dc: 0,
+        tint_fx: None,
         last_frame: 0.0,
         hover: -1,
         press: -1,
@@ -1506,6 +1512,9 @@ fn animating() -> bool {
     if d().magnify && ((d().mouse_x >= 0.0 && d().mag_amt < 0.999) || (d().mouse_x < 0.0 && d().mag_amt > 0.001)) {
         return true;
     }
+    if tint_idle_mode() && ((d().mouse_x < 0.0 && !d().dragging && d().tint_amt < 0.999) || ((d().mouse_x >= 0.0 || d().dragging) && d().tint_amt > 0.001)) {
+        return true;
+    }
     if d().items.iter().any(|it| it.kind == Kind::MinWin && (it.leaving || slot_factor(it) < 0.999 || genio::busy(it.win))) {
         return true;
     }
@@ -1535,6 +1544,63 @@ fn label(it: &It) -> String {
         Kind::Trash => tr("Lixeira"),
         _ => String::new(),
     }
+}
+fn tint_idle_mode() -> bool {
+    shell::setting("dock_icones_tintados_hover", "0") == "1"
+}
+unsafe fn draw_dock_bitmap(rt: &ID2D1RenderTarget, bb: &ID2D1Bitmap, iw: RectF, dark: bool, tint_amt: f32) {
+    let Ok(dc) = rt.cast::<ID2D1DeviceContext>() else {
+        rt.DrawBitmap(bb, Some(&iw), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        return;
+    };
+    if tint_amt <= 0.01 {
+        dc.DrawBitmap(bb, Some(&iw), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+        return;
+    }
+    let dc_key = dc.as_raw() as usize;
+    if d().tint_fx_dc != dc_key || d().tint_fx.is_none() {
+        d().tint_fx = dc.CreateEffect(&CLSID_D2D1ColorMatrix).ok();
+        d().tint_fx_dc = dc_key;
+    }
+    let Some(fx) = d().tint_fx.as_ref().cloned() else {
+        dc.DrawBitmap(bb, Some(&iw), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+        return;
+    };
+    let (tr, tg, tb) = if shell::setting("dock_cor", "auto") == "destaque" {
+        let ac = ui::accent();
+        (ac.r * 1.08, ac.g * 1.08, ac.b * 1.08)
+    } else if dark {
+        (0.88, 0.91, 0.96)
+    } else {
+        (0.28, 0.31, 0.36)
+    };
+    let t = tint_amt.clamp(0.0, 1.0);
+    let u = 1.0 - t;
+    let m: [f32; 20] = [
+        u + t * 0.299 * tr, t * 0.587 * tr, t * 0.114 * tr, 0.0,
+        t * 0.299 * tg, u + t * 0.587 * tg, t * 0.114 * tg, 0.0,
+        t * 0.299 * tb, t * 0.587 * tb, u + t * 0.114 * tb, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let bytes = std::slice::from_raw_parts(m.as_ptr() as *const u8, std::mem::size_of_val(&m));
+    let alpha_mode = D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT.0.to_ne_bytes();
+    let _ = fx.SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32, D2D1_PROPERTY_TYPE_MATRIX_5X4, bytes);
+    let _ = fx.SetValue(D2D1_COLORMATRIX_PROP_ALPHA_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &alpha_mode);
+    fx.SetInput(0, bb, true);
+    let bs = bb.GetSize();
+    if bs.width <= 0.0 || bs.height <= 0.0 {
+        return;
+    }
+    let sx = (iw.right - iw.left) / bs.width;
+    let sy = (iw.bottom - iw.top) / bs.height;
+    let mut old = Default::default();
+    dc.GetTransform(&mut old);
+    dc.SetTransform(&mat::mul(&mat::scale(sx, sy, 0.0, 0.0), &mat::mul(&mat::trans(iw.left, iw.top), &old)));
+    if let Ok(img) = fx.cast::<ID2D1Image>() {
+        dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    }
+    dc.SetTransform(&old);
 }
 /// a tinta do vidro do Dock (Composição e foto)
 fn glass_tint() -> Cor {
@@ -2286,7 +2352,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             } else if let Some(b) = icon_bitmap(rt, a) {
                 let art2 = (br2.right - br2.left) * if a.mac { art_pack() } else { art_win() };
                 let (cx2, cy2) = ((br2.left + br2.right) / 2.0, (br2.top + br2.bottom) / 2.0);
-                rt.DrawBitmap(&b, Some(&rf(cx2 - art2 / 2.0, cy2 - art2 / 2.0, cx2 + art2 / 2.0, cy2 + art2 / 2.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                draw_dock_bitmap(rt, &b, rf(cx2 - art2 / 2.0, cy2 - art2 / 2.0, cx2 + art2 / 2.0, cy2 + art2 / 2.0), dark, st.tint_amt);
             }
             rt.SetTransform(&dock_t);
             continue;
@@ -2301,7 +2367,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             let ir = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0, it.cx + art / 2.0, baseline - (s - art) / 2.0);
             rt.SetTransform(&base);
             if let Some(Some(b)) = st.bmps.get(&gh.id) {
-                rt.DrawBitmap(b, Some(&up(ir)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                draw_dock_bitmap(rt, b, up(ir), dark, st.tint_amt);
             }
             rt.SetTransform(&dock_t);
             continue;
@@ -2381,11 +2447,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                 draw_contact_shadow(rt, iw, mac, dark, dy + hover_dy, tile);
             }
             if let Some(bb) = &b {
-                if let Ok(dc) = rt.cast::<ID2D1DeviceContext>() {
-                    dc.DrawBitmap(bb, Some(&iw), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
-                } else {
-                    rt.DrawBitmap(bb, Some(&iw), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-                }
+                draw_dock_bitmap(rt, bb, iw, dark, st.tint_amt);
             } else if it.kind == Kind::App {
                 if l[it.app as usize].finder {
                     ui::draw_folder(rt, iw, 0xE8B7);
@@ -3529,6 +3591,11 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             st.mag_amt += (target - st.mag_amt) * (1.0 - (-dt / 0.05).exp());
             if (target - st.mag_amt).abs() < 0.002 {
                 st.mag_amt = target;
+            }
+            let tint_target = if tint_idle_mode() && st.mouse_x < 0.0 && !st.dragging { 1.0 } else { 0.0 };
+            st.tint_amt += (tint_target - st.tint_amt) * (1.0 - (-dt / 0.06).exp());
+            if (tint_target - st.tint_amt).abs() < 0.002 {
+                st.tint_amt = tint_target;
             }
             if st.autohide {
                 st.hidden = want_hidden();
