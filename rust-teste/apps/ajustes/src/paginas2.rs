@@ -588,6 +588,8 @@ pub fn ilha_dinamica() -> Page {
         ilha.push(toggle("Mostrar notificações na ilha", is1("ilha_notificacoes", "1"), flag_set_rb("ilha_notificacoes"), ""));
         ilha.push(toggle("Sons da Ilha", is1("ilha_sons", "1"), flag_set_rb("ilha_sons"), "Um tique ao girar as rodas do timer, um som quando o assistente responde e nas notificações da ilha."));
         ilha.push(toggle("Mostrar o volume na ilha", is1("ilha_volume", "1"), flag_set_rb("ilha_volume"), ""));
+        ilha.push(toggle("Flow na ilha", is1("ilha_flow", "0"), flag_set_rb("ilha_flow"), "Mostra as gravações e transcrições do Flow quando o app está disponível."));
+        ilha.push(toggle("T3 Code na ilha", is1("ilha_t3", "0"), flag_set_rb("ilha_t3"), "Mostra a atividade e os pedidos de aprovação do T3 Code quando o app está disponível."));
         // a capa pela internet (01/12/2026: o Spotify às vezes não manda a capa para o Windows)
         ilha.push(toggle("Buscar a capa na internet", is1("ilha_capa_busca", "1"), flag_set_rb("ilha_capa_busca"), "Quando o app não manda a capa da música, a ilha procura pelo nome da faixa e do artista na busca do iTunes."));
         ilha.push(toggle("Avisar “Copiado” ao copiar", is1("ilha_copiado", "1"), flag_set_rb("ilha_copiado"), "Um aviso rápido na ilha quando você copia um texto, uma imagem ou arquivos."));

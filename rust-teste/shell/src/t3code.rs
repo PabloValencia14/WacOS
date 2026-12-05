@@ -12,6 +12,7 @@ use std::sync::{Mutex, OnceLock};
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
+use comum::windows::Win32::Networking::WinHttp::*;
 use comum::windows::Win32::Storage::FileSystem::*;
 use comum::windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use comum::windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -1513,10 +1514,303 @@ fn output_with_timeout(
     }
 }
 
-fn dispatch_command(rpc_envelope: String, done: impl FnOnce(bool) + Send + 'static) {
-    use std::io::Write;
+static SESSION_TOKEN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn issue_session_token() -> Option<String> {
     use std::os::windows::process::CommandExt;
-    use std::process::Stdio;
+
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
+    let cmd_path = home.join(".t3").join("bin").join("t3.cmd");
+    if !cmd_path.is_file() {
+        return None;
+    }
+    let mut command = std::process::Command::new("cmd");
+    command.args(["/C", &cmd_path.to_string_lossy(), "auth", "session", "issue", "--token-only"]);
+
+    let output = output_with_timeout(
+        command.creation_flags(0x0800_0000),
+        std::time::Duration::from_secs(8),
+    )
+    .filter(|output| output.status.success())?;
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return None;
+    }
+    Some(token)
+}
+
+fn session_token() -> Option<String> {
+    let cache = SESSION_TOKEN.get_or_init(|| Mutex::new(None));
+    let mut cached = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(token) = cached.as_ref() {
+        return Some(token.clone());
+    }
+    let token = issue_session_token()?;
+    *cached = Some(token.clone());
+    Some(token)
+}
+
+fn discard_session_token(token: &str) {
+    let cache = SESSION_TOKEN.get_or_init(|| Mutex::new(None));
+    let mut cached = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cached.as_deref() == Some(token) {
+        *cached = None;
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    h == "127.0.0.1" || h == "::1" || h.eq_ignore_ascii_case("localhost")
+}
+
+struct WinHttpHandle(*mut c_void);
+
+impl WinHttpHandle {
+    fn from_raw(handle: *mut c_void) -> Option<Self> {
+        (!handle.is_null()).then_some(Self(handle))
+    }
+}
+
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn winhttp_response_status(request: *mut c_void) -> Option<u32> {
+    let mut status = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status as *mut u32).cast::<c_void>()),
+            &mut size,
+            std::ptr::null_mut(),
+        )
+        .ok()?;
+    }
+    Some(status)
+}
+
+fn winhttp_read_body(request: *mut c_void, limit: usize) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let mut available = 0u32;
+        unsafe {
+            WinHttpQueryDataAvailable(request, &mut available).ok()?;
+        }
+        if available == 0 {
+            return Some(body);
+        }
+        let remaining = limit.checked_sub(body.len())?;
+        if remaining == 0 {
+            return None;
+        }
+        let amount = (available as usize).min(8192).min(remaining);
+        let mut chunk = vec![0u8; amount];
+        let mut read = 0u32;
+        unsafe {
+            WinHttpReadData(
+                request,
+                chunk.as_mut_ptr().cast::<c_void>(),
+                amount as u32,
+                &mut read,
+            )
+            .ok()?;
+        }
+        if read == 0 {
+            return Some(body);
+        }
+        body.extend_from_slice(&chunk[..read as usize]);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TicketError {
+    Unauthorized,
+    Failure,
+}
+
+fn request_websocket_ticket(connection: *mut c_void, token: &str) -> std::result::Result<String, TicketError> {
+    let method = wz("POST");
+    let path = wz("/api/auth/websocket-ticket/rpc");
+    let Some(request) = WinHttpHandle::from_raw(unsafe {
+        WinHttpOpenRequest(
+            connection,
+            pc(&method),
+            pc(&path),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_OPEN_REQUEST_FLAGS(0),
+        )
+    }) else {
+        return Err(TicketError::Failure);
+    };
+
+    let authorization = format!("Authorization: Bearer {token}\r\n");
+    let headers: Vec<u16> = authorization.encode_utf16().collect();
+    unsafe {
+        if WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0).is_err()
+            || WinHttpReceiveResponse(request.0, std::ptr::null_mut()).is_err()
+        {
+            return Err(TicketError::Failure);
+        }
+    }
+    let Some(status) = winhttp_response_status(request.0) else {
+        return Err(TicketError::Failure);
+    };
+    if status == 401 {
+        return Err(TicketError::Unauthorized);
+    }
+    if !(200..300).contains(&status) {
+        return Err(TicketError::Failure);
+    }
+
+    let body = winhttp_read_body(request.0, 64 * 1024).ok_or(TicketError::Failure)?;
+    let raw = std::str::from_utf8(&body).map_err(|_| TicketError::Failure)?;
+    let ticket = json_object_field(raw, "ticket").ok_or(TicketError::Failure)?;
+    if ticket.is_empty() || ticket.len() > 4096 {
+        return Err(TicketError::Failure);
+    }
+    Ok(ticket)
+}
+
+fn encode_query_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn read_websocket_message(websocket: *mut c_void) -> Option<Vec<u8>> {
+    const MAX_RESPONSE: usize = 1024 * 1024;
+    let mut response = Vec::new();
+    loop {
+        let mut buffer = [0u8; 4096];
+        let mut read = 0u32;
+        let mut kind = WINHTTP_WEB_SOCKET_BUFFER_TYPE(0);
+        let result = unsafe {
+            WinHttpWebSocketReceive(
+                websocket.cast_const(),
+                buffer.as_mut_ptr().cast::<c_void>(),
+                buffer.len() as u32,
+                &mut read,
+                &mut kind,
+            )
+        };
+        if result != 0
+            || read == 0
+            || (kind.0 != WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE.0
+                && kind.0 != WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE.0)
+        {
+            return None;
+        }
+        if response.len().checked_add(read as usize)? > MAX_RESPONSE {
+            return None;
+        }
+        response.extend_from_slice(&buffer[..read as usize]);
+        if kind.0 == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE.0 {
+            return Some(response);
+        }
+    }
+}
+
+fn dispatch_rpc_websocket(
+    connection: *mut c_void,
+    ticket: &str,
+    rpc_envelope: &str,
+) -> bool {
+    if rpc_envelope.len() > u32::MAX as usize {
+        return false;
+    }
+    let path = wz(&format!(
+        "/ws?orchestrationProtocol=2&wsTicket={}",
+        encode_query_component(ticket)
+    ));
+    let method = wz("GET");
+    let Some(request) = WinHttpHandle::from_raw(unsafe {
+        WinHttpOpenRequest(
+            connection,
+            pc(&method),
+            pc(&path),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_OPEN_REQUEST_FLAGS(0),
+        )
+    }) else {
+        return false;
+    };
+
+    unsafe {
+        if WinHttpSetOption(
+            Some(request.0.cast_const()),
+            WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
+            None,
+        )
+        .is_err()
+            || WinHttpSendRequest(request.0, None, None, 0, 0, 0).is_err()
+            || WinHttpReceiveResponse(request.0, std::ptr::null_mut()).is_err()
+        {
+            return false;
+        }
+    }
+    if winhttp_response_status(request.0) != Some(101) {
+        return false;
+    }
+    let Some(websocket) = WinHttpHandle::from_raw(unsafe {
+        WinHttpWebSocketCompleteUpgrade(request.0, 0)
+    }) else {
+        return false;
+    };
+    drop(request);
+
+    let sent = unsafe {
+        WinHttpWebSocketSend(
+            websocket.0.cast_const(),
+            WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+            Some(rpc_envelope.as_bytes()),
+        )
+    };
+    if sent != 0 {
+        return false;
+    }
+    let Some(response) = read_websocket_message(websocket.0) else {
+        return false;
+    };
+    let Ok(reply) = String::from_utf8(response) else {
+        return false;
+    };
+    let Some(exit) = json_object_field(&reply, "exit") else {
+        return false;
+    };
+    let success = json_object_field(&reply, "_tag").as_deref() == Some("Exit")
+        && json_object_field(&reply, "requestId").as_deref() == Some("1")
+        && json_object_field(&exit, "_tag").as_deref() == Some("Success");
+    unsafe {
+        let _ = WinHttpWebSocketClose(
+            websocket.0.cast_const(),
+            WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS.0 as u16,
+            None,
+            0,
+        );
+    }
+    success
+}
+
+fn dispatch_command(rpc_envelope: String, done: impl FnOnce(bool) + Send + 'static) {
     use std::sync::{Arc, Mutex};
 
     type Completion = Box<dyn FnOnce(bool) + Send + 'static>;
@@ -1533,68 +1827,67 @@ fn dispatch_command(rpc_envelope: String, done: impl FnOnce(bool) + Send + 'stat
             }
         };
         let (host, port) = runtime_endpoint();
-        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
-        let t3_cmd = home
-            .as_ref()
-            .map(|h| h.join(".t3").join("bin").join("t3.cmd"))
-            .filter(|p| p.exists());
-        let mut t3_proc = std::process::Command::new("cmd");
-        if let Some(cmd_path) = &t3_cmd {
-            t3_proc.args(["/C", &cmd_path.to_string_lossy(), "auth", "session", "issue", "--token-only"]);
-        } else {
-            t3_proc.args(["/C", "t3", "auth", "session", "issue", "--token-only"]);
-        }
-        if let Some(h) = &home {
-            t3_proc.current_dir(h);
-        }
-        let token = output_with_timeout(
-            t3_proc.creation_flags(0x0800_0000),
-            std::time::Duration::from_secs(8),
-        )
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        if token.is_empty() {
+        if !is_loopback_host(&host) {
             finish(false);
             return;
         }
-        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-        let ticket_url = format!("http://{host}:{port}/api/auth/websocket-ticket/rpc");
-        let auth_hdr = format!("Authorization: Bearer {token}");
-        let mut ticket_request = std::process::Command::new(format!("{sys}\\System32\\curl.exe"));
-        ticket_request
-            .args(["-fsS", "--max-time", "5", "-X", "POST", "-H", &auth_hdr, &ticket_url])
-            .creation_flags(0x0800_0000);
-        let ticket_raw = output_with_timeout(&mut ticket_request, std::time::Duration::from_secs(7))
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        let Some(ticket) = json_object_field(&ticket_raw, "ticket") else {
+        let Some(mut token) = session_token() else {
             finish(false);
             return;
         };
-        let ws_url = format!("ws://{host}:{port}/ws?orchestrationProtocol=2&wsTicket={ticket}");
-        let ps = format!(
-            "$ErrorActionPreference='Stop'; [Console]::InputEncoding=[System.Text.Encoding]::UTF8; $msg=[Console]::In.ReadToEnd(); $ws=New-Object System.Net.WebSockets.ClientWebSocket; $cts=New-Object System.Threading.CancellationTokenSource; $cts.CancelAfter(8000); $ct=$cts.Token; try {{ [void]$ws.ConnectAsync([Uri]'{ws_url}',$ct).GetAwaiter().GetResult(); $b=[System.Text.Encoding]::UTF8.GetBytes($msg); [void]$ws.SendAsync((New-Object System.ArraySegment[byte](,$b)),[System.Net.WebSockets.WebSocketMessageType]::Text,$true,$ct).GetAwaiter().GetResult(); $rb=New-Object byte[] 1024; $sb=New-Object System.IO.MemoryStream; do {{ $seg=New-Object System.ArraySegment[byte](,$rb); $result=$ws.ReceiveAsync($seg,$ct).GetAwaiter().GetResult(); if ($result.MessageType -ne [System.Net.WebSockets.WebSocketMessageType]::Text) {{ throw 'Unexpected RPC response type' }}; $sb.Write($rb,0,$result.Count); if ($sb.Length -gt 1048576) {{ throw 'RPC response too large' }} }} while (-not $result.EndOfMessage); $reply=[System.Text.Encoding]::UTF8.GetString($sb.ToArray()) | ConvertFrom-Json; if ($reply._tag -ne 'Exit' -or $reply.requestId -ne '1' -or $reply.exit._tag -ne 'Success') {{ throw 'RPC response was not a matching success' }}; [Console]::Out.Write('OK') }} finally {{ $ws.Dispose(); $cts.Dispose(); if ($sb) {{ $sb.Dispose() }} }}"
-        );
-        let mut cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-Command", &ps])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000);
-        let success = if let Ok(mut child) = cmd.spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(rpc_envelope.as_bytes());
+
+        let Some(session) = WinHttpHandle::from_raw(unsafe {
+            WinHttpOpen(
+                w!("WacOS-T3Code/1.0"),
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        }) else {
+            finish(false);
+            return;
+        };
+        if unsafe { WinHttpSetTimeouts(session.0, 4000, 4000, 5000, 8000) }.is_err() {
+            finish(false);
+            return;
+        }
+        let disabled_features = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
+        if unsafe { WinHttpSetOption(Some(session.0.cast_const()), WINHTTP_OPTION_DISABLE_FEATURE, Some(&disabled_features)) }.is_err() {
+            finish(false);
+            return;
+        }
+        let wide_host = wz(&host);
+        let Some(connection) = WinHttpHandle::from_raw(unsafe {
+            WinHttpConnect(session.0, pc(&wide_host), port, 0)
+        }) else {
+            finish(false);
+            return;
+        };
+
+        let ticket = match request_websocket_ticket(connection.0, &token) {
+            Ok(ticket) => ticket,
+            Err(TicketError::Unauthorized) => {
+                discard_session_token(&token);
+                let Some(refreshed) = session_token() else {
+                    finish(false);
+                    return;
+                };
+                token = refreshed;
+                match request_websocket_ticket(connection.0, &token) {
+                    Ok(ticket) => ticket,
+                    Err(_) => {
+                        finish(false);
+                        return;
+                    }
+                }
             }
-            child
-                .wait_with_output()
-                .map(|output| output.status.success() && output.stdout == b"OK")
-                .unwrap_or(false)
-        } else {
-            false
+            Err(TicketError::Failure) => {
+                finish(false);
+                return;
+            }
         };
-        finish(success);
+        finish(dispatch_rpc_websocket(connection.0, &ticket, &rpc_envelope));
     });
     if worker.is_err() {
         let callback = completion

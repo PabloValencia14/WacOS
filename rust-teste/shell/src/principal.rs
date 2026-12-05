@@ -746,7 +746,7 @@ fn frente_elevada() -> Option<String> {
         let _ = QueryFullProcessImageNameW(ph, PROCESS_NAME_WIN32, PWSTR(nome.as_mut_ptr()), &mut n);
         let exe = String::from_utf16_lossy(&nome[..n as usize]).rsplit('\\').next().unwrap_or("").to_string();
         let mut tok = HANDLE::default();
-        let mut elevado = false;
+        let elevado;
         if comum::windows::Win32::System::Threading::OpenProcessToken(ph, comum::windows::Win32::Security::TOKEN_QUERY, &mut tok).is_ok() {
             let mut e = comum::windows::Win32::Security::TOKEN_ELEVATION::default();
             let mut got = 0u32;
