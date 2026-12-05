@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -253,16 +252,6 @@ fn extract_thumb_url(raw: &str) -> String {
     rest[..end].replace("\\/", "/")
 }
 
-fn http_get(url: &str) -> Option<Vec<u8>> {
-    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let out = std::process::Command::new(format!("{sys}\\System32\\curl.exe"))
-        .args(["-s", "-f", "-L", "--max-time", "8", url])
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
-    (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
-}
-
 fn decode_image(bytes: &[u8]) -> Option<ThumbPixels> {
     unsafe {
         let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -319,7 +308,7 @@ pub fn thumb_pixels(url: &str) -> Option<(u32, u32, Vec<u8>)> {
     }
     let url_owned = url.to_string();
     std::thread::spawn(move || {
-        let decoded = http_get(&url_owned).and_then(|b| decode_image(&b));
+        let decoded = crate::ilha::http_get_publico(&url_owned, false).and_then(|b| decode_image(&b));
         let ok = decoded.is_some();
         {
             let mut map = thumbs().lock().unwrap();
@@ -345,24 +334,27 @@ pub fn thumb_pixels(url: &str) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 pub fn is_installed() -> bool {
-    if let Some(loc) = std::env::var_os("LOCALAPPDATA") {
-        let loc_p = PathBuf::from(&loc);
-        let pkgs = loc_p.join("Packages");
-        if let Ok(rd) = std::fs::read_dir(&pkgs) {
-            for e in rd.flatten() {
-                if e.file_name().to_string_lossy().to_ascii_lowercase().starts_with("simpmusic_") {
-                    return true;
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        if let Some(loc) = std::env::var_os("LOCALAPPDATA") {
+            let loc_p = PathBuf::from(&loc);
+            let pkgs = loc_p.join("Packages");
+            if let Ok(rd) = std::fs::read_dir(&pkgs) {
+                for e in rd.flatten() {
+                    if e.file_name().to_string_lossy().to_ascii_lowercase().starts_with("simpmusic_") {
+                        return true;
+                    }
                 }
             }
+            let prog = loc_p.join("Programs").join("SimpMusic");
+            if prog.exists() {
+                return true;
+            }
         }
-        let prog = loc_p.join("Programs").join("SimpMusic");
-        if prog.exists() {
-            return true;
-        }
-    }
-    crate::apps::list()
-        .iter()
-        .any(|a| a.id.to_ascii_lowercase().contains("simpmusic") || a.name.eq_ignore_ascii_case("SimpMusic"))
+        crate::apps::list()
+            .iter()
+            .any(|a| a.id.to_ascii_lowercase().contains("simpmusic") || a.name.eq_ignore_ascii_case("SimpMusic"))
+    })
 }
 
 pub fn has_items() -> bool {
