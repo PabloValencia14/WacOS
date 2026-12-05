@@ -990,7 +990,7 @@ fn reset_bmps(rt: &ID2D1RenderTarget) {
     }
 }
 fn tinted_style_key() -> String {
-    format!("tingido/{}{}", shell::setting("destaque", "azul"), if ui::dark() { "/e" } else { "/c" })
+    format!("tingido/{}{}", ui::tint_color_key(), if ui::dark() { "/e" } else { "/c" })
 }
 /// ícone do pacote por nome (Downloads, Lixeira, Launchpad), em cache por render target
 fn pack_bitmap(rt: &ID2D1RenderTarget, name: &str) -> Option<ID2D1Bitmap> {
