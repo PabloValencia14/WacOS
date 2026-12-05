@@ -1156,7 +1156,9 @@ fn is_tile_shaped(w: u32, h: u32, px: &[u8]) -> bool {
         let (x, y) = (x0 + (fx * (bw - 1.0)) as i32, y0 + (fy * (bh - 1.0)) as i32);
         px[((y as u32 * w + x as u32) * 4 + 3) as usize]
     };
-    [(0.5, 0.06), (0.06, 0.5), (0.94, 0.5), (0.5, 0.94), (0.5, 0.5)].iter().all(|q| a(q.0, q.1) >= 200)
+    [(0.5, 0.06), (0.06, 0.5), (0.94, 0.5), (0.5, 0.94), (0.5, 0.5), (0.11, 0.11), (0.89, 0.11), (0.11, 0.89), (0.89, 0.89)]
+        .iter()
+        .all(|q| a(q.0, q.1) >= 180)
 }
 /// Tahoe (issue #45): o ícone fora do formato vai para dentro do quadrado arredondado cinza (dock_icones_cinza)
 /// ícone quadrado cheio de cantos vivos (Buzz, Affinity, capas de jogos): passava como "já no formato" e aparecia como
@@ -1227,7 +1229,7 @@ fn jail(w: u32, h: u32, src: &[u8], dark: bool) -> Vec<u8> {
                 continue;
             }
             let t = py / hh;
-            let c = if dark { 0.30 - 0.08 * t } else { 0.96 - 0.10 * t };
+            let c = if dark { 0.26 - 0.08 * t } else { 0.97 - 0.09 * t };
             let o = ((y * w + x) * 4) as usize;
             let v = (c * 255.0 * cov).round() as u8;
             out[o] = v;
@@ -1236,12 +1238,28 @@ fn jail(w: u32, h: u32, src: &[u8], dark: bool) -> Vec<u8> {
             out[o + 3] = (255.0 * cov).round() as u8;
         }
     }
-    let s = 0.70f32;
-    let (ox, oy) = (ww * (1.0 - s) / 2.0, hh * (1.0 - s) / 2.0);
+    let (mut x0, mut y0, mut x1, mut y1) = (w as i32, h as i32, -1i32, -1i32);
     for y in 0..h {
         for x in 0..w {
-            let sx = (x as f32 + 0.5 - ox) / s - 0.5;
-            let sy = (y as f32 + 0.5 - oy) / s - 0.5;
+            if src[((y * w + x) * 4 + 3) as usize] > 24 {
+                x0 = x0.min(x as i32);
+                x1 = x1.max(x as i32);
+                y0 = y0.min(y as i32);
+                y1 = y1.max(y as i32);
+            }
+        }
+    }
+    if x1 < 0 {
+        return out;
+    }
+    let (bw, bh) = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
+    let (scx, scy) = (x0 as f32 + bw / 2.0, y0 as f32 + bh / 2.0);
+    let s = (ww.min(hh) * 0.66) / bw.max(bh).max(1.0);
+    let (dcx, dcy) = (ww / 2.0, hh / 2.0);
+    for y in 0..h {
+        for x in 0..w {
+            let sx = (x as f32 + 0.5 - dcx) / s + scx - 0.5;
+            let sy = (y as f32 + 0.5 - dcy) / s + scy - 0.5;
             if sx < -1.0 || sy < -1.0 || sx > ww || sy > hh {
                 continue;
             }
@@ -1383,8 +1401,12 @@ fn icon_bitmap_styled(rt: &ID2D1RenderTarget, a: &mut App, tinted: bool) -> Opti
         return b.clone();
     }
     let mut base = a.icon.clone();
-    if jail_on && !is_tile_shaped(a.iw, a.ih, &base) {
-        base = jail(a.iw, a.ih, &base, st == "escuro");
+    if jail_on {
+        if is_tile_shaped(a.iw, a.ih, &base) {
+            arredonda_cantos(a.iw, a.ih, &mut base);
+        } else {
+            base = jail(a.iw, a.ih, &base, st == "escuro");
+        }
     }
     if st != "padrao" {
         ui::style_icon(a.iw, a.ih, &mut base, &st);
@@ -2383,7 +2405,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             if want_tinted {
                 b_tint = icon_bitmap_styled(rt, a, true);
             }
-            mac = a.mac || st.custom_icon.get(&a.id) == Some(&true);
+            mac = a.mac || st.custom_icon.get(&a.id) == Some(&true) || (!a.finder && tahoe() && shell::setting("dock_icones_cinza", "1") == "1");
         } else if it.kind == Kind::Downloads && stack_mode() {
             // Downloads como Pilha: os arquivos mais novos empilhados
             refresh_stack((st.large * k).min(256.0).round() as i32);
