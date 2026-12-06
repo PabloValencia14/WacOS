@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_void, CString};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -15,6 +16,7 @@ use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Storage::FileSystem::*;
 use comum::windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use comum::windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use comum::windows::Win32::System::SystemInformation::GetSystemTime;
 use comum::windows::Win32::System::Threading::{
     CreateEventW, GetExitCodeProcess, OpenProcess, ResetEvent, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -1433,6 +1435,26 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn loopback_url_host(host: &str, port: u16) -> Option<String> {
+    let raw = host.trim();
+    let unbracketed = raw.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(raw);
+    let url_host = |ip: IpAddr| match ip {
+        IpAddr::V4(_) => ip.to_string(),
+        IpAddr::V6(_) => format!("[{ip}]"),
+    };
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return ip.is_loopback().then(|| url_host(ip));
+    }
+    if raw.eq_ignore_ascii_case("localhost") {
+        let addrs: Vec<_> = (raw, port).to_socket_addrs().ok()?.collect();
+        if addrs.is_empty() || addrs.iter().any(|addr| !addr.ip().is_loopback()) {
+            return None;
+        }
+        return Some(url_host(addrs[0].ip()));
+    }
+    None
+}
+
 fn runtime_endpoint() -> (String, u16) {
     let Some(home) = std::env::var_os("USERPROFILE") else {
         return ("127.0.0.1".into(), 3773);
@@ -1450,7 +1472,10 @@ fn runtime_endpoint() -> (String, u16) {
             s[..end].parse::<u16>().ok()
         })
         .unwrap_or(3773);
-    (host, port)
+    match loopback_url_host(&host, port) {
+        Some(host) => (host, port),
+        None => ("127.0.0.1".into(), 3773),
+    }
 }
 
 fn dispatch_command(body: String) {
@@ -1468,7 +1493,7 @@ fn dispatch_command(body: String) {
             .unwrap_or_default();
         let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
         let mut cmd = std::process::Command::new(format!("{sys}\\System32\\curl.exe"));
-        cmd.args(["-s", "-X", "POST", "-H", "Content-Type: application/json"]);
+        cmd.args(["--noproxy", "*", "-s", "-X", "POST", "-H", "Content-Type: application/json"]);
         let auth_hdr;
         if !token.is_empty() {
             auth_hdr = format!("Authorization: Bearer {token}");
@@ -1480,11 +1505,11 @@ fn dispatch_command(body: String) {
 }
 
 fn now_iso_utc() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("2026-12-03T{:02}:{:02}:{:02}.000Z", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
+    let now = unsafe { GetSystemTime() };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds
+    )
 }
 
 pub fn respond_approval(thread_id: &str, request_id: &str, decision: &str) {
