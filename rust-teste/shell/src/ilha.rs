@@ -450,7 +450,7 @@ struct S {
     hub_style: bool,
     hub_music: bool,
     panel_scroll: f32,
-    expanded_content_h: f32,
+    expanded_content_override_h: f32,
     tab_at: f64,
     tab_dir: f32,
     peek_on: bool,
@@ -550,7 +550,7 @@ fn s() -> &'static mut S {
         hub_style: false,
         hub_music: false,
         panel_scroll: 0.0,
-        expanded_content_h: PANEL_H0,
+        expanded_content_override_h: 0.0,
         tab_at: -1e9,
         tab_dir: 1.0,
         peek_on: false,
@@ -2820,23 +2820,29 @@ fn around(cx: f32, cy: f32, w: f32, h: f32) -> RectF {
 }
 /// a área visível de uma página com rolagem: o que sai dela não recebe clique (02/12/2026, Ajustes da Ilha)
 static HIT_CLIP: Global<Option<RectF>> = Global::new(None);
-fn add_hit(id: HitId, r: RectF, arg: i32) {
-    let r = match *HIT_CLIP.get() {
-        Some(c) => {
-            let i = rf(r.left.max(c.left), r.top.max(c.top), r.right.min(c.right), r.bottom.min(c.bottom));
-            if i.right <= i.left || i.bottom <= i.top {
-                return;
-            }
-            i
-        }
-        None => r,
-    };
-    // o que é desenhado com escala (no painel) registra o clique já no lugar
-    let r = match ia().hitxf {
+fn hit_space_rect(r: RectF) -> RectF {
+    match ia().hitxf {
         Some(m) => {
             let t = |x: f32, y: f32| (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32);
             let (a, b) = (t(r.left, r.top), t(r.right, r.bottom));
             rf(a.0, a.1, b.0, b.1)
+        }
+        None => r,
+    }
+}
+fn clip_hit_rect(r: RectF, c: RectF) -> RectF {
+    rf(r.left.max(c.left), r.top.max(c.top), r.right.min(c.right), r.bottom.min(c.bottom))
+}
+fn add_hit(id: HitId, r: RectF, arg: i32) {
+    // Apply the same transform as the drawing first; HIT_CLIP is stored in this hit-test space.
+    let r = hit_space_rect(r);
+    let r = match *HIT_CLIP.get() {
+        Some(c) => {
+            let i = clip_hit_rect(r, c);
+            if i.right <= i.left || i.bottom <= i.top {
+                return;
+            }
+            i
         }
         None => r,
     };
@@ -6165,22 +6171,47 @@ fn hub_layout() -> ExpandedLayout {
     ExpandedLayout { viewport_h, max_scroll }
 }
 
+fn expanded_natural_content_h() -> f32 {
+    let st = s();
+    if st.tab == TAB_IA {
+        let a = ia();
+        if a.sub == 0 && !px().liga {
+            return px().chat_content_h.max(PANEL_H0);
+        }
+        if matches!(a.sub, 1 | 2 | 3 | 6) {
+            let rows = ia_qtd(a.sub).max(2) as f32;
+            return (70.0 + rows * 23.0).max(160.0);
+        }
+    }
+    match st.tab {
+        TAB_HOME => if st.m.has { PANEL_H0 } else { 300.0 },
+        TAB_TIMER => if st.t_run { 320.0 } else { 360.0 },
+        TAB_CLIP => if st.clips.is_empty() { 180.0 } else { (84.0 + st.clips.len() as f32 * 56.0).max(180.0) },
+        TAB_SHELF => 224.0,
+        TAB_STATS => 232.0 + pc_info().discos.len() as f32 * 46.0,
+        _ => PANEL_H0,
+    }
+}
+
 fn expanded_layout() -> ExpandedLayout {
     let st = s();
     if st.hub_style && st.tab == TAB_HOME {
         return hub_layout();
     }
-    let chat = st.tab == TAB_IA && ia().sub == 0 && !px().liga;
-    let content_h = if chat { px().chat_content_h.max(PANEL_H0).max(st.expanded_content_h) } else { st.expanded_content_h.max(120.0) };
+    let content_h = if st.expanded_content_override_h >= 120.0 {
+        st.expanded_content_override_h
+    } else {
+        expanded_natural_content_h()
+    };
     let viewport_h = content_h.min(expanded_max_viewport_h());
     ExpandedLayout { viewport_h, max_scroll: (content_h - viewport_h).max(0.0) }
 }
 
-/// Set the expanded panel's natural content height in unscaled design points.
-/// Call this from a content renderer whose body needs the shared scrollable viewport.
+/// Set a custom expanded content height in unscaled design points; pass zero to restore the section's built-in height.
+/// The panel applies the shared work-area limit, viewport clip, hit-test clip and vertical wheel scroll.
 pub fn set_expanded_content_height(height: f32) {
     let st = s();
-    st.expanded_content_h = if height.is_finite() { height.clamp(120.0, 16384.0) } else { PANEL_H0 };
+    st.expanded_content_override_h = if height.is_finite() && height > 0.0 { height.clamp(120.0, 16384.0) } else { 0.0 };
     st.panel_scroll = st.panel_scroll.clamp(0.0, expanded_layout().max_scroll);
     if st.mode == Mode::Open && ia().grande {
         update();
@@ -6210,7 +6241,8 @@ unsafe fn draw_hub(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF,
     let visible_h = (b.bottom - b.top).max(0.0).min(layout.viewport_h);
     let viewport = rf(b.left, b.top, b.right, b.top + visible_h);
     let old_clip = *HIT_CLIP.get();
-    *HIT_CLIP.get() = Some(viewport);
+    let viewport_hit = hit_space_rect(viewport);
+    *HIT_CLIP.get() = Some(old_clip.map(|old| clip_hit_rect(old, viewport_hit)).unwrap_or(viewport_hit));
     dc.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     draw_manchas(dc, rf(viewport.left, viewport.top - 8.0, viewport.right, viewport.bottom + 8.0));
 
@@ -6287,7 +6319,8 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     let visible_h = (b.bottom - b.top).max(0.0).min(panel_layout.viewport_h);
     let viewport = rf(b.left, b.top, b.right, b.top + visible_h);
     let old_clip = *HIT_CLIP.get();
-    *HIT_CLIP.get() = Some(viewport);
+    let viewport_hit = hit_space_rect(viewport);
+    *HIT_CLIP.get() = Some(old_clip.map(|old| clip_hit_rect(old, viewport_hit)).unwrap_or(viewport_hit));
     dc.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     let f = fonts();
     let mut old = Default::default();
@@ -6960,7 +6993,7 @@ fn set_tab(t: usize) {
     st.tab = t;
     st.hub_music = false;
     st.panel_scroll = 0.0;
-    st.expanded_content_h = PANEL_H0;
+    st.expanded_content_override_h = 0.0;
     st.tab_at = anim::now();
     start_frames();
     update_timers();
@@ -7864,6 +7897,18 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             if px_roda(wp, l) {
                 return LRESULT(0);
             }
+            if st.mode == Mode::Open && st.tab == TAB_IA {
+                let a = ia();
+                let d = ((wp.0 >> 16) as u16 as i16) as i32 / 120;
+                let top = (a.rol[a.sub] as i32 - d).clamp(0, ia_qtd(a.sub).saturating_sub(linhas()) as i32) as usize;
+                if top != a.rol[a.sub] {
+                    a.rol[a.sub] = top;
+                    if !st.running {
+                        paint();
+                    }
+                }
+                return LRESULT(0);
+            }
             if st.mode == Mode::Open && ia().grande {
                 let layout = expanded_layout();
                 if layout.max_scroll > 0.0 {
@@ -7877,18 +7922,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     }
                     return LRESULT(0);
                 }
-            }
-            if st.mode == Mode::Open && st.tab == TAB_IA {
-                let a = ia();
-                let d = ((wp.0 >> 16) as u16 as i16) as i32 / 120;
-                let top = (a.rol[a.sub] as i32 - d).clamp(0, ia_qtd(a.sub).saturating_sub(linhas()) as i32) as usize;
-                if top != a.rol[a.sub] {
-                    a.rol[a.sub] = top;
-                    if !st.running {
-                        paint();
-                    }
-                }
-                return LRESULT(0);
             }
             if st.mode == Mode::Open && st.tab == TAB_CLIP && st.clips.len() > CLIP_ROWS {
                 let d = ((wp.0 >> 16) as u16 as i16) as i32 / 120;
@@ -8308,7 +8341,7 @@ pub fn reload() {
         let panel_design = shell::setting("ilha_tamanho", "normal");
         st.hub_style = panel_design == "hub";
         a.grande = panel_design == "grande" || st.hub_style;
-        st.expanded_content_h = PANEL_H0;
+        st.expanded_content_override_h = 0.0;
         if !st.hub_style {
             st.hub_music = false;
             st.panel_scroll = 0.0;

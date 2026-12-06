@@ -2798,10 +2798,12 @@ unsafe fn px_ajustes(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Rec
     rol.0 = rol.0.clamp(0.0, rol.1);
     let off = mola_px(K_VOL + 77, rol.0);
     dc.PushAxisAlignedClip(&rf(ca.left - 4.0, ca.top, ca.right + 4.0, ca.bottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    *HIT_CLIP.get() = Some(ca);
+    let old_hit_clip = *HIT_CLIP.get();
+    let clip = xf_rect(ca);
+    *HIT_CLIP.get() = Some(old_hit_clip.map(|old| clip_hit_rect(old, clip)).unwrap_or(clip));
     let topo = ca.top - off;
     px_ajustes_corpo(dc, br, rf(ca.left, topo, ca.right, ca.bottom - off), topo);
-    *HIT_CLIP.get() = None;
+    *HIT_CLIP.get() = old_hit_clip;
     dc.PopAxisAlignedClip();
     let total = AJ_ROL.get().2;
     let max = (total - vista).max(0.0);
