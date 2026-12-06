@@ -224,6 +224,7 @@ fn panel_h() -> f32 {
 const HUB_DETAIL_BAR_H: f32 = 32.0;
 const HUB_DETAIL_BODY_H: f32 = 400.0;
 const HUB_DETAIL_TOTAL_H: f32 = HUB_DETAIL_BAR_H + HUB_DETAIL_BODY_H;
+const PANEL_CONTENT_TOP_INSET: f32 = 48.0;
 /// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; o painel respeita o limite de área disponível
 fn wmax() -> f32 {
     if ia().grande { WMAX0.max(panel_w() + 38.0 + 40.0) } else { WMAX0 }
@@ -3703,7 +3704,7 @@ unsafe fn draw_flow_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c
     add_hit(HitId::FlowFocus, btn, -1);
 
     let mut y = hdr.bottom + 10.0;
-    let viewport_bottom = ca.top + expanded_content_viewport_h();
+    let viewport_bottom = ca.top - PANEL_CONTENT_TOP_INSET + expanded_content_viewport_h();
     let preview = st.flow.live.preview.trim();
     if !preview.is_empty() {
         let preview_font = fonte_painel(11.5, DWRITE_FONT_WEIGHT_NORMAL);
@@ -6712,7 +6713,7 @@ fn flow_panel_natural_h(recent: &[flow::DictationItem], preview: &str) -> f32 {
     } else {
         recent.iter().map(|item| flow_recent_row_h(item, &title_format, 502.0) + 6.0).sum()
     };
-    (56.0 + preview_h + if preview_h > 0.0 { 10.0 } else { 0.0 } + history_h).max(120.0)
+    PANEL_CONTENT_TOP_INSET + (56.0 + preview_h + if preview_h > 0.0 { 10.0 } else { 0.0 } + history_h).max(120.0)
 }
 
 fn expanded_natural_content_h() -> f32 {
@@ -6970,7 +6971,7 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
         layer_op(dc, opv, None, None, INF);
     }
     let _ = cur;
-    let ca = rf(cx0, top + 48.0, cx1, cy1);
+    let ca = rf(cx0, top + PANEL_CONTENT_TOP_INSET, cx1, cy1);
     let (cw, ch) = (ca.right - ca.left, ca.bottom - ca.top);
     // as abas de sempre, maiores
     let aba = |fun: unsafe fn(&ID2D1DeviceContext, &ID2D1SolidColorBrush, RectF, f32), altura: f32| {
