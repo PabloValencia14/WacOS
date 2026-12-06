@@ -3625,6 +3625,14 @@ pub struct IlhaCc {
 pub fn ilha_estado() -> IlhaCc {
     with_st(|s| IlhaCc { radio: s.radio, ssid: s.ssid.clone(), volume: s.volume, mute: s.mute, bright: s.bright, focus: s.focus, escuro: ui::dark() })
 }
+/// Keep the Control Center's cached brightness in sync with WMI, whether or not its transient HUD is enabled.
+pub fn ilha_brilho_wmi(pct: i32) {
+    let b = pct.clamp(0, 100) as f32 / 100.0;
+    with_st(|s| s.bright = b);
+    BRIGHT_WMI.store(true, Ordering::Relaxed);
+    BRILHO_TEM.store(1, Ordering::Relaxed);
+    ILHA_BRILHO_LIDO.store(true, Ordering::Relaxed);
+}
 /// Brightness value for the idle notch. Read the existing DDC/WMI source once off the UI thread when needed.
 pub fn ilha_brilho_repouso() -> Option<f32> {
     let b = with_st(|s| s.bright);
