@@ -1117,14 +1117,15 @@ fn restore_winlogon_shell(dest: &str) -> bool {
         return true;
     }
     let settings_path = format!("{}\\Shell\\ajustes.txt", env("APPDATA"));
-    let previous_shell = lines(&read_text(&settings_path))
+    let settings_lines = lines(&read_text(&settings_path));
+    let previous_shell = settings_lines
         .iter()
         .rev()
-        .find_map(|line| line.strip_prefix("winlogon_shell_antes=").map(str::trim))
+        .find_map(|line| line.strip_prefix("winlogon_shell_antes=").map(|value| value.trim().to_owned()))
         .filter(|value| !value.is_empty())
-        .unwrap_or("explorer.exe");
-    if !reg_set_str(hk, wl, Some("Shell"), previous_shell)
-        || !reg_get_str(hk, wl, Some("Shell")).trim().eq_ignore_ascii_case(previous_shell)
+        .unwrap_or_else(|| "explorer.exe".to_owned());
+    if !reg_set_str(hk, wl, Some("Shell"), &previous_shell)
+        || !reg_get_str(hk, wl, Some("Shell")).trim().eq_ignore_ascii_case(&previous_shell)
     {
         fail(&t("Não foi possível restaurar o shell anterior do Windows. A desinstalação foi cancelada antes de remover os arquivos.", "Couldn't restore the previous Windows shell. Uninstall was cancelled before removing any files."));
         return false;
