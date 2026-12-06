@@ -40,7 +40,7 @@ pub struct Peripheral {
 }
 
 static LIST: Mutex<Vec<Peripheral>> = Mutex::new(Vec::new());
-static HID_CACHE: Mutex<Option<HashMap<String, (Peripheral, u64)>>> = Mutex::new(None);
+static HID_CACHE: Mutex<Option<HashMap<String, (Peripheral, u64, String)>>> = Mutex::new(None);
 static LOADING: AtomicBool = AtomicBool::new(false);
 static READ_AT: AtomicU64 = AtomicU64::new(0);
 static INVALIDATE_AT: AtomicU64 = AtomicU64::new(0);
@@ -494,7 +494,7 @@ unsafe fn hidpp_call(h: HANDLE, rep_id: u8, out_len: usize, in_len: usize, dev_i
     hid_write_read(h, &pkt, in_len, dev_idx, feat_idx)
 }
 
-unsafe fn scan_logitech_hidpp(h: HANDLE, pid: u16, caps: &HIDP_CAPS, out: &mut Vec<Peripheral>, seen_names: &mut HashSet<String>) {
+unsafe fn scan_logitech_hidpp(h: HANDLE, pid: u16, receiver_id: &str, caps: &HIDP_CAPS, out: &mut Vec<(Peripheral, String)>, seen_names: &mut HashSet<String>) {
     // Usar reporte largo (0x11, 20 bytes) si está disponible; si no, corto (0x10, 7 bytes)
     let (rep_id, out_len) = if caps.output_report_byte_length >= 20 {
         (0x11u8, caps.output_report_byte_length as usize)
@@ -572,25 +572,26 @@ unsafe fn scan_logitech_hidpp(h: HANDLE, pid: u16, caps: &HIDP_CAPS, out: &mut V
         }
         let key = name.to_lowercase();
         if seen_names.insert(key) {
-            out.push(Peripheral {
+            out.push((Peripheral {
                 id: format!("hidpp:{pid:04x}:{dev_idx}"),
                 name,
                 kind,
                 battery,
                 ear_side: EarSide::Both,
                 is_24g: true,
-            });
+            }, receiver_id.to_string()));
         }
     }
 }
 
-fn scan_24g_hid(seen_names: &mut HashSet<String>) -> Vec<Peripheral> {
+fn scan_24g_hid(seen_names: &mut HashSet<String>) -> (Vec<(Peripheral, String)>, HashSet<String>) {
     let mut out = Vec::new();
+    let mut present_interfaces = HashSet::new();
     unsafe {
         let mut hid_guid = GUID::zeroed();
         HidD_GetHidGuid(&mut hid_guid);
         let Ok(dev_info) = SetupDiGetClassDevsW(Some(&hid_guid), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) else {
-            return out;
+            return (out, present_interfaces);
         };
         let mut idx = 0u32;
         let mut did = SP_DEVICE_INTERFACE_DATA {
@@ -621,6 +622,9 @@ fn scan_24g_hid(seen_names: &mut HashSet<String>) -> Vec<Peripheral> {
             if path_str.contains("bthle") || path_str.contains("bthenum") {
                 continue;
             }
+            // Record the enumerated interface before opening or querying it. This lets the cache distinguish a
+            // temporary HID read/open failure from a receiver that has actually disappeared.
+            present_interfaces.insert(path_str.clone());
 
             let h = open_hid(path_slice, true);
             if h == INVALID_HANDLE_VALUE {
@@ -640,7 +644,10 @@ fn scan_24g_hid(seen_names: &mut HashSet<String>) -> Vec<Peripheral> {
                 if HidP_GetCaps(pp, &mut caps) >= 0 {
                     // Logitech HID++ (Unifying, Bolt, Lightspeed): UsagePage 0xFF00
                     if attrs.vendor_id == 0x046D && caps.usage_page == 0xFF00 {
-                        scan_logitech_hidpp(h, attrs.product_id, &caps, &mut out, seen_names);
+                        // Track each enumerated HID++ interface separately: cached battery data is valid only while
+                        // the receiver that supplied it is still present in SetupAPI's device list.
+                        let receiver_id = path_str.clone();
+                        scan_logitech_hidpp(h, attrs.product_id, &receiver_id, &caps, &mut out, seen_names);
                     }
                 }
                 HidD_FreePreparsedData(pp);
@@ -651,7 +658,7 @@ fn scan_24g_hid(seen_names: &mut HashSet<String>) -> Vec<Peripheral> {
         }
         let _ = SetupDiDestroyDeviceInfoList(dev_info);
     }
-    out
+    (out, present_interfaces)
 }
 
 fn collect_all() -> Vec<Peripheral> {
@@ -688,18 +695,22 @@ fn collect_all() -> Vec<Peripheral> {
 
     // 2. 2.4 GHz USB (Logitech Bolt/Lightspeed/Unifying HID++) con retención breve ante timeouts puntuales
     let now = unsafe { GetTickCount64() };
-    let scanned_24g = scan_24g_hid(&mut seen_names);
+    let (scanned_24g, present_interfaces) = scan_24g_hid(&mut seen_names);
     let mut guard = HID_CACHE.lock().unwrap();
     let cache = guard.get_or_insert_with(HashMap::new);
     let mut active_ids = HashSet::new();
-    for p in scanned_24g {
-        active_ids.insert(p.id.clone());
-        cache.insert(p.id.clone(), (p.clone(), now));
+    for (p, receiver_id) in scanned_24g {
+        let cache_id = format!("{receiver_id}|{}", p.id);
+        active_ids.insert(cache_id.clone());
+        cache.insert(cache_id, (p.clone(), now, receiver_id));
         out.push(p);
     }
-    cache.retain(|id, (p, ts)| {
+    cache.retain(|id, (p, ts, receiver_id)| {
         if active_ids.contains(id) {
             return true;
+        }
+        if !present_interfaces.contains(receiver_id) {
+            return false;
         }
         if now.saturating_sub(*ts) < 45_000 {
             let key = p.name.to_lowercase();

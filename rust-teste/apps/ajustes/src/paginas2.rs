@@ -531,6 +531,34 @@ pub fn ilha_dinamica() -> Page {
         ilha.push(popup("Local da bateria", &["No notch", "Na barra de menus"], || {
             if setting("ilha_bateria_local", "notch") == "barra" { 1 } else { 0 }
         }, |i| set_setting("ilha_bateria_local", if i == 1 { "barra" } else { "notch" })));
+        let idle_contents = ["Desativado", "Tempo", "Bateria", "Som", "Brilho"];
+        ilha.push(popup("Conteúdo em repouso à esquerda", &idle_contents, || match setting("ilha_repouso_esquerda", "clima").as_str() {
+            "tempo" | "clima" => 1,
+            "bateria" => 2,
+            "som" => 3,
+            "brilho" => 4,
+            _ => 0,
+        }, |i| set_setting("ilha_repouso_esquerda", match i {
+            1 => "tempo",
+            2 => "bateria",
+            3 => "som",
+            4 => "brilho",
+            _ => "off",
+        })));
+        ilha.push(popup("Conteúdo em repouso à direita", &idle_contents, || match setting("ilha_repouso_direita", "bateria").as_str() {
+            "tempo" | "clima" => 1,
+            "bateria" => 2,
+            "som" => 3,
+            "brilho" => 4,
+            _ => 0,
+        }, |i| set_setting("ilha_repouso_direita", match i {
+            1 => "tempo",
+            2 => "bateria",
+            3 => "som",
+            4 => "brilho",
+            _ => "off",
+        })));
+        ilha.push(note("A bateria só aparece na Ilha quando Local da bateria está definido como No notch."));
         ilha.push(toggle(
             "Peripheral battery on the island",
             is1("ilha_perifericos", "0"),

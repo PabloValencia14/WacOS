@@ -50,6 +50,9 @@ pub fn start() {
                     // o valor para a Ilha quando ela mostra volume/brilho (nunca os dois). Desligado: só a Ilha.
                     if shell::setting("brilho_mac", "0") == "1" {
                         som::brilho_aviso(i.clamp(0, 100));
+                        if ilha::on() {
+                            ilha::brilho_repouso(i.clamp(0, 100));
+                        }
                     } else {
                         ilha::brilho(i.clamp(0, 100));
                     }

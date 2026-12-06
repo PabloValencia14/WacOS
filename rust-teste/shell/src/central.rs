@@ -839,6 +839,7 @@ static BRIGHT_WANT: AtomicU32 = AtomicU32::new(u32::MAX);
 static BRIGHT_BUSY: AtomicBool = AtomicBool::new(false);
 static BRIGHT_WMI: AtomicBool = AtomicBool::new(false);
 static BRILHO_TEM: AtomicI32 = AtomicI32::new(-1);
+static ILHA_BRILHO_LIDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn bright_pedir(v: f32) {
     if shell::foto() {
         return;
@@ -3623,6 +3624,23 @@ pub struct IlhaCc {
 }
 pub fn ilha_estado() -> IlhaCc {
     with_st(|s| IlhaCc { radio: s.radio, ssid: s.ssid.clone(), volume: s.volume, mute: s.mute, bright: s.bright, focus: s.focus, escuro: ui::dark() })
+}
+/// Brightness value for the idle notch. Read the existing DDC/WMI source once off the UI thread when needed.
+pub fn ilha_brilho_repouso() -> Option<f32> {
+    let b = with_st(|s| s.bright);
+    if b.is_finite() && (0.0..=1.0).contains(&b) {
+        return Some(b);
+    }
+    if !shell::foto() && !ILHA_BRILHO_LIDO.swap(true, Ordering::Relaxed) {
+        std::thread::spawn(|| {
+            let b = ler_brilho();
+            with_st(|s| s.bright = b);
+            if b.is_finite() && (0.0..=1.0).contains(&b) {
+                crate::ilha::brilho_repouso((b * 100.0).round() as i32);
+            }
+        });
+    }
+    None
 }
 /// a página abriu: lê o rápido (rede, volume, foco), os rádios e o brilho numa thread; `w` recebe `msg` ao chegar
 pub fn ilha_atualiza(w: isize, msg: u32) {
