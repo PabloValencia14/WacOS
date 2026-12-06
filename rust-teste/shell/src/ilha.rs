@@ -203,7 +203,6 @@ const PANEL_Z: f32 = 1.35;
 const PANEL_W0: f32 = 660.0;
 const PANEL_H0: f32 = 400.0;
 const PANEL_W: f32 = PANEL_W0 * PANEL_Z;
-const PANEL_H: f32 = PANEL_H0 * PANEL_Z + 6.0;
 const HUB_DETAIL_BAR_H: f32 = 32.0;
 const HUB_DETAIL_BODY_H: f32 = 400.0;
 const HUB_DETAIL_TOTAL_H: f32 = HUB_DETAIL_BAR_H + HUB_DETAIL_BODY_H;
@@ -213,7 +212,7 @@ fn wmax() -> f32 {
 }
 fn hmax() -> f32 {
     if ia().grande {
-        let panel_h = if s().hub_style { HUB_DETAIL_TOTAL_H * PANEL_Z + 6.0 } else { PANEL_H };
+        let panel_h = expanded_max_viewport_h() * PANEL_Z + 6.0;
         HMAX0.max(s().bar_pt + 40.0 + panel_h + 30.0)
     } else {
         HMAX0
@@ -450,7 +449,8 @@ struct S {
     tab: usize,
     hub_style: bool,
     hub_music: bool,
-    hub_scroll: f32,
+    panel_scroll: f32,
+    expanded_content_h: f32,
     tab_at: f64,
     tab_dir: f32,
     peek_on: bool,
@@ -549,7 +549,8 @@ fn s() -> &'static mut S {
         tab: TAB_HOME,
         hub_style: false,
         hub_music: false,
-        hub_scroll: 0.0,
+        panel_scroll: 0.0,
+        expanded_content_h: PANEL_H0,
         tab_at: -1e9,
         tab_dir: 1.0,
         peek_on: false,
@@ -1645,11 +1646,7 @@ fn size_of(m: Mode) -> Size {
     let st = s();
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
     if m == Mode::Open && ia().grande {
-        let panel_h = if st.hub_style && st.tab == TAB_HOME {
-            hub_layout().viewport_h * PANEL_Z + 6.0
-        } else {
-            PANEL_H
-        };
+        let panel_h = expanded_layout().viewport_h * PANEL_Z + 6.0;
         return if !notch() {
             let r = if liquid::golden() { 30.0 } else if liquid::leopard() { 12.0 } else { 24.0 };
             sz(PANEL_W, 28.0 + panel_h, r, r)
@@ -6122,7 +6119,7 @@ const HUB_MUSIC_ARG: i32 = -1;
 const HUB_BACK_ARG: i32 = -2;
 
 #[derive(Clone, Copy)]
-struct HubLayout {
+struct ExpandedLayout {
     viewport_h: f32,
     max_scroll: f32,
 }
@@ -6135,35 +6132,64 @@ fn hub_grid_height() -> f32 {
     HUB_PAD * 2.0 + left.max(right)
 }
 
-/// One calculation sets the window height, drawing viewport and wheel-scroll bounds.
-fn hub_layout() -> HubLayout {
+/// Shared work-area cap for every expanded panel content view.
+fn expanded_max_viewport_h() -> f32 {
+    let st = s();
+    if st.foto.is_some() || st.wnd.0.is_null() {
+        return HUB_DETAIL_TOTAL_H;
+    }
+    unsafe {
+        let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return HUB_DETAIL_TOTAL_H;
+        }
+        let scale = ui::scale(st.wnd).max(0.5);
+        let start_y = mi.rcMonitor.top + (DESVIO_Y.load(Ordering::Relaxed) as f32 * scale).round() as i32;
+        let available = (mi.rcWork.bottom - start_y) as f32 / scale;
+        let chrome = top_off() + head_h() + if notch() { 4.0 } else { 6.0 };
+        ((available - chrome) / PANEL_Z).max(0.0)
+    }
+}
+
+fn hub_layout() -> ExpandedLayout {
     let st = s();
     let music = st.hub_music && st.tab == TAB_HOME;
     let content_h = if music { HUB_DETAIL_TOTAL_H } else { hub_grid_height() };
-    let max_view_h = if st.foto.is_some() || st.wnd.0.is_null() {
-        content_h
-    } else {
-        unsafe {
-            let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-                content_h
-            } else {
-                let scale = ui::scale(st.wnd).max(0.5);
-                let start_y = mi.rcMonitor.top + (DESVIO_Y.load(Ordering::Relaxed) as f32 * scale).round() as i32;
-                let available = (mi.rcWork.bottom - start_y) as f32 / scale;
-                let chrome = top_off() + head_h() + if notch() { 4.0 } else { 6.0 };
-                ((available - chrome) / PANEL_Z).clamp(0.0, content_h)
-            }
-        }
-    };
-    let viewport_h = content_h.min(max_view_h);
+    let viewport_h = content_h.min(expanded_max_viewport_h());
     let max_scroll = if music {
         (HUB_DETAIL_BODY_H - (viewport_h - HUB_DETAIL_BAR_H).max(0.0)).clamp(0.0, HUB_DETAIL_BODY_H)
     } else {
         (content_h - viewport_h).max(0.0)
     };
-    HubLayout { viewport_h, max_scroll }
+    ExpandedLayout { viewport_h, max_scroll }
+}
+
+fn expanded_layout() -> ExpandedLayout {
+    let st = s();
+    if st.hub_style && st.tab == TAB_HOME {
+        return hub_layout();
+    }
+    let chat = st.tab == TAB_IA && ia().sub == 0 && !px().liga;
+    let content_h = if chat { px().chat_content_h.max(PANEL_H0).max(st.expanded_content_h) } else { st.expanded_content_h.max(120.0) };
+    let viewport_h = content_h.min(expanded_max_viewport_h());
+    ExpandedLayout { viewport_h, max_scroll: (content_h - viewport_h).max(0.0) }
+}
+
+/// Set the expanded panel's natural content height in unscaled design points.
+/// Call this from a content renderer whose body needs the shared scrollable viewport.
+pub fn set_expanded_content_height(height: f32) {
+    let st = s();
+    st.expanded_content_h = if height.is_finite() { height.clamp(120.0, 16384.0) } else { PANEL_H0 };
+    st.panel_scroll = st.panel_scroll.clamp(0.0, expanded_layout().max_scroll);
+    if st.mode == Mode::Open && ia().grande {
+        update();
+    }
+}
+
+/// The current expanded content viewport height in unscaled design points.
+pub fn expanded_content_viewport_h() -> f32 {
+    expanded_layout().viewport_h
 }
 
 unsafe fn hub_card(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, hot: bool) {
@@ -6179,7 +6205,10 @@ unsafe fn draw_hub(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF,
     let st = s();
     let f = fonts();
     let layout = hub_layout();
-    let viewport = rf(b.left, b.top, b.right, b.top + layout.viewport_h);
+    let panel_scroll = st.panel_scroll.clamp(0.0, layout.max_scroll);
+    st.panel_scroll = panel_scroll;
+    let visible_h = (b.bottom - b.top).max(0.0).min(layout.viewport_h);
+    let viewport = rf(b.left, b.top, b.right, b.top + visible_h);
     let old_clip = *HIT_CLIP.get();
     *HIT_CLIP.get() = Some(viewport);
     dc.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -6193,13 +6222,13 @@ unsafe fn draw_hub(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF,
         text(dc, br, &tr("Music"), &f.sub, rf(bar.left + 96.0, bar.top + 1.0, bar.right, bar.bottom - 1.0), WHITE);
         add_hit(HitId::Painel, rf(bar.left, bar.top, bar.left + 82.0, bar.bottom), HUB_BACK_ARG);
 
-        let body = rf(b.left + HUB_PAD, b.top + HUB_DETAIL_BAR_H - st.hub_scroll, b.right - HUB_PAD, b.top + HUB_DETAIL_TOTAL_H - st.hub_scroll);
+        let body = rf(b.left + HUB_PAD, b.top + HUB_DETAIL_BAR_H - panel_scroll, b.right - HUB_PAD, b.top + HUB_DETAIL_TOTAL_H - panel_scroll);
         draw_musica_grande(dc, br, body);
     } else {
         let x0 = b.left + HUB_PAD;
         let x1 = (b.left + b.right) * 0.5 + HUB_GAP * 0.5;
         let x2 = b.right - HUB_PAD;
-        let y = b.top + HUB_PAD - st.hub_scroll;
+        let y = b.top + HUB_PAD - panel_scroll;
         let media_h = if st.m.has { 146.0 } else { 112.0 };
         let media = rf(x0, y, x1 - HUB_GAP * 0.5, y + media_h);
         hub_card(dc, br, media, hover(HitId::Painel, HUB_MUSIC_ARG));
@@ -6244,7 +6273,6 @@ unsafe fn draw_hub(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF,
     }
     dc.PopAxisAlignedClip();
     *HIT_CLIP.get() = old_clip;
-    st.hub_scroll = st.hub_scroll.clamp(0.0, layout.max_scroll);
     let _ = t;
 }
 
@@ -6255,6 +6283,12 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
         draw_hub(dc, br, b, t);
         return;
     }
+    let panel_layout = expanded_layout();
+    let visible_h = (b.bottom - b.top).max(0.0).min(panel_layout.viewport_h);
+    let viewport = rf(b.left, b.top, b.right, b.top + visible_h);
+    let old_clip = *HIT_CLIP.get();
+    *HIT_CLIP.get() = Some(viewport);
+    dc.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     let f = fonts();
     let mut old = Default::default();
     dc.GetTransform(&mut old);
@@ -6349,7 +6383,9 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
         let k = (cw / OPEN_W).min(ch / altura).min(1.55);
         escalado(dc, k, ca.left + (cw - OPEN_W * k) / 2.0, ca.top, || fun(dc, br, rf(0.0, -head_h(), OPEN_W, altura), 0.0));
     };
-    match st.tab {
+    let panel_scroll = if st.tab == TAB_IA && a.sub == 0 && !px().liga { 0.0 } else { st.panel_scroll.clamp(0.0, panel_layout.max_scroll) };
+    st.panel_scroll = panel_scroll;
+    escalado(dc, 1.0, 0.0, -panel_scroll, || match st.tab {
         TAB_HOME => draw_musica_grande(dc, br, ca),
         TAB_TIMER => px_timer(dc, br, ca),
         TAB_CLIP => px_copiados(dc, br, ca),
@@ -6377,14 +6413,17 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
             }
         },
         _ => {}
-    }
+    });
     if anima {
         dc.PopLayer();
         dc.SetTransform(&old);
     }
+    dc.PopAxisAlignedClip();
+    *HIT_CLIP.get() = old_clip;
 }
 /// o painel: a engrenagem e o microfone na faixa da barra, no tamanho de sempre; o corpo em 660 x 400 pt ampliado 1,35x
 unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, t: f64) {
+    let st = s();
     let eh = anim::ease_out(((t - 30.0) / 170.0).clamp(0.0, 1.0) as f32);
     if eh < 1.0 {
         layer_op(dc, eh, None, None, INF);
@@ -6396,6 +6435,11 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
     let top0 = b.top + head_h() + if notch() { 4.0 } else { 6.0 };
     let d = rf(0.0, 0.0, (b.right - b.left) / PANEL_Z, (b.bottom - top0) / PANEL_Z);
     escalado(dc, PANEL_Z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
+    if ia().grande && st.mode == Mode::Open {
+        if (size_of(Mode::Open).h - st.h.t).abs() > 1.0 {
+            update();
+        }
+    }
 }
 unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mode, t: f64) {
     let st = s();
@@ -6915,11 +6959,12 @@ fn set_tab(t: usize) {
     st.tab_dir = if t > st.tab { 1.0 } else { -1.0 };
     st.tab = t;
     st.hub_music = false;
-    st.hub_scroll = 0.0;
+    st.panel_scroll = 0.0;
+    st.expanded_content_h = PANEL_H0;
     st.tab_at = anim::now();
     start_frames();
     update_timers();
-    if st.hub_style && ia().grande && st.mode == Mode::Open {
+    if ia().grande && st.mode == Mode::Open {
         update();
     }
 }
@@ -7102,14 +7147,14 @@ fn click_hit(h: Hit, p: Ponto) {
         }
         HitId::Painel if h.arg == HUB_MUSIC_ARG => {
             st.hub_music = true;
-            st.hub_scroll = 0.0;
+            st.panel_scroll = 0.0;
             st.tab_at = anim::now();
             start_frames();
             update();
         }
         HitId::Painel if h.arg == HUB_BACK_ARG => {
             st.hub_music = false;
-            st.hub_scroll = 0.0;
+            st.panel_scroll = 0.0;
             st.tab_at = anim::now();
             start_frames();
             update();
@@ -7819,16 +7864,19 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             if px_roda(wp, l) {
                 return LRESULT(0);
             }
-            if st.mode == Mode::Open && st.hub_style && st.tab == TAB_HOME {
-                let d = ((wp.0 >> 16) as u16 as i16) as i32 / 120;
-                let next = (st.hub_scroll - d as f32 * 36.0).clamp(0.0, hub_layout().max_scroll);
-                if (next - st.hub_scroll).abs() > 0.1 {
-                    st.hub_scroll = next;
-                    if !st.running {
-                        paint();
+            if st.mode == Mode::Open && ia().grande {
+                let layout = expanded_layout();
+                if layout.max_scroll > 0.0 {
+                    let d = ((wp.0 >> 16) as u16 as i16) as i32 / 120;
+                    let next = (st.panel_scroll - d as f32 * 36.0).clamp(0.0, layout.max_scroll);
+                    if (next - st.panel_scroll).abs() > 0.1 {
+                        st.panel_scroll = next;
+                        if !st.running {
+                            paint();
+                        }
                     }
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
             }
             if st.mode == Mode::Open && st.tab == TAB_IA {
                 let a = ia();
@@ -8260,9 +8308,10 @@ pub fn reload() {
         let panel_design = shell::setting("ilha_tamanho", "normal");
         st.hub_style = panel_design == "hub";
         a.grande = panel_design == "grande" || st.hub_style;
+        st.expanded_content_h = PANEL_H0;
         if !st.hub_style {
             st.hub_music = false;
-            st.hub_scroll = 0.0;
+            st.panel_scroll = 0.0;
         }
         CAPA_BUSCA.store(shell::setting("ilha_capa_busca", "1") != "0", Ordering::Relaxed);
     }

@@ -22,6 +22,7 @@ struct Px {
     // a conversa
     chat_alvo: f32,
     chat_max: f32,
+    chat_content_h: f32,
     chat_seguir: bool,
     chat_n: Option<usize>,
     rev_at: f64,
@@ -521,6 +522,7 @@ unsafe fn px_conversa(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Re
     let a = ia();
     let f = fonts();
     let p = px();
+    p.chat_content_h = PANEL_H0;
     let ac = acc();
     let now = anim::now();
     let campo_h = 32.0;
@@ -629,6 +631,8 @@ unsafe fn px_conversa(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Re
     if pensando {
         y += rot + 30.0 + gap;
     }
+    // Include the conversation header and input so the expanded panel can fit the transcript before it scrolls.
+    p.chat_content_h = (y + 132.0).max(PANEL_H0);
     let vista = area.bottom - area.top;
     let max = (y - vista).max(0.0);
     p.chat_max = max;
