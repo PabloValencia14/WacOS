@@ -22,6 +22,7 @@ struct Px {
     // a conversa
     chat_alvo: f32,
     chat_max: f32,
+    chat_content_h: f32,
     chat_seguir: bool,
     chat_n: Option<usize>,
     rev_at: f64,
@@ -526,6 +527,7 @@ unsafe fn px_conversa(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Re
     let f = fonts();
     let p = px();
     let wacos = painel_wacos_aberto();
+    p.chat_content_h = PANEL_H0;
     let ac = if wacos { acento_wacos() } else { acc() };
     let now = anim::now();
     let campo_h = 32.0;
@@ -636,6 +638,8 @@ unsafe fn px_conversa(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Re
     if pensando {
         y += rot + 30.0 + gap;
     }
+    // Include the conversation header and input so the expanded panel can fit the transcript before it scrolls.
+    p.chat_content_h = (y + 132.0).max(PANEL_H0);
     let vista = area.bottom - area.top;
     let max = (y - vista).max(0.0);
     p.chat_max = max;
@@ -2897,10 +2901,12 @@ unsafe fn px_ajustes(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Rec
     rol.0 = rol.0.clamp(0.0, rol.1);
     let off = mola_px(K_VOL + 77, rol.0);
     dc.PushAxisAlignedClip(&rf(ca.left - 4.0, ca.top, ca.right + 4.0, ca.bottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    *HIT_CLIP.get() = Some(ca);
+    let old_hit_clip = *HIT_CLIP.get();
+    let clip = xf_rect(ca);
+    *HIT_CLIP.get() = Some(old_hit_clip.map(|old| clip_hit_rect(old, clip)).unwrap_or(clip));
     let topo = ca.top - off;
     px_ajustes_corpo(dc, br, rf(ca.left, topo, ca.right, ca.bottom - off), topo);
-    *HIT_CLIP.get() = None;
+    *HIT_CLIP.get() = old_hit_clip;
     dc.PopAxisAlignedClip();
     let total = AJ_ROL.get().2;
     let max = (total - vista).max(0.0);

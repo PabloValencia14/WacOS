@@ -527,7 +527,7 @@ pub fn ilha_dinamica() -> Page {
             2 => "notificacao",
             _ => "notch",
         })));
-        // o tamanho da ilha aberta (normal, médio com painel compacto, ou grande)
+        // The large-panel design reuses the Flow branch's medium/large size selector.
         ilha.push(popup("Tamanho ao abrir", &["Normal", "Médio (painel compacto)", "Grande (painel com barra lateral)"], || match setting("ilha_tamanho", "normal").as_str() {
             "medio" => 1,
             "grande" => 2,
@@ -535,12 +535,13 @@ pub fn ilha_dinamica() -> Page {
         }, |i| {
             set_setting("ilha_tamanho", match i { 1 => "medio", 2 => "grande", _ => "normal" })
         }));
-        ilha.push(popup("Design do painel", &["Limpo (utilitários)", "Estilo Flow (burbuja)", "Assistente (com mascote e IA)"], || match setting("ilha_painel_estilo", "limpo").as_str() {
+        ilha.push(popup("Design do painel", &["Limpo (utilitários)", "Estilo Flow (burbuja)", "Assistente (com mascote e IA)", "Hub (Bento)"], || match setting("ilha_painel_estilo", "limpo").as_str() {
             "flow" => 1,
             "assistente" => 2,
+            "hub" => 3,
             _ => 0,
         }, |i| {
-            set_setting("ilha_painel_estilo", match i { 1 => "flow", 2 => "assistente", _ => "limpo" })
+            set_setting("ilha_painel_estilo", match i { 1 => "flow", 2 => "assistente", 3 => "hub", _ => "limpo" })
         }));
         ilha.push(toggle("Abrir ao passar o ponteiro", is1("ilha_passar", "1"), flag_set_rb("ilha_passar"), ""));
         // Discord (Grizzly, 04/12/2026): a ilha ficava escondida atrás da barra do monitor; desce a ilha (0 = no topo)
