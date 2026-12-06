@@ -527,9 +527,13 @@ pub fn ilha_dinamica() -> Page {
             2 => "notificacao",
             _ => "notch",
         })));
-        // o tamanho da ilha aberta (pedido de 01/12/2026): a de sempre ou o painel do assistente, como o app do vídeo
-        ilha.push(popup("Tamanho ao abrir", &["Normal", "Grande (painel com barra lateral)"], || if setting("ilha_tamanho", "normal") == "grande" { 1 } else { 0 }, |i| {
-            set_setting("ilha_tamanho", if i == 1 { "grande" } else { "normal" })
+        // The large-panel design uses existing sections in either the assistant layout or the Hub.
+        ilha.push(popup("Open panel", &["Normal", "Assistant", "Hub (Bento)"], || match setting("ilha_tamanho", "normal").as_str() {
+            "grande" => 1,
+            "hub" => 2,
+            _ => 0,
+        }, |i| {
+            set_setting("ilha_tamanho", match i { 1 => "grande", 2 => "hub", _ => "normal" })
         }));
         ilha.push(toggle("Abrir ao passar o ponteiro", is1("ilha_passar", "1"), flag_set_rb("ilha_passar"), ""));
         // Discord (Grizzly, 04/12/2026): a ilha ficava escondida atrás da barra do monitor; desce a ilha (0 = no topo)
