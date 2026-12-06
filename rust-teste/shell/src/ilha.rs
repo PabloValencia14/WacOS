@@ -295,6 +295,7 @@ struct Media {
 enum HitId {
     None,
     Tab,
+    MusicBack,
     Gear,
     Prev,
     Play,
@@ -501,6 +502,7 @@ struct S {
     press_hit: HitId,
     press_arg: i32,
     press_pt: POINT,
+    music_detail_open: bool,
     flash_at: f64,
     flash_clip: i32,
     theme: Theme,
@@ -597,6 +599,7 @@ fn s() -> &'static mut S {
         press_hit: HitId::None,
         press_arg: -1,
         press_pt: POINT::default(),
+        music_detail_open: false,
         flash_at: 0.0,
         flash_clip: -1,
         theme: Theme::Sequoia,
@@ -2990,6 +2993,15 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
     let f = fonts();
     let cy = b.top + head_h() / 2.0 + if notch() { 0.0 } else { 2.0 };
     let mut x = b.left + 12.0;
+    if !abas && st.music_detail_open {
+        let back = rf(b.left + 10.0, cy - 10.0, b.left + 102.0, cy + 10.0);
+        if hover(HitId::MusicBack, 0) {
+            chip(dc, br, back, 10.0, 1.0);
+        }
+        sym(dc, br, "chevron.left", around(back.left + 13.0, cy, 10.0, 13.0), GRAY);
+        text(dc, br, &tr_pick("Volver", "Back"), &f.small, rf(back.left + 25.0, back.top, back.right, back.bottom), GRAY);
+        add_hit(HitId::MusicBack, back, 0);
+    }
     for (i, g) in TAB_GLYPH.iter().enumerate() {
         if !abas {
             break;
@@ -3076,7 +3088,7 @@ unsafe fn draw_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
     }
     let ty = y0 + 54.0;
     // #342: apps como o KuGou nunca informam o tempo da faixa: a duração que a letra conhece entra no lugar
-    let len = if st.m.len > 1.0 { st.m.len } else { crate::letra::duracao() };
+    let len = effective_media_len();
     let tl = has && len > 1.0;
     let pos = if has { (st.m.pos + if st.m.playing && st.foto.is_none() { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len.max(0.0)) } else { 0.0 };
     let trk = rf(l + 36.0, ty - 1.5, r - 38.0, ty + 1.5);
@@ -3148,6 +3160,15 @@ unsafe fn draw_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
             add_hit(id, rr_, 0);
         }
     }
+}
+
+fn effective_media_len() -> f64 {
+    let reported = s().m.len;
+    if reported.is_finite() && reported > 1.0 {
+        return reported;
+    }
+    let lyrics = crate::letra::duracao();
+    if lyrics.is_finite() && lyrics > 1.0 { lyrics } else { 0.0 }
 }
 unsafe fn ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, rad: f32, f: f32, stroke: f32) {
     br.SetColor(&tinta(&col(1.0, 0.62, 0.04, 0.22)));
@@ -5456,6 +5477,49 @@ fn simpmusic_aumid() -> Option<&'static str> {
     })
     .as_deref()
 }
+/// A focused landing card for the expanded music view; the rest of the general assistant home remains separate.
+unsafe fn draw_musica_inicio(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
+    let st = s();
+    let f = fonts();
+    let (l, r, top, bottom) = (ca.left + 12.0, ca.right - 12.0, ca.top + 10.0, ca.bottom - 10.0);
+    let has = st.m.has;
+    let tc = cor_da_capa_suave();
+    text(dc, br, &tr_pick("Música", "Music"), &fonte_painel(20.0, DWRITE_FONT_WEIGHT_BOLD), rf(l, top, r, top + 30.0), WHITE);
+    let card = rf(l, top + 40.0, r, bottom);
+    add_hit(HitId::Painel, card, 7);
+    br.SetColor(&tinta(&if has { col(tc.r * 0.14 + 0.035, tc.g * 0.14 + 0.03, tc.b * 0.14 + 0.03, 1.0) } else { col(1.0, 1.0, 1.0, 0.055) }));
+    dc.FillRoundedRectangle(&comum::rr(card, 18.0, 18.0), br);
+    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.10)));
+    dc.DrawRoundedRectangle(&comum::rr(rf(card.left + 0.5, card.top + 0.5, card.right - 0.5, card.bottom - 0.5), 18.0, 18.0), br, 0.8, None);
+
+    let size = (card.bottom - card.top - 36.0).clamp(72.0, 150.0).min((card.right - card.left) * 0.28);
+    let art = rf(card.left + 18.0, card.top + 18.0, card.left + 18.0 + size, card.top + 18.0 + size);
+    if has {
+        mancha(dc, pt((art.left + art.right) / 2.0, art.bottom - 2.0), size * 0.52, size * 0.2, col(tc.r, tc.g, tc.b, 0.45));
+    }
+    draw_art(dc, br, art, 14.0);
+    let x = art.right + 20.0;
+    let text_right = card.right - 54.0;
+    let title = if has { st.m.title.clone() } else { tr("Nada tocando") };
+    text(dc, br, &title, &fonte_painel(22.0, DWRITE_FONT_WEIGHT_EXTRA_BOLD), rf(x, art.top + 5.0, text_right, art.top + 38.0), if has { WHITE } else { GRAY });
+    if has {
+        text(dc, br, &st.m.artist.clone(), &f.sub, rf(x, art.top + 40.0, text_right, art.top + 62.0), clarear(tc, 0.72));
+        let len = effective_media_len();
+        if len > 1.0 {
+            let pos = (st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len);
+            let progress = rf(x, art.top + 73.0, text_right, art.top + 77.0);
+            draw_progress(dc, br, progress, (pos / len) as f32);
+        }
+    } else if simpmusic_aumid().is_some() {
+        text(dc, br, &tr_pick("SimpMusic está disponible", "SimpMusic is available"), &f.sub, rf(x, art.top + 40.0, text_right, art.top + 62.0), GRAY);
+    } else {
+        text(dc, br, &tr_pick("Abre una aplicación de música", "Open a music app"), &f.sub, rf(x, art.top + 40.0, text_right, art.top + 62.0), GRAY);
+    }
+    let arrow = around(card.right - 28.0, (card.top + card.bottom) / 2.0, 16.0, 20.0);
+    sym(dc, br, "chevron.right", arrow, if hover(HitId::Painel, 7) { WHITE } else { GRAY });
+    let label = tr_pick("Abrir reproductor", "Open player");
+    text(dc, br, &label, &f.small, rf(x, card.bottom - 30.0, text_right, card.bottom - 10.0), clarear(tc, 0.7));
+}
 unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
     let st = s();
     let f = fonts();
@@ -5498,7 +5562,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         add_hit(HitId::Art, btn, 1);
     }
     // a linha do tempo com a bolinha brilhante
-    let len = if st.m.len > 1.0 { st.m.len } else { crate::letra::duracao() };
+    let len = effective_media_len();
     let tl = has && len > 1.0;
     let pos = if has { (st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len.max(0.0)) } else { 0.0 };
     let ty = tp + if compact_h { 78.0 } else { 106.0 };
@@ -5695,6 +5759,7 @@ fn ir_secao(i: usize) {
         start_frames();
         update_timers();
     }
+    s().music_detail_open = i == 7;
 }
 /// desenha `f` com escala k a partir do canto (x, y); os cliques vão junto
 unsafe fn escalado(dc: &ID2D1DeviceContext, k: f32, x: f32, y: f32, f: impl FnOnce()) {
@@ -6276,7 +6341,13 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
         escalado(dc, k, ca.left + (cw - OPEN_W * k) / 2.0, ca.top, || fun(dc, br, rf(0.0, -head_h(), OPEN_W, altura), 0.0));
     };
     match st.tab {
-        TAB_HOME => draw_musica_grande(dc, br, ca),
+        TAB_HOME => {
+            if st.music_detail_open {
+                draw_musica_grande(dc, br, ca);
+            } else {
+                draw_musica_inicio(dc, br, ca);
+            }
+        }
         TAB_TIMER => px_timer(dc, br, ca),
         TAB_CLIP => px_copiados(dc, br, ca),
         TAB_SHELF => aba(draw_shelf, BODY_H),
@@ -6850,9 +6921,32 @@ fn set_tab(t: usize) {
     }
     st.tab_dir = if t > st.tab { 1.0 } else { -1.0 };
     st.tab = t;
+    st.music_detail_open = false;
     st.tab_at = anim::now();
     start_frames();
     update_timers();
+}
+fn open_music_detail() {
+    if s().tab != TAB_HOME {
+        set_tab(TAB_HOME);
+    }
+    let st = s();
+    st.music_detail_open = true;
+    st.tab_at = anim::now();
+    start_frames();
+    update_timers();
+    update();
+}
+fn close_music_detail() {
+    let st = s();
+    if !st.music_detail_open {
+        return;
+    }
+    st.music_detail_open = false;
+    st.tab_at = anim::now();
+    start_frames();
+    update_timers();
+    update();
 }
 fn click_hit(h: Hit, p: Ponto) {
     let st = s();
@@ -6873,6 +6967,7 @@ fn click_hit(h: Hit, p: Ponto) {
         HitId::ChatOuvir => px_ouvir(h.arg),
         HitId::TemaIlha => px_tema_escolhe(h.arg),
         HitId::Tab => set_tab(h.arg as usize),
+        HitId::MusicBack => close_music_detail(),
         HitId::Gear => {
             // no painel, a engrenagem abre os Ajustes da Ilha dentro dele; fora, os Ajustes do Sistema
             if ia().grande && st.mode == Mode::Open {
@@ -6900,7 +6995,7 @@ fn click_hit(h: Hit, p: Ponto) {
         }
         HitId::Seek => {
             let f = ((p.x - h.r.left) / (h.r.right - h.r.left)).clamp(0.0, 1.0) as f64;
-            st.m.pos = f * st.m.len;
+            st.m.pos = f * effective_media_len();
             st.m.at = anim::now();
             media_cmd(5, st.m.pos);
         }
@@ -7035,7 +7130,9 @@ fn click_hit(h: Hit, p: Ponto) {
             st.open_on = true;
             update();
         }
-        HitId::Painel => ir_secao(h.arg.max(0) as usize),
+        HitId::Painel => {
+            if h.arg == 7 { open_music_detail(); } else { ir_secao(h.arg.max(0) as usize); }
+        }
         HitId::MCor => {
             if let Some(&n) = MASC_COR.get(h.arg.max(0) as usize) {
                 ia().m_cor = h.arg as usize;
@@ -7719,6 +7816,19 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 if !st.running {
                     paint();
                 }
+                return LRESULT(0);
+            }
+            let vk = wp.0 as u32;
+            if vk == VK_ESCAPE.0 as u32 && st.mode == Mode::Open && ia().grande {
+                if st.tab == TAB_HOME && st.music_detail_open {
+                    close_music_detail();
+                } else {
+                    close();
+                }
+                return LRESULT(0);
+            }
+            if vk == VK_RETURN.0 as u32 && st.mode == Mode::Open && st.tab == TAB_HOME && ia().grande && !st.music_detail_open {
+                open_music_detail();
                 return LRESULT(0);
             }
         }
