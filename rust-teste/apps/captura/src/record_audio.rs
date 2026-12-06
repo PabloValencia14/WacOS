@@ -85,10 +85,11 @@ impl AudioRecording {
     }
 
     /// Stops and joins all worker threads, returning closed WAV files ready for FFmpeg.
-    pub fn stop(self) -> Result<Vec<PathBuf>, String> {
-        let mut paths = Vec::with_capacity(self.sources.len());
+    pub fn stop(&mut self) -> Result<Vec<PathBuf>, String> {
+        let sources = std::mem::take(&mut self.sources);
+        let mut paths = Vec::with_capacity(sources.len());
         let mut errors = Vec::new();
-        for source in self.sources {
+        for source in sources {
             source.stop.store(true, Ordering::Release);
             match source.worker.join() {
                 Ok(Ok(path)) => paths.push(path),
@@ -103,6 +104,17 @@ impl AudioRecording {
     pub fn set_paused(&self, paused: bool) {
         for source in &self.sources {
             source.paused.store(paused, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for AudioRecording {
+    fn drop(&mut self) {
+        for source in &self.sources {
+            source.stop.store(true, Ordering::Release);
+        }
+        for source in self.sources.drain(..) {
+            let _ = source.worker.join();
         }
     }
 }
