@@ -3255,7 +3255,7 @@ fn click(p: Ponto) {
         HitId::Dark => set_tema_escuro(!ui::dark()),
         HitId::Shot => {
             close();
-            crate::principal::screenshot(5, false);
+            crate::principal::screenshot_action(5, false);
             return;
         }
         _ => {}

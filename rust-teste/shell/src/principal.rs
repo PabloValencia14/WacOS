@@ -47,9 +47,25 @@ const WM_APP_SWITCH_END: u32 = WM_APP + 38;
 const WM_APP_LOCK: u32 = WM_APP + 39;
 const WM_APP_WINKEY: u32 = WM_APP + 40;
 const WM_APP_CAPTURA: u32 = WM_APP + 41;
-const TIMER_NATIVE_SNIP: usize = 0x534E;
+const WM_APP_CAPTURE_ACTION: u32 = WM_APP + 46;
+const WM_APP_CANCEL_CAPTURE: u32 = WM_APP + 47;
+const TIMER_NATIVE_SNIP: u32 = 0x534E;
+static NEXT_NATIVE_SNIP_TIMER: AtomicU32 = AtomicU32::new(TIMER_NATIVE_SNIP);
+static NATIVE_SNIP_TIMER: AtomicU32 = AtomicU32::new(0);
+static NATIVE_SNIP_CANCEL_REQUEST: AtomicU32 = AtomicU32::new(0);
+static NATIVE_SNIP_RECOVERED: AtomicU32 = AtomicU32::new(0);
+static NATIVE_SNIP_TIMER_EPOCH: AtomicU32 = AtomicU32::new(0);
+static NATIVE_SNIP_RECOVERED_EPOCH: AtomicU32 = AtomicU32::new(0);
+static NATIVE_SNIP_ACTION_EPOCH: AtomicU32 = AtomicU32::new(0);
 static NATIVE_SNIP: AtomicIsize = AtomicIsize::new(0);
 static NATIVE_SNIP_AT: AtomicU32 = AtomicU32::new(0);
+static NATIVE_SNIP_SUPPRESSED: AtomicIsize = AtomicIsize::new(0);
+#[derive(Clone, Copy, Default)]
+struct PendingCaptureMessages {
+    recovery: Option<(u32, u32)>,
+    cancel: Option<(u32, u32)>,
+}
+static PENDING_CAPTURE_MESSAGES: Mutex<PendingCaptureMessages> = Mutex::new(PendingCaptureMessages { recovery: None, cancel: None });
 const WM_APP_VOLUME: u32 = WM_APP + 42;
 const WM_APP_MACKEY: u32 = WM_APP + 43;
 const WM_APP_EXPOSE: u32 = WM_APP + 44;
@@ -233,23 +249,38 @@ fn post(m: u32, w: usize, l: isize) {
         let _ = PostMessageW(msg(), m, WPARAM(w), LPARAM(l));
     }
 }
+fn begin_capture_action() -> u32 {
+    let previous = NATIVE_SNIP_ACTION_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+        Some(if epoch == u32::MAX { 1 } else { epoch + 1 })
+    }).unwrap_or(0);
+    NATIVE_SNIP_SUPPRESSED.store(0, Ordering::Release);
+    if previous == u32::MAX { 1 } else { previous + 1 }
+}
+fn post_capture_action(kind: u32, flags: u32) {
+    let epoch = begin_capture_action();
+    let payload = (kind & 0xFFFF) | ((flags & 0xFFFF) << 16);
+    post(WM_APP_CAPTURE_ACTION, epoch as usize, payload as isize);
+}
+fn native_snip_token_for_epoch(epoch: u32) -> u32 {
+    let timer = NATIVE_SNIP_TIMER.load(Ordering::Acquire);
+    if timer != 0 && NATIVE_SNIP_TIMER_EPOCH.load(Ordering::Acquire) == epoch {
+        return timer;
+    }
+    let recovered = NATIVE_SNIP_RECOVERED.load(Ordering::Acquire);
+    if recovered != 0 && NATIVE_SNIP_RECOVERED_EPOCH.load(Ordering::Acquire) == epoch {
+        return recovered;
+    }
+    0
+}
+fn post_capture_cancel(epoch: u32, token: u32) {
+    post(WM_APP_CANCEL_CAPTURE, epoch as usize, token as isize);
+}
 fn inject(vk: u32, up: bool) {
     let mut i = INPUT { r#type: INPUT_KEYBOARD, ..Default::default() };
     let ext = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
     i.Anonymous.ki = KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), dwFlags: KEYBD_EVENT_FLAGS((if up { KEYEVENTF_KEYUP.0 } else { 0 }) | if ext { KEYEVENTF_EXTENDEDKEY.0 } else { 0 }), dwExtraInfo: KEY_MARK, ..Default::default() };
     unsafe { SendInput(&[i], std::mem::size_of::<INPUT>() as i32) };
 }
-pub(crate) fn windows_recording_overlay() {
-    let win = VK_LWIN.0 as u32;
-    let shift = VK_LSHIFT.0 as u32;
-    for key in [win, shift, u32::from(b'R')] {
-        inject(key, false);
-    }
-    for key in [u32::from(b'R'), shift, win] {
-        inject(key, true);
-    }
-}
-
 fn down_now(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(vk.0 as i32) < 0 }
 }
@@ -368,13 +399,21 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     51..=53 => vk - u32::from(b'0'),
                     _ => 5,
                 };
-                post(WM_APP_CAPTURA, kind as usize, ctrl as isize);
+                post_capture_action(kind, ctrl as u32);
             }
             return LRESULT(1);
         }
-        if down && vk == VK_ESCAPE.0 as u32 && !shift && !ctrl && !alt && ilha::capture_toolbar_active() {
-            post(WM_APP_CAPTURA, 9, 0);
-            return LRESULT(1);
+        if down && vk == VK_ESCAPE.0 as u32 && !shift && !ctrl && !alt {
+            let action_epoch = NATIVE_SNIP_ACTION_EPOCH.load(Ordering::Acquire);
+            let token = native_snip_token_for_epoch(action_epoch);
+            if ilha::capture_toolbar_active() {
+                post_capture_cancel(action_epoch, token);
+                return LRESULT(1);
+            }
+            if token != 0 {
+                post_capture_cancel(action_epoch, token);
+                return next();
+            }
         }
         if !ALT_TAB_SEMPRE.load(Ordering::Relaxed) {
             return next();
@@ -641,9 +680,17 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         st.cap_key = 0; // fim do atalho da Captura de Tela: a tecla solta também é nossa
         return LRESULT(1);
     }
-    if down && is(VK_ESCAPE) && !shift && !ctrl && !alt && ilha::capture_toolbar_active() {
-        post(WM_APP_CAPTURA, 9, 0);
-        return LRESULT(1);
+    if down && is(VK_ESCAPE) && !shift && !ctrl && !alt {
+        let action_epoch = NATIVE_SNIP_ACTION_EPOCH.load(Ordering::Acquire);
+        let token = native_snip_token_for_epoch(action_epoch);
+        if ilha::capture_toolbar_active() {
+            post_capture_cancel(action_epoch, token);
+            return LRESULT(1);
+        }
+        if token != 0 {
+            post_capture_cancel(action_epoch, token);
+            return next();
+        }
     }
     let print_screen = is(VK_SNAPSHOT) && !st.win_down && !shift && !ctrl;
     if down && !alt && CAPTURA_EXE.load(Ordering::Relaxed) &&
@@ -654,8 +701,13 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             st.cap_key = vk;
             inject(0xE8, false);
             inject(0xE8, true);
-            let kind = match vk { 83 if ctrl => 4, 51..=53 => vk - u32::from(b'0'), _ => 5 };
-            post(WM_APP_CAPTURA, kind as usize, ctrl as isize);
+            let kind = match vk {
+                82 => 21,
+                83 if ctrl => 4,
+                51..=53 => vk - u32::from(b'0'),
+                _ => 5,
+            };
+            post_capture_action(kind, ctrl as u32);
         }
         return LRESULT(1);
     }
@@ -704,7 +756,7 @@ fn dispara_acao(a: u8) {
             8 => post(WM_APP_SETTINGS, 0, 0),
             9 => post(WM_APP_WINKEY, 'E' as usize, 0),
             10 => post(WM_APP_WINKEY, 'D' as usize, 0),
-            11 => post(WM_APP_CAPTURA, 5, 0),
+            11 => post_capture_action(5, 0),
             12 => post(WM_APP_MONITOR, 0, 0),
             13 => post(WM_APP_LOCK, 0, 0),
             _ => {}
@@ -1272,24 +1324,142 @@ fn ensure_screenshot() {
         }
     });
 }
+fn capture_message_window() -> Option<HWND> {
+    unsafe {
+        FindWindowW(w!("SequoiaCapturaMsg"), None).ok().filter(|target| !target.is_invalid() && IsWindow(*target).as_bool())
+    }
+}
+fn flush_capture_messages() {
+    let epoch = NATIVE_SNIP_ACTION_EPOCH.load(Ordering::Acquire);
+    let pending = {
+        let mut messages = PENDING_CAPTURE_MESSAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if messages.recovery.is_some_and(|pair| pair.0 != epoch) { messages.recovery = None; }
+        if messages.cancel.is_some_and(|pair| pair.0 != epoch) { messages.cancel = None; }
+        if messages.cancel.is_some() && messages.cancel == messages.recovery { messages.recovery = None; }
+        *messages
+    };
+    if pending.recovery.is_none() && pending.cancel.is_none() { return; }
+    if epoch != NATIVE_SNIP_ACTION_EPOCH.load(Ordering::Acquire) { return; }
+    let Some(target) = capture_message_window() else {
+        if pending.recovery.is_some() { ensure_screenshot(); }
+        return;
+    };
+    unsafe {
+        let epoch_msg = reg_msg("SequoiaCapturaEpoca");
+        let recovery_msg = reg_msg("SequoiaCapturaRecuperacao");
+        let cancel_msg = reg_msg("SequoiaCapturaCancelarRecuperacao");
+        if epoch != 0 && epoch_msg != 0 {
+            let _ = PostMessageW(target, epoch_msg, WPARAM(epoch as usize), LPARAM(0));
+        }
+        if let Some((request_epoch, token)) = pending.cancel {
+            if cancel_msg != 0 && PostMessageW(target, cancel_msg, WPARAM(request_epoch as usize), LPARAM(token as isize)).is_ok() {
+                let mut messages = PENDING_CAPTURE_MESSAGES.lock().unwrap_or_else(|e| e.into_inner());
+                if messages.cancel == Some((request_epoch, token)) { messages.cancel = None; }
+            }
+        }
+        if let Some((request_epoch, token)) = pending.recovery {
+            if recovery_msg != 0 && PostMessageW(target, recovery_msg, WPARAM(request_epoch as usize), LPARAM(token as isize)).is_ok() {
+                let mut messages = PENDING_CAPTURE_MESSAGES.lock().unwrap_or_else(|e| e.into_inner());
+                if messages.recovery == Some((request_epoch, token)) { messages.recovery = None; }
+            }
+        }
+    }
+}
+fn publish_capture_epoch(epoch: u32) {
+    if epoch == 0 || epoch != NATIVE_SNIP_ACTION_EPOCH.load(Ordering::Acquire) { return; }
+    {
+        let mut messages = PENDING_CAPTURE_MESSAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if messages.recovery.is_some_and(|pair| pair.0 != epoch) { messages.recovery = None; }
+        if messages.cancel.is_some_and(|pair| pair.0 != epoch) { messages.cancel = None; }
+    }
+    if let Some(target) = capture_message_window() {
+        let epoch_msg = reg_msg("SequoiaCapturaEpoca");
+        if epoch_msg != 0 {
+            unsafe { let _ = PostMessageW(target, epoch_msg, WPARAM(epoch as usize), LPARAM(0)); }
+        }
+    }
+    flush_capture_messages();
+}
+pub(crate) fn capture_recovery_current(epoch: u32, token: u32) -> bool {
+    epoch != 0 && token != 0
+        && NATIVE_SNIP_ACTION_EPOCH.load(Ordering::Acquire) == epoch
+        && NATIVE_SNIP_RECOVERED.load(Ordering::Acquire) == token
+        && NATIVE_SNIP_RECOVERED_EPOCH.load(Ordering::Acquire) == epoch
+}
+pub(crate) fn capture_request_recovery(epoch: u32, token: u32) {
+    if !capture_recovery_current(epoch, token) { return; }
+    {
+        let mut messages = PENDING_CAPTURE_MESSAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if messages.cancel == Some((epoch, token)) { return; }
+        messages.recovery = Some((epoch, token));
+    }
+    flush_capture_messages();
+}
+pub(crate) fn cancel_capture_recovery(epoch: u32, token: u32) {
+    if epoch == 0 || token == 0 { return; }
+    {
+        let mut messages = PENDING_CAPTURE_MESSAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if messages.recovery == Some((epoch, token)) { messages.recovery = None; }
+        messages.cancel = Some((epoch, token));
+    }
+    flush_capture_messages();
+}
+fn retire_stale_native_snip(h: HWND, epoch: u32) {
+    let timer_id = NATIVE_SNIP_TIMER.load(Ordering::Acquire);
+    if timer_id != 0 && NATIVE_SNIP_TIMER_EPOCH.load(Ordering::Acquire) != epoch
+        && NATIVE_SNIP_TIMER.compare_exchange(timer_id, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    {
+        let _ = unsafe { KillTimer(h, timer_id as usize) };
+        NATIVE_SNIP_TIMER_EPOCH.store(0, Ordering::Release);
+        NATIVE_SNIP.store(0, Ordering::Release);
+        NATIVE_SNIP_AT.store(0, Ordering::Release);
+    }
+    let recovered = NATIVE_SNIP_RECOVERED.load(Ordering::Acquire);
+    if recovered != 0 && NATIVE_SNIP_RECOVERED_EPOCH.load(Ordering::Acquire) != epoch
+        && NATIVE_SNIP_RECOVERED.compare_exchange(recovered, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    {
+        NATIVE_SNIP_RECOVERED_EPOCH.store(0, Ordering::Release);
+    }
+    NATIVE_SNIP_CANCEL_REQUEST.store(0, Ordering::Release);
+}
 /// 3 tela inteira, 4 região/janela, 5 barra de ferramentas; clip = Ctrl seguro
 pub(crate) fn screenshot(kind: i32, clip: bool) {
-    if kind == 5 && ilha::capture_toolbar(clip) {
+    if matches!(kind, 5 | 21) && ilha::capture_toolbar(clip, kind == 21) {
         return;
     }
+    capture_request(if kind == 21 { 13 } else { kind }, clip as isize);
+}
+
+pub(crate) fn screenshot_action(kind: i32, clip: bool) {
+    begin_capture_action();
+    screenshot(kind, clip);
+}
+
+pub(crate) fn capture_request(kind: i32, flags: isize) {
+    let epoch = NATIVE_SNIP_ACTION_EPOCH.load(Ordering::Acquire);
+    retire_stale_native_snip(msg(), epoch);
+    publish_capture_epoch(epoch);
     unsafe {
         let m = RegisterWindowMessageW(w!("SequoiaCaptura"));
         if let Ok(w_) = FindWindowW(w!("SequoiaCapturaMsg"), None) {
             let mut pid = 0;
             GetWindowThreadProcessId(w_, Some(&mut pid));
             let _ = AllowSetForegroundWindow(pid);
-            let _ = PostMessageW(w_, m, WPARAM(kind as usize), LPARAM(clip as isize));
+            let _ = PostMessageW(w_, m, WPARAM(kind as usize), LPARAM(flags));
             return;
         }
     }
-    let args = format!("/{kind}{}", if clip { " /c" } else { "" });
+    let args = format!("/{kind}{}{}{}",
+        if flags & 1 != 0 { " /c" } else { "" },
+        if flags & 2 != 0 { " /mic" } else { "" },
+        if flags & 4 != 0 { " /system-audio" } else { "" });
     shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), nomes::EXE_SCREENSHOT), &args, "", SW_SHOWNORMAL);
     log!("Captura de Tela aberta agora ({args})");
+}
+
+pub(crate) fn capture_request_action(kind: i32, flags: isize) {
+    begin_capture_action();
+    capture_request(kind, flags);
 }
 /// o Finder reserva: um Finder já inicializado e escondido (abrir uma pasta aparece na hora)
 fn ensure_reserve() {
@@ -1464,16 +1634,59 @@ unsafe fn redirect_native_snip(h: HWND) -> bool {
         return false;
     }
     let window = h.0 as isize;
-    if NATIVE_SNIP.load(Ordering::Relaxed) != window && PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() {
-        NATIVE_SNIP.store(window, Ordering::Relaxed);
-        NATIVE_SNIP_AT.store(GetTickCount(), Ordering::Relaxed);
-        SetTimer(msg(), TIMER_NATIVE_SNIP, 80, None);
-        log!("Captura de Tela: substituindo sobreposição do Windows");
+    let suppressed = NATIVE_SNIP_SUPPRESSED.load(Ordering::Relaxed);
+    if suppressed != 0 {
+        if IsWindowVisible(HWND(suppressed as *mut _)).as_bool() {
+            return false;
+        }
+        let _ = NATIVE_SNIP_SUPPRESSED.compare_exchange(suppressed, 0, Ordering::Relaxed, Ordering::Relaxed);
     }
-    NATIVE_SNIP.load(Ordering::Relaxed) == window
+    let active = NATIVE_SNIP.load(Ordering::Relaxed);
+    if active == window {
+        return true;
+    }
+    if active != 0 {
+        return false;
+    }
+    let message_window = msg();
+    if message_window.is_invalid() || !IsWindow(message_window).as_bool() {
+        return false;
+    }
+    let timer_id = NEXT_NATIVE_SNIP_TIMER.fetch_update(
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |id| Some(if id == u32::MAX { TIMER_NATIVE_SNIP } else { id + 1 }),
+    ).unwrap_or(TIMER_NATIVE_SNIP) as usize;
+    if SetTimer(message_window, timer_id, 80, None) == 0 {
+        return false;
+    }
+    let timer_id = timer_id as u32;
+    let epoch = begin_capture_action();
+    NATIVE_SNIP_CANCEL_REQUEST.store(0, Ordering::Relaxed);
+    NATIVE_SNIP_RECOVERED.store(0, Ordering::Relaxed);
+    NATIVE_SNIP_RECOVERED_EPOCH.store(0, Ordering::Relaxed);
+    NATIVE_SNIP_TIMER_EPOCH.store(epoch, Ordering::Release);
+    NATIVE_SNIP_TIMER.store(timer_id, Ordering::Release);
+    NATIVE_SNIP.store(window, Ordering::Relaxed);
+    NATIVE_SNIP_AT.store(GetTickCount(), Ordering::Relaxed);
+    publish_capture_epoch(epoch);
+    if PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
+        let _ = KillTimer(message_window, timer_id as usize);
+        let _ = NATIVE_SNIP_TIMER.compare_exchange(timer_id, 0, Ordering::Relaxed, Ordering::Relaxed);
+        NATIVE_SNIP_TIMER_EPOCH.store(0, Ordering::Relaxed);
+        let _ = NATIVE_SNIP.compare_exchange(window, 0, Ordering::Relaxed, Ordering::Relaxed);
+        NATIVE_SNIP_AT.store(0, Ordering::Relaxed);
+        return false;
+    }
+    log!("Captura de Tela: substituindo sobreposição do Windows");
+    true
 }
 
 unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
+    let suppressed = NATIVE_SNIP_SUPPRESSED.load(Ordering::Relaxed);
+    if suppressed != 0 && !IsWindowVisible(HWND(suppressed as *mut _)).as_bool() {
+        let _ = NATIVE_SNIP_SUPPRESSED.compare_exchange(suppressed, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
     // maximizada por cima da barra/do Dock (issue #24)
     if ev == EVENT_OBJECT_LOCATIONCHANGE && obj == OBJID_WINDOW.0 && !h.0.is_null() && GetAncestor(h, GA_ROOT) == h {
         limites::maximizada(h);
@@ -1933,14 +2146,52 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         return LRESULT(0);
     }
     match m {
-        WM_TIMER if w_.0 == TIMER_NATIVE_SNIP => {
-            let native = HWND(NATIVE_SNIP.load(Ordering::Relaxed) as *mut _);
+        WM_TIMER if NATIVE_SNIP_TIMER.load(Ordering::Relaxed) != 0 && w_.0 == NATIVE_SNIP_TIMER.load(Ordering::Relaxed) as usize => {
+            let timer_id = w_.0 as u32;
+            let epoch = NATIVE_SNIP_TIMER_EPOCH.load(Ordering::Acquire);
+            let native_handle = NATIVE_SNIP.load(Ordering::Relaxed);
+            if native_handle == 0 {
+                let _ = KillTimer(h, timer_id as usize);
+                if NATIVE_SNIP_TIMER.compare_exchange(timer_id, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    NATIVE_SNIP_TIMER_EPOCH.store(0, Ordering::Release);
+                }
+                return LRESULT(0);
+            }
+            if epoch == 0 || epoch != NATIVE_SNIP_ACTION_EPOCH.load(Ordering::Acquire) {
+                let _ = KillTimer(h, timer_id as usize);
+                if NATIVE_SNIP_TIMER.compare_exchange(timer_id, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                    NATIVE_SNIP_TIMER_EPOCH.store(0, Ordering::Release);
+                    let _ = NATIVE_SNIP.compare_exchange(native_handle, 0, Ordering::Relaxed, Ordering::Relaxed);
+                    NATIVE_SNIP_AT.store(0, Ordering::Release);
+                }
+                return LRESULT(0);
+            }
+            let native = HWND(native_handle as *mut _);
             let gone = !IsWindowVisible(native).as_bool();
-            if gone || GetTickCount().wrapping_sub(NATIVE_SNIP_AT.load(Ordering::Relaxed)) > 1500 {
-                let _ = KillTimer(h, TIMER_NATIVE_SNIP);
-                NATIVE_SNIP.store(0, Ordering::Relaxed);
-                if gone && !ilha::capture_toolbar_active() {
-                    ilha::recover_capture_toolbar();
+            let expired = GetTickCount().wrapping_sub(NATIVE_SNIP_AT.load(Ordering::Relaxed)) > 1500;
+            if gone || expired {
+                let recover = gone && !ilha::capture_toolbar_active()
+                    && NATIVE_SNIP_CANCEL_REQUEST.load(Ordering::Acquire) != timer_id;
+                if recover {
+                    NATIVE_SNIP_RECOVERED_EPOCH.store(epoch, Ordering::Release);
+                    NATIVE_SNIP_RECOVERED.store(timer_id, Ordering::Release);
+                }
+                if NATIVE_SNIP_TIMER.compare_exchange(timer_id, 0, Ordering::Release, Ordering::Relaxed).is_err() {
+                    return LRESULT(0);
+                }
+                NATIVE_SNIP_TIMER_EPOCH.store(0, Ordering::Release);
+                if NATIVE_SNIP.compare_exchange(native_handle, 0, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+                    return LRESULT(0);
+                }
+                let _ = KillTimer(h, timer_id as usize);
+                if expired && !gone {
+                    NATIVE_SNIP_SUPPRESSED.store(native_handle, Ordering::Relaxed);
+                }
+                if recover && NATIVE_SNIP_CANCEL_REQUEST.load(Ordering::Acquire) != timer_id {
+                    ilha::recover_capture_toolbar(epoch, timer_id);
+                } else if recover {
+                    let _ = NATIVE_SNIP_RECOVERED.compare_exchange(timer_id, 0, Ordering::Relaxed, Ordering::Relaxed);
+                    NATIVE_SNIP_RECOVERED_EPOCH.store(0, Ordering::Release);
                 }
             }
             return LRESULT(0);
@@ -1977,7 +2228,10 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                     }
                     ensure_screenshot();
                 }
-                2 => tray::keepalive(),
+                2 => {
+                    tray::keepalive();
+                    flush_capture_messages();
+                }
                 _ => {}
             }
             return LRESULT(0);
@@ -2125,10 +2379,62 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             mesa::win_key(w_.0 as u16);
             return LRESULT(0);
         }
-        WM_APP_CAPTURA => {
-            if w_.0 == 9 {
+        WM_APP_CAPTURE_ACTION => {
+            let epoch = w_.0 as u32;
+            if epoch == 0 || epoch != NATIVE_SNIP_ACTION_EPOCH.load(Ordering::Acquire) {
+                return LRESULT(0);
+            }
+            retire_stale_native_snip(h, epoch);
+            publish_capture_epoch(epoch);
+            if epoch != NATIVE_SNIP_ACTION_EPOCH.load(Ordering::Acquire) {
+                return LRESULT(0);
+            }
+            let payload = l.0 as u32;
+            screenshot((payload & 0xFFFF) as i32, (payload >> 16) & 1 != 0);
+            return LRESULT(0);
+        }
+        WM_APP_CANCEL_CAPTURE => {
+            let epoch = w_.0 as u32;
+            let token = l.0 as u32;
+            if epoch != NATIVE_SNIP_ACTION_EPOCH.load(Ordering::Acquire) {
+                return LRESULT(0);
+            }
+            if token == 0 {
+                if ilha::capture_toolbar_active() { ilha::close_capture_toolbar(); }
+                return LRESULT(0);
+            }
+            if NATIVE_SNIP_TIMER.load(Ordering::Acquire) == token
+                && NATIVE_SNIP_TIMER_EPOCH.load(Ordering::Acquire) == epoch
+                && NATIVE_SNIP_TIMER.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            {
+                NATIVE_SNIP_CANCEL_REQUEST.store(token, Ordering::Release);
+                NATIVE_SNIP_TIMER_EPOCH.store(0, Ordering::Release);
+                let active = NATIVE_SNIP.swap(0, Ordering::AcqRel);
+                if active != 0 && IsWindowVisible(HWND(active as *mut _)).as_bool() {
+                    NATIVE_SNIP_SUPPRESSED.store(active, Ordering::Release);
+                }
+                NATIVE_SNIP_AT.store(0, Ordering::Release);
+                let _ = KillTimer(h, token as usize);
                 ilha::close_capture_toolbar();
-            } else {
+                cancel_capture_recovery(epoch, token);
+            } else if NATIVE_SNIP_RECOVERED.load(Ordering::Acquire) == token
+                && NATIVE_SNIP_RECOVERED_EPOCH.load(Ordering::Acquire) == epoch
+                && NATIVE_SNIP_RECOVERED.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            {
+                NATIVE_SNIP_RECOVERED_EPOCH.store(0, Ordering::Release);
+                NATIVE_SNIP_CANCEL_REQUEST.store(token, Ordering::Release);
+                ilha::close_capture_toolbar();
+                cancel_capture_recovery(epoch, token);
+            } else if ilha::capture_toolbar_active() {
+                ilha::close_capture_toolbar();
+            }
+            return LRESULT(0);
+        }
+        WM_APP_CAPTURA => {
+            if w_.0 != 9 {
+                let epoch = begin_capture_action();
+                retire_stale_native_snip(h, epoch);
+                publish_capture_epoch(epoch);
                 screenshot(w_.0 as i32, l.0 != 0);
             }
             return LRESULT(0);
