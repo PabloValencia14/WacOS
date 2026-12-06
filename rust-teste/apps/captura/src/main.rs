@@ -1747,7 +1747,7 @@ fn start_recording(rect: RECT) -> bool {
         .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "gdigrab", "-framerate", "30", "-draw_mouse", "1", "-offset_x", &offset_x.to_string(), "-offset_y", &offset_y.to_string(), "-video_size", &size, "-i", &input, "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &video_path])
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let Ok(mut child) = child else { notify_record(5, 0); return false; };
-    let audio = match record_audio::AudioRecording::start(a().rec_mic, a().rec_system, &audio_dir) {
+    let mut audio = match record_audio::AudioRecording::start(a().rec_mic, a().rec_system, &audio_dir) {
         Ok(audio) => audio,
         Err(_) => {
             let _ = child.kill();
@@ -1777,46 +1777,62 @@ fn chrono_stamp() -> String {
     now.to_string()
 }
 fn finish_recording(save: bool) {
-    let Some(mut rec) = a().recording.take() else { return; };
-    let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+    if !save {
+        discard_recording(4);
+        return;
+    }
+    let Some(rec) = a().recording.as_mut() else { return; };
     if rec.paused {
         let _ = resume_child(&rec.child);
         rec.audio.set_paused(false);
     }
-    if save {
-        if let Some(mut stdin) = rec.child.stdin.take() { use std::io::Write; let _ = stdin.write_all(b"q\n"); }
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            if rec.child.try_wait().ok().flatten().is_some() { break; }
-            if Instant::now() >= deadline { let _ = rec.child.kill(); break; }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let status = rec.child.wait().ok();
-        let video_ok = status.map(|s| s.success()).unwrap_or(false)
-            && std::path::Path::new(&rec.video_path).metadata().map(|m| m.len() > 1024).unwrap_or(false);
-        let audio_paths = rec.audio.stop();
-        let ok = if video_ok {
-            match audio_paths {
-                Ok(paths) if paths.is_empty() => std::fs::rename(&rec.video_path, &rec.path).is_ok(),
-                Ok(paths) => mux_recording(&rec.video_path, &paths, &rec.path),
-                Err(_) => false,
-            }
-        } else {
-            false
-        };
-        let _ = std::fs::remove_file(&rec.video_path);
-        let _ = std::fs::remove_dir_all(&rec.audio_dir);
-        unsafe { let _ = KillTimer(a().msg, T_RECORD); }
-        notify_record(if ok { 3 } else { 5 }, elapsed);
-    } else {
-        let _ = rec.child.kill();
-        let _ = rec.child.wait();
-        let _ = rec.audio.stop();
-        let _ = std::fs::remove_file(&rec.video_path);
-        let _ = std::fs::remove_dir_all(&rec.audio_dir);
-        unsafe { let _ = KillTimer(a().msg, T_RECORD); }
-        notify_record(4, elapsed);
+    if let Some(mut stdin) = rec.child.stdin.take() { use std::io::Write; let _ = stdin.write_all(b"q\n"); }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if rec.child.try_wait().ok().flatten().is_some() { break; }
+        if Instant::now() >= deadline { let _ = rec.child.kill(); break; }
+        std::thread::sleep(Duration::from_millis(100));
     }
+    let status = rec.child.wait().ok();
+    let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+    let video_path = rec.video_path.clone();
+    let path = rec.path.clone();
+    let audio_dir = rec.audio_dir.clone();
+    let video_ok = status.map(|s| s.success()).unwrap_or(false)
+        && std::path::Path::new(&video_path).metadata().map(|m| m.len() > 1024).unwrap_or(false);
+    let audio_paths = rec.audio.stop();
+    let ok = if video_ok {
+        match audio_paths {
+            Ok(paths) if paths.is_empty() => std::fs::rename(&video_path, &path).is_ok(),
+            Ok(paths) => mux_recording(&video_path, &paths, &path),
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+    let _ = std::fs::remove_file(&video_path);
+    let _ = std::fs::remove_dir_all(&audio_dir);
+    unsafe { let _ = KillTimer(a().msg, T_RECORD); }
+    a().recording = None;
+    notify_record(if ok { 3 } else { 5 }, elapsed);
+}
+fn discard_recording(result_status: usize) {
+    let Some(rec) = a().recording.as_mut() else { return; };
+    if rec.paused {
+        let _ = resume_child(&rec.child);
+        rec.audio.set_paused(false);
+    }
+    let _ = rec.child.kill();
+    let _ = rec.child.wait();
+    let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+    let video_path = rec.video_path.clone();
+    let audio_dir = rec.audio_dir.clone();
+    let _ = rec.audio.stop();
+    let _ = std::fs::remove_file(video_path);
+    let _ = std::fs::remove_dir_all(audio_dir);
+    unsafe { let _ = KillTimer(a().msg, T_RECORD); }
+    a().recording = None;
+    notify_record(result_status, elapsed);
 }
 fn mux_recording(video_path: &str, audio_paths: &[std::path::PathBuf], output_path: &str) -> bool {
     if audio_paths.is_empty() {
@@ -2874,20 +2890,11 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_APP_KEY => on_key(w_.0 as u16, l.0 != 0),
             WM_TIMER if w_.0 == T_COUNT => tick_count(),
             WM_TIMER if w_.0 == T_RECORD => {
-                if let Some(rec) = a().recording.as_mut() {
-                    match rec.child.try_wait() {
-                        Ok(Some(status)) => {
-                            let path = rec.path.clone();
-                            let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
-                            a().recording = None;
-                            let ok = status.success() && std::path::Path::new(&path).metadata().map(|m| m.len() > 1024).unwrap_or(false);
-                            if !ok { let _ = std::fs::remove_file(path); }
-                            let _ = KillTimer(h, T_RECORD);
-                            notify_record(if ok { 3 } else { 5 }, elapsed);
-                        }
-                        Err(_) => finish_recording(false),
-                        _ => {}
-                    }
+                let exited = a().recording.as_mut().is_some_and(|rec| {
+                    matches!(rec.child.try_wait(), Ok(Some(_)) | Err(_))
+                });
+                if exited {
+                    discard_recording(5);
                 }
             }
             WM_DISPLAYCHANGE => {
