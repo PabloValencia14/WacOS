@@ -21,6 +21,7 @@ const MAX_RIFF_DATA: u64 = u32::MAX as u64 - 4096;
 
 struct Source {
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     worker: JoinHandle<Result<PathBuf, String>>,
 }
 
@@ -50,15 +51,23 @@ impl AudioRecording {
             }
             let path = folder.join(filename);
             let stop = Arc::new(AtomicBool::new(false));
+            let paused = Arc::new(AtomicBool::new(false));
             let worker_stop = Arc::clone(&stop);
+            let worker_paused = Arc::clone(&paused);
             let (ready_tx, ready_rx) = mpsc::sync_channel(1);
             let worker = thread::Builder::new()
                 .name(format!("wacos-audio-{}", kind.label()))
-                .spawn(move || capture_source(kind, flow, path, worker_stop, ready_tx))
-                .map_err(|e| format!("No se pudo iniciar el hilo de audio: {e}"))?;
+                .spawn(move || capture_source(kind, flow, path, worker_stop, worker_paused, ready_tx));
+            let worker = match worker {
+                Ok(worker) => worker,
+                Err(error) => {
+                    stop_sources(sources);
+                    return Err(format!("No se pudo iniciar el hilo de audio: {error}"));
+                }
+            };
 
             match ready_rx.recv() {
-                Ok(Ok(())) => sources.push(Source { stop, worker }),
+                Ok(Ok(())) => sources.push(Source { stop, paused, worker }),
                 Ok(Err(message)) => {
                     stop.store(true, Ordering::Release);
                     let _ = worker.join();
@@ -89,6 +98,13 @@ impl AudioRecording {
         }
         if errors.is_empty() { Ok(paths) } else { Err(errors.join(" ")) }
     }
+
+    /// Keeps the output timeline continuous while replacing paused input with silence.
+    pub fn set_paused(&self, paused: bool) {
+        for source in &self.sources {
+            source.paused.store(paused, Ordering::Release);
+        }
+    }
 }
 
 fn stop_sources(sources: Vec<Source>) {
@@ -98,7 +114,7 @@ fn stop_sources(sources: Vec<Source>) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SourceKind { Microphone, System }
 
 impl SourceKind {
@@ -112,15 +128,16 @@ fn capture_source(
     flow: EDataFlow,
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     ready: mpsc::SyncSender<Result<(), String>>,
 ) -> Result<PathBuf, String> {
-    let com_result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let com_result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() };
     if let Err(error) = com_result {
         let message = format!("No se pudo inicializar COM para {}: {error}", kind.label());
         let _ = ready.send(Err(message.clone()));
         return Err(message);
     }
-    let outcome = unsafe { capture_wasapi(kind, flow, &path, &stop, ready) };
+    let outcome = unsafe { capture_wasapi(kind, flow, &path, &stop, &paused, ready) };
     unsafe { CoUninitialize() };
     outcome.map(|()| path)
 }
@@ -130,6 +147,7 @@ unsafe fn capture_wasapi(
     flow: EDataFlow,
     path: &Path,
     stop: &AtomicBool,
+    paused: &AtomicBool,
     ready: mpsc::SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
     let result = (|| -> Result<(), String> {
@@ -147,8 +165,9 @@ unsafe fn capture_wasapi(
             std::ptr::read_unaligned(std::ptr::addr_of!((*(mix_format as *const WAVEFORMATEXTENSIBLE)).SubFormat))
         } else if fmt.wFormatTag == 1 { PCM_SUBFORMAT } else if fmt.wFormatTag == 3 { FLOAT_SUBFORMAT } else { GUID::zeroed() };
         if subformat != PCM_SUBFORMAT && subformat != FLOAT_SUBFORMAT {
+            let format_tag = fmt.wFormatTag;
             CoTaskMemFree(Some(mix_format as *const _));
-            return Err(format!("El formato de {} no es PCM/float compatible con WAV (tag 0x{:04x}).", kind.label(), fmt.wFormatTag));
+            return Err(format!("El formato de {} no es PCM/float compatible con WAV (tag 0x{:04x}).", kind.label(), format_tag));
         }
         let channels = fmt.nChannels as usize;
         let block_align = fmt.nBlockAlign as usize;
@@ -200,7 +219,10 @@ unsafe fn capture_wasapi(
                         buffer_error = Some("La captura de audio superó el límite de tamaño WAV (4 GB).".to_owned());
                         break;
                     }
-                    let write_result = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                    let write_result = if paused.load(Ordering::Acquire)
+                        || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0
+                        || data.is_null()
+                    {
                         let zeros = vec![0u8; byte_count];
                         file.write_all(&zeros)
                     } else {
@@ -269,7 +291,7 @@ fn create_wav(path: &Path, mix_format: *mut WAVEFORMATEX, fmt: WAVEFORMATEX, blo
 
 fn finalize_wav(file: &mut File, data_size: u64) -> std::io::Result<()> {
     let size = data_size as u32;
-    let riff_size = size.wrapping_add((file.metadata()?.len() as u32).wrapping_sub(8));
+    let riff_size = file.metadata()?.len().saturating_sub(8) as u32;
     // RIFF size is total file length minus eight; the data payload follows the fmt chunk.
     file.seek(SeekFrom::Start(4))?;
     file.write_all(&riff_size.to_le_bytes())?;

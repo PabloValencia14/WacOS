@@ -7,6 +7,8 @@
 //! --foto-sombra saida.png grava uma janela sintética com os cantos e a sombra.
 #![windows_subsystem = "windows"]
 
+mod record_audio;
+
 use std::ffi::c_void;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1163,6 +1165,9 @@ struct App {
 struct Record {
     child: Child,
     path: String,
+    video_path: String,
+    audio_dir: std::path::PathBuf,
+    audio: record_audio::AudioRecording,
     started: Instant,
     paused: bool,
 }
@@ -1721,9 +1726,21 @@ fn start_recording(rect: RECT) -> bool {
         let stamp = chrono_stamp();
         let suffix = if n == 0 { String::new() } else { format!("-{n}") };
         let candidate = format!("{folder}\\Captura-{stamp}{suffix}.mp4");
-        if !std::path::Path::new(&candidate).exists() { path = candidate; break; }
+        let candidate_video = std::path::Path::new(&candidate).with_extension("video.mp4");
+        let candidate_audio = std::path::Path::new(&candidate).with_extension("audio");
+        let candidate_mux = std::path::Path::new(&candidate).with_extension("muxing.mp4");
+        if !std::path::Path::new(&candidate).exists()
+            && !candidate_video.exists()
+            && !candidate_audio.exists()
+            && !candidate_mux.exists()
+        {
+            path = candidate;
+            break;
+        }
     }
     if path.is_empty() { notify_record(5, 0); return false; }
+    let video_path = std::path::Path::new(&path).with_extension("video.mp4").to_string_lossy().into_owned();
+    let audio_dir = std::path::Path::new(&path).with_extension("audio").to_path_buf();
     let ffmpeg = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
         .join("Microsoft\\WinGet\\Links\\ffmpeg.exe");
     let exe = if ffmpeg.is_file() { ffmpeg } else { std::path::PathBuf::from("ffmpeg") };
@@ -1732,16 +1749,29 @@ fn start_recording(rect: RECT) -> bool {
     let offset_x = rect.left;
     let offset_y = rect.top;
     let child = Command::new(exe)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "gdigrab", "-framerate", "30", "-draw_mouse", "1", "-offset_x", &offset_x.to_string(), "-offset_y", &offset_y.to_string(), "-video_size", &size, "-i", &input, "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &path])
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "gdigrab", "-framerate", "30", "-draw_mouse", "1", "-offset_x", &offset_x.to_string(), "-offset_y", &offset_y.to_string(), "-video_size", &size, "-i", &input, "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &video_path])
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let Ok(mut child) = child else { notify_record(5, 0); return false; };
+    let audio = match record_audio::AudioRecording::start(a().rec_mic, a().rec_system, &audio_dir) {
+        Ok(audio) => audio,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&video_path);
+            let _ = std::fs::remove_dir_all(&audio_dir);
+            notify_record(5, 0);
+            return false;
+        }
+    };
     std::thread::sleep(Duration::from_millis(250));
     if child.try_wait().ok().flatten().is_some() {
-        let _ = std::fs::remove_file(&path);
+        let _ = audio.stop();
+        let _ = std::fs::remove_file(&video_path);
+        let _ = std::fs::remove_dir_all(&audio_dir);
         notify_record(5, 0);
         return false;
     }
-    a().recording = Some(Record { child, path, started: Instant::now(), paused: false });
+    a().recording = Some(Record { child, path, video_path, audio_dir, audio, started: Instant::now(), paused: false });
     unsafe { SetTimer(a().msg, T_RECORD, 1000, None); }
     notify_record(1, 0);
     true
@@ -1754,7 +1784,10 @@ fn chrono_stamp() -> String {
 fn finish_recording(save: bool) {
     let Some(mut rec) = a().recording.take() else { return; };
     let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
-    if rec.paused { resume_child(&rec.child); }
+    if rec.paused {
+        let _ = resume_child(&rec.child);
+        rec.audio.set_paused(false);
+    }
     if save {
         if let Some(mut stdin) = rec.child.stdin.take() { use std::io::Write; let _ = stdin.write_all(b"q\n"); }
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -1764,16 +1797,70 @@ fn finish_recording(save: bool) {
             std::thread::sleep(Duration::from_millis(100));
         }
         let status = rec.child.wait().ok();
-        let ok = status.map(|s| s.success()).unwrap_or(false) && std::path::Path::new(&rec.path).metadata().map(|m| m.len() > 1024).unwrap_or(false);
-        if !ok { let _ = std::fs::remove_file(&rec.path); }
+        let video_ok = status.map(|s| s.success()).unwrap_or(false)
+            && std::path::Path::new(&rec.video_path).metadata().map(|m| m.len() > 1024).unwrap_or(false);
+        let audio_paths = rec.audio.stop();
+        let ok = if video_ok {
+            match audio_paths {
+                Ok(paths) if paths.is_empty() => std::fs::rename(&rec.video_path, &rec.path).is_ok(),
+                Ok(paths) => mux_recording(&rec.video_path, &paths, &rec.path),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        let _ = std::fs::remove_file(&rec.video_path);
+        let _ = std::fs::remove_dir_all(&rec.audio_dir);
         unsafe { let _ = KillTimer(a().msg, T_RECORD); }
         notify_record(if ok { 3 } else { 5 }, elapsed);
     } else {
         let _ = rec.child.kill();
         let _ = rec.child.wait();
-        let _ = std::fs::remove_file(&rec.path);
+        let _ = rec.audio.stop();
+        let _ = std::fs::remove_file(&rec.video_path);
+        let _ = std::fs::remove_dir_all(&rec.audio_dir);
         unsafe { let _ = KillTimer(a().msg, T_RECORD); }
         notify_record(4, elapsed);
+    }
+}
+fn mux_recording(video_path: &str, audio_paths: &[std::path::PathBuf], output_path: &str) -> bool {
+    if audio_paths.is_empty() {
+        return std::fs::rename(video_path, output_path).is_ok();
+    }
+    let ffmpeg_link = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+        .join("Microsoft\\WinGet\\Links\\ffmpeg.exe");
+    let exe = if ffmpeg_link.is_file() { ffmpeg_link } else { std::path::PathBuf::from("ffmpeg") };
+    let mux_path = std::path::Path::new(output_path).with_extension("muxing.mp4");
+    if std::path::Path::new(output_path).exists() || mux_path.exists() {
+        return false;
+    }
+    let mut command = Command::new(exe);
+    command.args(["-hide_banner", "-loglevel", "error", "-i", video_path]);
+    for path in audio_paths {
+        command.arg("-i").arg(path);
+    }
+    let input_labels = (1..=audio_paths.len()).map(|index| format!("[{index}:a]")).collect::<String>();
+    let audio_filter = if audio_paths.len() == 1 {
+        format!("{input_labels}aresample=async=1:first_pts=0[aout]")
+    } else {
+        format!("{input_labels}amix=inputs={}:duration=longest:dropout_transition=0,aresample=async=1:first_pts=0[aout]", audio_paths.len())
+    };
+    let result = command.args([
+        "-filter_complex", &audio_filter, "-map", "0:v:0", "-map", "[aout]",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+    ]).arg(&mux_path).status();
+    let ok = result.map(|status| status.success()).unwrap_or(false)
+        && mux_path.metadata().map(|metadata| metadata.len() > 1024).unwrap_or(false);
+    if ok {
+        if std::fs::rename(&mux_path, output_path).is_err() {
+            let _ = std::fs::remove_file(&mux_path);
+            false
+        } else {
+            true
+        }
+    } else {
+        let _ = std::fs::remove_file(&mux_path);
+        false
     }
 }
 fn pause_recording() {
@@ -1781,6 +1868,7 @@ fn pause_recording() {
     let ok = if rec.paused { resume_child(&rec.child) } else { suspend_child(&rec.child) };
     if ok {
         rec.paused = !rec.paused;
+        rec.audio.set_paused(rec.paused);
         let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
         notify_record(if rec.paused { 2 } else { 1 }, elapsed);
     }
