@@ -527,6 +527,10 @@ pub fn ilha_dinamica() -> Page {
             2 => "notificacao",
             _ => "notch",
         })));
+        // A bateria pode ocupar a barra de menus ou o espaço livre do notch.
+        ilha.push(popup("Local da bateria", &["No notch", "Na barra de menus"], || {
+            if setting("ilha_bateria_local", "notch") == "barra" { 1 } else { 0 }
+        }, |i| set_setting("ilha_bateria_local", if i == 1 { "barra" } else { "notch" })));
         // o tamanho da ilha aberta (pedido de 01/12/2026): a de sempre ou o painel do assistente, como o app do vídeo
         ilha.push(popup("Tamanho ao abrir", &["Normal", "Grande (painel com barra lateral)"], || if setting("ilha_tamanho", "normal") == "grande" { 1 } else { 0 }, |i| {
             set_setting("ilha_tamanho", if i == 1 { "grande" } else { "normal" })

@@ -1644,7 +1644,17 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             glyph(0xE701, bx);
         }
     }
-    if st.batt && shell::setting("barra_bateria", "1") == "1" {
+    let estilo_ilha = shell::setting("ilha_estilo", "notch");
+    let ilha_pode_mostrar_bateria = shell::setting("ilha", "0") == "1"
+        && (estilo_ilha == "notch" || estilo_ilha == "ilha");
+    let bateria_na_barra = match shell::setting("ilha_bateria_local", "notch").as_str() {
+        // A escolha explícita da barra prevalece sobre a opção antiga de mostrar/ocultar.
+        "barra" => true,
+        "notch" if ilha_pode_mostrar_bateria => false,
+        // Com a Ilha desligada ou no modo de notificações, a bateria volta à barra.
+        _ => shell::setting("barra_bateria", "1") == "1",
+    };
+    if st.batt && bateria_na_barra {
         let name = if st.charging {
             "battery.100percent.bolt"
         } else if st.pct > 87 {

@@ -1673,7 +1673,10 @@ fn size_of(m: Mode) -> Size {
         };
     }
     match m {
-        Mode::Idle => sz(112.0 + pv, PILL_H, 11.0, 11.0),
+        Mode::Idle => {
+            let indicators = battery_in_notch() || crate::widgets::clima_notch().is_some();
+            sz(if indicators { 154.0 + pv } else { 112.0 + pv }, PILL_H, 11.0, 11.0)
+        },
         Mode::Media | Mode::Timer => sz(150.0 + pv, PILL_H, 11.0, 11.0),
         Mode::Hud => sz(176.0, PILL_H, 11.0, 11.0),
         Mode::Peek => sz(320.0, 54.0, 20.0, 20.0),
@@ -1689,6 +1692,10 @@ fn size_of(m: Mode) -> Size {
         }
         Mode::Hidden | Mode::Ia => sz(90.0, 14.0, 7.0, 7.0),
     }
+}
+fn battery_in_notch() -> bool {
+    let st = s();
+    st.has_battery && st.style != Style::Aviso && shell::setting("ilha_bateria_local", "notch") == "notch"
 }
 fn update_timers() {
     let st = s();
@@ -6257,11 +6264,32 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
     let closed_box = rf(b.left, b.top, b.right - if notch() { 2.0 } else { 0.0 }, b.top + closed_h);
     match m {
         Mode::Idle => {
+            let quiet = st.style != Style::Aviso;
+            let weather = if quiet { crate::widgets::clima_notch() } else { None };
+            if let Some((temp, code, day, gust)) = weather {
+                crate::widgets::draw_notch_weather(dc, br, code, day, gust, wing_l + 9.0, cy, 15.0);
+                let label = format!("{}°", temp.round() as i32);
+                text(dc, br, &label, &f.small, rf(wing_l + 21.0, cy - 8.0, wing_l + 61.0, cy + 8.0), WHITE);
+            }
+            if quiet && battery_in_notch() {
+                let icon = match (st.bat_ac, st.bat_pct) {
+                    (true, _) => "battery.100percent.bolt",
+                    (_, 88..) => "battery.100percent",
+                    (_, 63..=87) => "battery.75percent",
+                    (_, 38..=62) => "battery.50percent",
+                    (_, 13..=37) => "battery.25percent",
+                    _ => "battery.0percent",
+                };
+                let ink = if !st.bat_ac && st.bat_pct <= 20 { ORANGE } else { WHITE };
+                sym(dc, br, icon, around(wing_r - 9.0, cy, 19.0, 12.0), ink);
+                text(dc, br, &format!("{}%", st.bat_pct), &f.small_r, rf(wing_r - 61.0, cy - 8.0, wing_r - 23.0, cy + 8.0), ink);
+            }
             if ia().mascote {
                 // o mascote no canto esquerdo (cenas: TM_PISCA); depois de 10 min sem mexer no PC, dorme
                 let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
                 let dorme = GetLastInputInfo(&mut li).as_bool() && GetTickCount().wrapping_sub(li.dwTime) > 10 * 60 * 1000;
-                draw_mascote(dc, br, pt(wing_l + 10.0, cy), 18.0f32.min(closed_h - 5.0), if dorme { Humor::Dormindo } else { Humor::Parado }, 0.0, Adereco::Nada, -1.0);
+                let cx = if weather.is_some() { (b.left + b.right) * 0.5 } else { wing_l + 10.0 };
+                draw_mascote(dc, br, pt(cx, cy), 18.0f32.min(closed_h - 5.0), if dorme { Humor::Dormindo } else { Humor::Parado }, 0.0, Adereco::Nada, -1.0);
             }
             draw_priv_dot(dc, br, closed_box)
         }
@@ -7308,16 +7336,23 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         WM_POWERBROADCAST => {
             if wp.0 == PBT_APMPOWERSTATUSCHANGE as usize && st.on {
                 let mut ps = SYSTEM_POWER_STATUS::default();
-                if GetSystemPowerStatus(&mut ps).is_ok() && ps.BatteryFlag & 128 == 0 && ps.BatteryLifePercent <= 100 {
+                if GetSystemPowerStatus(&mut ps).is_ok() {
+                    let present = ps.BatteryFlag & 128 == 0 && ps.BatteryFlag != 255 && ps.BatteryLifePercent <= 100;
+                    let changed = st.has_battery != present || st.bat_pct != ps.BatteryLifePercent as i32;
                     let ac = ps.ACLineStatus == 1;
                     let pct = ps.BatteryLifePercent as i32;
-                    let low = !ac && matches!(pct, 20 | 10 | 5) && pct != st.bat_pct;
-                    if ac != st.bat_ac || low {
-                        st.bat_ac = ac;
-                        st.bat_pct = pct;
-                        show_hud(Hud::Bat, 2500);
-                    }
+                    let alert = present && st.has_battery && (ac != st.bat_ac || (!ac && matches!(pct, 20 | 10 | 5) && pct != st.bat_pct));
+                    st.has_battery = present;
+                    st.bat_ac = ac;
                     st.bat_pct = pct;
+                    if alert {
+                        show_hud(Hud::Bat, 2500);
+                    } else if changed && st.mode == Mode::Idle {
+                        update();
+                        if !st.running {
+                            paint();
+                        }
+                    }
                 }
             }
             return LRESULT(1);
@@ -8006,7 +8041,7 @@ pub fn create(hi: HINSTANCE) -> bool {
         st.theme = theme_now();
         make_fonts();
         let mut ps = SYSTEM_POWER_STATUS::default();
-        if GetSystemPowerStatus(&mut ps).is_ok() && ps.BatteryFlag & 128 == 0 {
+        if GetSystemPowerStatus(&mut ps).is_ok() && ps.BatteryFlag & 128 == 0 && ps.BatteryFlag != 255 && ps.BatteryLifePercent <= 100 {
             st.has_battery = true;
             st.bat_ac = ps.ACLineStatus == 1;
             st.bat_pct = ps.BatteryLifePercent as i32;
@@ -8035,6 +8070,16 @@ pub fn create(hi: HINSTANCE) -> bool {
     unsafe { SetTimer(st.wnd, TM_OLA, 2500, None) }; // o "olá" depois que a mesa assenta (issue #8)
     true
 }
+pub fn weather_changed() {
+    let st = s();
+    if st.mode == Mode::Idle && st.shown {
+        update();
+        if !st.running {
+            paint();
+        }
+    }
+}
+
 pub fn reload() {
     let st = s();
     if st.wnd.0.is_null() && st.foto.is_none() {
@@ -8412,6 +8457,11 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
     st.bar_pt = menubar::bar_pt();
     let musica = || Media { has: true, playing: true, can_shuffle: true, title: tr("Música de exemplo"), artist: tr("Artista"), tint: col(1.0, 0.55, 0.45, 1.0), pos: 74.0, len: 213.0, ..Default::default() };
     match modo {
+        "repouso" => {
+            crate::widgets::clima_exemplo(2, true);
+            st.has_battery = true;
+            st.bat_pct = 72;
+        }
         "musica" => st.m = musica(),
         "aberta" => {
             st.m = musica();
