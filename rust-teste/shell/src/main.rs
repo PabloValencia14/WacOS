@@ -37,6 +37,7 @@ mod menubar;
 mod menus;
 mod mesa;
 mod mesas;
+mod perifericos;
 mod memoria;
 mod migrar;
 mod missioncontrol;

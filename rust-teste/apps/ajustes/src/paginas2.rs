@@ -531,6 +531,43 @@ pub fn ilha_dinamica() -> Page {
         ilha.push(popup("Local da bateria", &["No notch", "Na barra de menus"], || {
             if setting("ilha_bateria_local", "notch") == "barra" { 1 } else { 0 }
         }, |i| set_setting("ilha_bateria_local", if i == 1 { "barra" } else { "notch" })));
+        ilha.push(toggle(
+            "Peripheral battery on the island",
+            is1("ilha_perifericos", "0"),
+            flag_set_rb("ilha_perifericos"),
+            "Shows connected battery-powered Bluetooth and 2.4 GHz USB mice, keyboards, and headphones on the island.",
+        ));
+        if setting("ilha_perifericos", "0") == "1" {
+            if let Some(known_path) = comum::ajustes::caminho_padrao()
+                .and_then(|p| p.parent().map(|d| d.join("perifericos_conhecidos.txt")))
+            {
+                if let Ok(raw) = std::fs::read_to_string(&known_path) {
+                    for line in raw.lines() {
+                        let mut parts = line.splitn(3, '|');
+                        let (Some(id), Some(name), Some(desc)) = (parts.next(), parts.next(), parts.next()) else { continue };
+                        if id.is_empty() || name.is_empty() {
+                            continue;
+                        }
+                        let token = format!("|{id}|");
+                        let tok_get = token.clone();
+                        let tok_set = token;
+                        ilha.push(toggle(
+                            &format!("  {name}"),
+                            move || !setting("ilha_perifericos_ocultos", "").contains(&tok_get),
+                            move |show| {
+                                let current = setting("ilha_perifericos_ocultos", "");
+                                let mut next = current.replace(&tok_set, "");
+                                if !show {
+                                    next.push_str(&tok_set);
+                                }
+                                set_setting("ilha_perifericos_ocultos", &next);
+                            },
+                            desc,
+                        ));
+                    }
+                }
+            }
+        }
         // o tamanho da ilha aberta (pedido de 01/12/2026): a de sempre ou o painel do assistente, como o app do vídeo
         ilha.push(popup("Tamanho ao abrir", &["Normal", "Grande (painel com barra lateral)"], || if setting("ilha_tamanho", "normal") == "grande" { 1 } else { 0 }, |i| {
             set_setting("ilha_tamanho", if i == 1 { "grande" } else { "normal" })

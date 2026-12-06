@@ -3,6 +3,8 @@
 { L"Local da bateria", L"Ubicación de la batería" },
 { L"No notch", L"En el notch" },
 { L"Na barra de menus", L"En la barra de menús" },
+{ L"Peripheral battery on the island", L"Batería de periféricos en la isla" },
+{ L"Shows connected battery-powered Bluetooth and 2.4 GHz USB mice, keyboards, and headphones on the island.", L"Muestra en la isla los niveles de batería de ratones, teclados y auriculares Bluetooth o USB de 2,4 GHz conectados." },
 { L"Menor", L"Menor" },
 { L"Maior", L"Mayor" },
 { L"%ls disponíveis", L"%ls disponibles" },

@@ -58,6 +58,7 @@ const WM_IL_IA: u32 = WM_APP + 8;
 const WM_IL_PALAVRA: u32 = WM_APP + 9;
 const WM_IL_VOZ: u32 = WM_APP + 10;
 const WM_IL_IARESP: u32 = WM_APP + 11;
+const WM_IL_PERIPH: u32 = WM_APP + 83;
 const TM_IA: usize = 15;
 const TM_IAFIM: usize = 16;
 const TM_IAMUSICA: usize = 17;
@@ -592,6 +593,9 @@ static WND: AtomicIsize = AtomicIsize::new(0);
 fn post(m: u32, w: usize, l: isize) -> bool {
     let h = WND.load(Ordering::Relaxed);
     h != 0 && unsafe { PostMessageW(HWND(h as *mut _), m, WPARAM(w), LPARAM(l)).is_ok() }
+}
+pub fn notify_peripherals() {
+    post(WM_IL_PERIPH, 0, 0);
 }
 const WHITE: Cor = Cor { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 const GRAY: Cor = Cor { r: 1.0, g: 1.0, b: 1.0, a: 0.55 };
@@ -1627,9 +1631,19 @@ fn ia_corpo() -> f32 {
     let a = ia();
     IA_ROW + if a.fase == IaFase::Resposta && a.resp_h > 0.0 { a.resp_h + 12.0 } else { 0.0 }
 }
+fn periph_in_notch() -> bool {
+    shell::setting("ilha", "0") == "1"
+        && shell::setting("ilha_perifericos", "0") == "1"
+        && shell::setting("ilha_estilo", "notch") != "notificacao"
+}
 fn size_of(m: Mode) -> Size {
     let st = s();
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
+    let periph_w = if m == Mode::Idle && st.style != Style::Aviso && periph_in_notch() {
+        crate::perifericos::list().len().min(3) as f32 * 52.0
+    } else {
+        0.0
+    };
     if m == Mode::Open && ia().grande {
         // o painel do assistente
         return if !notch() {
@@ -1655,7 +1669,7 @@ fn size_of(m: Mode) -> Size {
         if liquid::leopard() {
             // o HUD do 10.5 pendurado reto da barra, cantos de painel 6/10
             return match m {
-                Mode::Idle => sz(NOTCH_W + pv, h, 0.0, 6.0),
+                Mode::Idle => sz(NOTCH_W + pv + 2.0 * periph_w, h, 0.0, 6.0),
                 Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 0.0, 6.0),
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
@@ -1664,7 +1678,7 @@ fn size_of(m: Mode) -> Size {
             };
         }
         return match m {
-            Mode::Idle => sz(NOTCH_W + pv, h, 6.0, 9.0),
+            Mode::Idle => sz(NOTCH_W + pv + 2.0 * periph_w, h, 6.0, 9.0),
             Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 6.0, 9.0),
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
@@ -1675,7 +1689,7 @@ fn size_of(m: Mode) -> Size {
     match m {
         Mode::Idle => {
             let indicators = battery_in_notch() || crate::widgets::clima_notch().is_some();
-            sz(if indicators { 154.0 + pv } else { 112.0 + pv }, PILL_H, 11.0, 11.0)
+            sz(if indicators { 154.0 + pv + periph_w } else { 112.0 + pv + periph_w }, PILL_H, 11.0, 11.0)
         },
         Mode::Media | Mode::Timer => sz(150.0 + pv, PILL_H, 11.0, 11.0),
         Mode::Hud => sz(176.0, PILL_H, 11.0, 11.0),
@@ -6284,6 +6298,34 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 sym(dc, br, icon, around(wing_r - 9.0, cy, 19.0, 12.0), ink);
                 text(dc, br, &format!("{}%", st.bat_pct), &f.small_r, rf(wing_r - 61.0, cy - 8.0, wing_r - 23.0, cy + 8.0), ink);
             }
+            if quiet && periph_in_notch() {
+                crate::perifericos::refresh();
+                let mut px = if battery_in_notch() { wing_r - 70.0 } else { wing_r - 4.0 };
+                for p in crate::perifericos::list().into_iter().take(3) {
+                    let ink = if p.battery <= 20 { ORANGE } else { WHITE };
+                    let pct = format!("{}%", p.battery);
+                    let tw = ui::text_width(&f.small_r, &pct);
+                    text(dc, br, &pct, &f.small_r, rf(px - tw - 2.0, cy - 8.0, px, cy + 8.0), ink);
+                    let ibox = around(px - tw - 5.0 - 7.5, cy, 15.0, 12.0);
+                    match p.kind {
+                        crate::perifericos::Kind::Mouse => sym(dc, br, "computermouse.fill", ibox, ink),
+                        crate::perifericos::Kind::Keyboard => sym(dc, br, "keyboard.fill", ibox, ink),
+                        crate::perifericos::Kind::Headphones => sym(dc, br, "headphones", ibox, ink),
+                        crate::perifericos::Kind::Earbuds => match p.ear_side {
+                            crate::perifericos::EarSide::Both => sym(dc, br, "airpods.gen3", ibox, ink),
+                            crate::perifericos::EarSide::Left => {
+                                let _ = br.SetColor(&ink);
+                                let _ = comum::simbolo::draw_camadas(dc, "airpods.gen3", ibox, br, &[4, 5, 6, 7], 0.25);
+                            }
+                            crate::perifericos::EarSide::Right => {
+                                let _ = br.SetColor(&ink);
+                                let _ = comum::simbolo::draw_camadas(dc, "airpods.gen3", ibox, br, &[0, 1, 2, 3], 0.25);
+                            }
+                        },
+                    }
+                    px -= tw + 5.0 + 15.0 + 9.0;
+                }
+            }
             if ia().mascote {
                 // o mascote no canto esquerdo (cenas: TM_PISCA); depois de 10 min sem mexer no PC, dorme
                 let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
@@ -7312,6 +7354,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             return LRESULT(0);
         }
+        WM_IL_PERIPH => {
+            update();
+            return LRESULT(0);
+        }
         WM_CLIPBOARDUPDATE => {
             if st.self_copy {
                 st.self_copy = false;
@@ -7356,6 +7402,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
             }
             return LRESULT(1);
+        }
+        0x0219 => {
+            // Refresh recognized connected devices after PnP arrival or removal.
+            if (wp.0 == 0x8000 || wp.0 == 0x8004) && periph_in_notch() {
+                crate::perifericos::invalidate();
+                crate::perifericos::refresh();
+            }
         }
         WM_TIMER => {
             match wp.0 {
@@ -8155,6 +8208,9 @@ pub fn reload() {
     st.vol_on = shell::setting("ilha_volume", "1") != "0";
     st.copy_on = shell::setting("ilha_copiado", "1") != "0";
     st.hover_open = shell::setting("ilha_passar", "1") != "0";
+    if periph_in_notch() {
+        crate::perifericos::refresh();
+    }
     // a posição e o "aparecer com a barra oculta" (Discord, 04/12/2026); ver DESVIO_Y e NO_TOPO
     NO_TOPO.store(shell::setting("ilha_no_topo", "0") == "1" && shell::setting("barra_ocultar", "0") == "1", Ordering::Relaxed);
     let dy = shell::setting("ilha_desvio_y", "0").trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 200.0).round() as i32;
