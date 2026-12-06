@@ -6454,6 +6454,15 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
     let d = rf(0.0, 0.0, (b.right - b.left) / PANEL_Z, (b.bottom - top0) / PANEL_Z);
     escalado(dc, PANEL_Z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
 }
+fn notch_text(pt: &str, en: &str, es: &str) -> String {
+    match idioma::current() {
+        idioma::PT => pt.to_owned(),
+        idioma::EN => en.to_owned(),
+        idioma::ES => es.to_owned(),
+        _ => idioma::tr_pick(pt, en),
+    }
+}
+
 unsafe fn draw_capture_recording(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let rec = CAPTURE_RECORDING.get();
     let f = fonts();
