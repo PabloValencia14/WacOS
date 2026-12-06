@@ -510,7 +510,21 @@ pub fn energia() -> Page {
     ]));
     // App Nap do Mac (shell\memoria.cpp): o Shell põe no modo eficiência do Windows quem está fora de vista
     let (a, b) = set_toggle("app_nap", "1");
-    p.groups.push(g0(vec![toggle("Soneca de Apps", a, b, "Programas com todas as janelas escondidas, minimizadas ou cobertas por 30 segundos passam a gastar menos processador, como o App Nap do Mac. Voltam ao normal assim que aparecem. Não vale para o que está tocando ou gravando som.")]));
+    let excluir_btn = button("Programas excluídos", "Editar…", || {
+        let current = setting("app_nap_excluir", "ableton*,audiocore*,insightful*,workpuls*,claude.exe");
+        ask_text(
+            "Programas excluídos do App Nap",
+            "Separe por vírgula os nomes dos executáveis que não devem entrar em economia (ex.: app.exe).",
+            "Salvar",
+            false,
+            Rc::new(|value| set_setting("app_nap_excluir", value.trim())),
+            &current,
+        );
+    }, "Lista local dos executáveis excluídos do App Nap.");
+    p.groups.push(g0(vec![
+        toggle("Soneca de Apps", a, b, "Programas com todas as janelas escondidas, minimizadas ou cobertas por 30 segundos passam a gastar menos processador, como o App Nap do Mac. Voltam ao normal assim que aparecem. Não vale para o que está tocando ou gravando som."),
+        excluir_btn,
+    ]));
     // Modo Jogo do Mac (shell\jogo.cpp): jogo na frente → o Shell desliga o que mais pesa até o jogo fechar
     let (a, b) = set_toggle("modo_jogo", "1");
     p.groups.push(g0(vec![toggle("Modo Jogo", a, b, "Quando um jogo vem para a frente, o WacOS desliga o vidro real, os efeitos que acompanham o mouse e os Cantos Ativos e passa a usar menos processador, até o jogo fechar. Jogos que não forem reconhecidos podem ser postos em jogos.txt, na pasta de ajustes.")]));
