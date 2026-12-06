@@ -833,25 +833,6 @@ pub fn widget_icon_style() -> String {
     style
 }
 /// Widgets have their own appearance setting so changing Dock icon tint never changes desktop widgets.
-pub fn widget_icon_style() -> String {
-    static M: Mutex<Option<(u64, bool, bool, String)>> = Mutex::new(None);
-    let (generation, is_dark, liquid) = (shell::geracao(), dark(), crate::liquid::on());
-    if let Some(style) = M.lock().unwrap().as_ref().filter(|m| m.0 == generation && m.1 == is_dark && m.2 == liquid) {
-        return style.3.clone();
-    }
-    let style = if !liquid {
-        "padrao".to_string()
-    } else {
-        let selected = shell::setting("widget_estilo_icones", "padrao");
-        if selected == "escuro" && shell::setting("widget_estilo_escuro_auto", "0") == "1" && !is_dark {
-            "padrao".to_string()
-        } else {
-            selected
-        }
-    };
-    *M.lock().unwrap() = Some((generation, is_dark, liquid, style.clone()));
-    style
-}
 fn condition_wallpaper_tint(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let l = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.001, 1.0);
     let max_c = r.max(g).max(b);

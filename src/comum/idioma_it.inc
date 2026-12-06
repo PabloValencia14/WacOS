@@ -1070,6 +1070,8 @@
 { L"Trazer Todos", L"Riporta tutti" },
 { L"O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.", L"Lo sfondo si vede attraverso il vetro e si piega ai bordi, con il riflesso della luce sul contorno, come in Tahoe. Se disattivato, il vetro è smerigliato." },
 { L"Estilo de ícones e widgets", L"Stile di icone e widget" },
+{ L"Ícones de apps e Dock", L"Icone delle app e del Dock" },
+{ L"Widgets da mesa", L"Widget del desktop" },
 { L"Buscar Controles", L"Cerca controlli" },
 { L"Todos os Controles", L"Tutti i controlli" },
 { L"Concluído", L"Fine" },

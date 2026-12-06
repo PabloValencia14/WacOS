@@ -1083,6 +1083,8 @@
 { L"Trazer Todos", L"Đưa tất cả trở lại" },
 { L"O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.", L"Hình nền hiện xuyên qua lớp kính và bị bẻ cong ở các cạnh, với ánh sáng lấp lánh trên viền, như trên Tahoe. Khi tắt, kính sẽ mờ." },
 { L"Estilo de ícones e widgets", L"Kiểu biểu tượng và tiện ích" },
+{ L"Ícones de apps e Dock", L"Biểu tượng ứng dụng và Dock" },
+{ L"Widgets da mesa", L"Tiện ích trên màn hình nền" },
 { L"Buscar Controles", L"Tìm kiếm điều khiển" },
 { L"Todos os Controles", L"Tất cả điều khiển" },
 { L"Concluído", L"Xong" },

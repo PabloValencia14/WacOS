@@ -1070,6 +1070,8 @@
 { L"Trazer Todos", L"Przywróć wszystkie" },
 { L"O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.", L"Tło widać przez szkło i zagina się na krawędziach, z odblaskiem światła na brzegu, jak w Tahoe. Po wyłączeniu szkło jest matowe." },
 { L"Estilo de ícones e widgets", L"Styl ikon i widżetów" },
+{ L"Ícones de apps e Dock", L"Ikony aplikacji i Docka" },
+{ L"Widgets da mesa", L"Widżety pulpitu" },
 { L"Buscar Controles", L"Szukaj narzędzi" },
 { L"Todos os Controles", L"Wszystkie narzędzia" },
 { L"Concluído", L"Gotowe" },
