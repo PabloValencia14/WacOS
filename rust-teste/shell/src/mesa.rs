@@ -3910,6 +3910,9 @@ pub fn watchdog(args: &[String]) -> bool {
     let pid: u32 = args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(0);
     unsafe {
         let proc_ = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid).or_else(|_| OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)).unwrap_or_default();
+        // Retain every handle needed for exit recovery before advertising or accepting ownership.
+        // The app may exit immediately after acceptance and release its last handle to this named event.
+        let ev = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pc(&wz(&format!("SequoiaMesaFim-{pid}")))).unwrap_or_default();
         if let Some(name) = args.iter().position(|a| a == "--mesa-vigia-handoff").and_then(|i| args.get(i + 1)) {
             // Until the supervisor commits ownership, this process may not restart WacOS or open Explorer.
             let ownership = CreateEventW(None, true, false, pc(&wz(&format!("{name}-watchdog-{pid}"))));
@@ -3917,7 +3920,7 @@ pub fn watchdog(args: &[String]) -> bool {
             let accepted = CreateEventW(None, true, false, pc(&wz(&format!("{name}-watchdog-accepted-{pid}"))));
             let mut transferred = false;
             if let (Ok(ownership), Ok(armed), Ok(accepted)) = (&ownership, &armed, &accepted) {
-                if !proc_.is_invalid() && WaitForSingleObject(proc_, 0) == WAIT_TIMEOUT && SetEvent(*armed).is_ok() {
+                if !proc_.is_invalid() && !ev.is_invalid() && WaitForSingleObject(proc_, 0) == WAIT_TIMEOUT && SetEvent(*armed).is_ok() {
                     // If ownership and exit become signaled together, ownership wins and normal recovery handles exit.
                     transferred = WaitForMultipleObjects(&[*ownership, proc_], false, INFINITE) == WAIT_OBJECT_0
                         && SetEvent(*accepted).is_ok();
@@ -3928,10 +3931,10 @@ pub fn watchdog(args: &[String]) -> bool {
             if let Ok(event) = accepted { let _ = CloseHandle(event); }
             if !transferred {
                 if !proc_.is_invalid() { let _ = CloseHandle(proc_); }
+                if !ev.is_invalid() { let _ = CloseHandle(ev); }
                 return true;
             }
         }
-        let ev = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pc(&wz(&format!("SequoiaMesaFim-{pid}")))).unwrap_or_default();
         let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let log_path = format!("{}\\shell.log", parent(&exe));
         let vlog = |t: &str| {
