@@ -65,6 +65,7 @@ const WM_IL_IA: u32 = WM_APP + 8;
 const WM_IL_PALAVRA: u32 = WM_APP + 9;
 const WM_IL_VOZ: u32 = WM_APP + 10;
 const WM_IL_IARESP: u32 = WM_APP + 11;
+const WM_IL_PERIPH: u32 = WM_APP + 83;
 const TM_IA: usize = 15;
 const TM_IAFIM: usize = 16;
 const TM_IAMUSICA: usize = 17;
@@ -695,6 +696,9 @@ static WND: AtomicIsize = AtomicIsize::new(0);
 fn post(m: u32, w: usize, l: isize) -> bool {
     let h = WND.load(Ordering::Relaxed);
     h != 0 && unsafe { PostMessageW(HWND(h as *mut _), m, WPARAM(w), LPARAM(l)).is_ok() }
+}
+pub fn notify_peripherals() {
+    post(WM_IL_PERIPH, 0, 0);
 }
 const WHITE: Cor = Cor { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 const GRAY: Cor = Cor { r: 1.0, g: 1.0, b: 1.0, a: 0.55 };
@@ -2160,10 +2164,6 @@ fn expanded_panel_limit() -> f32 {
 fn expanded_panel_gap() -> f32 {
     if notch() { 4.0 } else { 6.0 }
 }
-fn battery_in_notch() -> bool {
-    let st = s();
-    st.has_battery && st.style != Style::Aviso && shell::setting("ilha_bateria_local", "notch") == "notch"
-}
 fn compact_body_height() -> f32 {
     let st = s();
     match st.tab {
@@ -2234,6 +2234,31 @@ fn expanded_panel_height() -> f32 {
     };
     (chrome + content.min(max_content) * z).ceil()
 }
+fn periph_in_notch() -> bool {
+    shell::setting("ilha", "0") == "1"
+        && shell::setting("ilha_perifericos", "0") == "1"
+        && shell::setting("ilha_estilo", "notch") != "notificacao"
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdleContent {
+    Off,
+    Weather,
+    Battery,
+    Sound,
+    Brightness,
+}
+fn idle_content(key: &str, default: &str) -> IdleContent {
+    match shell::setting(key, default).as_str() {
+        "tempo" | "clima" => IdleContent::Weather,
+        "bateria" => IdleContent::Battery,
+        "som" => IdleContent::Sound,
+        "brilho" => IdleContent::Brightness,
+        _ => IdleContent::Off,
+    }
+}
+fn idle_slot_selected(content: IdleContent) -> bool {
+    content != IdleContent::Off && (content != IdleContent::Battery || shell::setting("ilha_bateria_local", "notch") == "notch")
+}
 fn size_of(m: Mode) -> Size {
     let st = s();
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
@@ -2244,6 +2269,11 @@ fn size_of(m: Mode) -> Size {
             + (if tools.selected == 5 && CAPTURE_RECORDING.get().status == 0 { 30.0 } else { 0.0 });
         return sz(352.0, st.bar_pt + 42.0 + extra, 10.0, 20.0);
     }
+    let periph_w = if m == Mode::Idle && st.style != Style::Aviso && !st.flow.recording && !t3_active() && periph_in_notch() {
+        crate::perifericos::list().len().min(3) as f32 * 52.0
+    } else {
+        0.0
+    };
     if m == Mode::Open && ia().grande {
         // o painel do assistente
         let (pw, ph) = (panel_w(), expanded_panel_height());
@@ -2293,7 +2323,7 @@ fn size_of(m: Mode) -> Size {
             // o HUD do 10.5 pendurado reto da barra, cantos de painel 6/10
             return match m {
                 Mode::Idle if t3_idle => sz(NOTCH_W + 2.0 * 74.0 + pv, h, 0.0, 6.0),
-                Mode::Idle => sz(NOTCH_W + pv + t3w, h, 0.0, 6.0),
+                Mode::Idle => sz(NOTCH_W + pv + t3w + 2.0 * periph_w, h, 0.0, 6.0),
                 Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 0.0, 6.0),
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
@@ -2303,7 +2333,7 @@ fn size_of(m: Mode) -> Size {
         }
         return match m {
             Mode::Idle if t3_idle => sz(NOTCH_W + 2.0 * 74.0 + pv, h, 6.0, 11.0),
-            Mode::Idle => sz(NOTCH_W + pv + t3w, h, 6.0, 9.0),
+            Mode::Idle => sz(NOTCH_W + pv + t3w + 2.0 * periph_w, h, 6.0, 9.0),
             Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 6.0, 9.0),
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
@@ -2314,8 +2344,9 @@ fn size_of(m: Mode) -> Size {
     match m {
         Mode::Idle if t3_idle => sz(236.0 + pv, PILL_H, 11.0, 11.0),
         Mode::Idle => {
-            let indicators = battery_in_notch() || crate::widgets::clima_notch().is_some();
-            sz(if indicators { 154.0 + pv } else { 112.0 + pv + t3w }, PILL_H, 11.0, 11.0)
+            let indicators = idle_slot_selected(idle_content("ilha_repouso_esquerda", "clima"))
+                || idle_slot_selected(idle_content("ilha_repouso_direita", "bateria"));
+            sz(if indicators { 154.0 + pv + periph_w } else { 112.0 + pv + periph_w }, PILL_H, 11.0, 11.0)
         },
         Mode::Media | Mode::Timer => sz(150.0 + pv + t3w, PILL_H, 11.0, 11.0),
         Mode::Hud => sz(176.0, PILL_H, 11.0, 11.0),
@@ -2337,6 +2368,90 @@ fn size_of(m: Mode) -> Size {
 }
 /// o período armado do TM_IA (0 = desligado)
 static RITMO_IA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn battery_in_notch() -> bool {
+    let st = s();
+    st.has_battery
+        && st.style != Style::Aviso
+        && shell::setting("ilha_bateria_local", "notch") == "notch"
+        && (idle_content("ilha_repouso_esquerda", "clima") == IdleContent::Battery
+            || idle_content("ilha_repouso_direita", "bateria") == IdleContent::Battery)
+}
+unsafe fn draw_idle_indicator(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, left: bool, wing_l: f32, wing_r: f32, cy: f32, icon: &str, value: &str, color: Cor) {
+    let f = fonts();
+    let cx = if left { wing_l + 9.0 } else { wing_r - 9.0 };
+    if left {
+        sym(dc, br, icon, around(cx, cy, 19.0, 12.0), color);
+        text(dc, br, value, &f.small, rf(wing_l + 21.0, cy - 8.0, wing_l + 61.0, cy + 8.0), color);
+    } else {
+        text(dc, br, value, &f.small_r, rf(wing_r - 61.0, cy - 8.0, wing_r - 23.0, cy + 8.0), color);
+        sym(dc, br, icon, around(cx, cy, 19.0, 12.0), color);
+    }
+}
+unsafe fn draw_idle_content(
+    dc: &ID2D1DeviceContext,
+    br: &ID2D1SolidColorBrush,
+    content: IdleContent,
+    left: bool,
+    wing_l: f32,
+    wing_r: f32,
+    cy: f32,
+    weather: Option<(f32, i32, bool, f32)>,
+    battery: Option<(i32, bool)>,
+    sound: Option<(f32, bool)>,
+    brightness: Option<f32>,
+) -> bool {
+    match content {
+        IdleContent::Off => false,
+        IdleContent::Weather => {
+            let Some((temp, code, day, gust)) = weather else { return false };
+            let cx = if left { wing_l + 9.0 } else { wing_r - 9.0 };
+            crate::widgets::draw_notch_weather(dc, br, code, day, gust, cx, cy, 15.0);
+            let f = fonts();
+            let value = format!("{}°", temp.round() as i32);
+            if left {
+                text(dc, br, &value, &f.small, rf(wing_l + 21.0, cy - 8.0, wing_l + 61.0, cy + 8.0), WHITE);
+            } else {
+                text(dc, br, &value, &f.small_r, rf(wing_r - 61.0, cy - 8.0, wing_r - 23.0, cy + 8.0), WHITE);
+            }
+            true
+        }
+        IdleContent::Battery => {
+            let Some((pct, ac)) = battery.filter(|_| battery_in_notch()) else { return false };
+            let icon = match (ac, pct) {
+                (true, _) => "battery.100percent.bolt",
+                (_, 88..) => "battery.100percent",
+                (_, 63..=87) => "battery.75percent",
+                (_, 38..=62) => "battery.50percent",
+                (_, 13..=37) => "battery.25percent",
+                _ => "battery.0percent",
+            };
+            let color = if !ac && pct <= 20 { ORANGE } else { WHITE };
+            draw_idle_indicator(dc, br, left, wing_l, wing_r, cy, icon, &format!("{pct}%"), color);
+            true
+        }
+        IdleContent::Sound => {
+            let Some((level, mute)) = sound else { return false };
+            let level = if mute { 0.0 } else { level.clamp(0.0, 1.0) };
+            let icon = if mute || level < 0.001 {
+                "speaker.slash.fill"
+            } else if level < 0.34 {
+                "speaker.wave.1.fill"
+            } else if level < 0.67 {
+                "speaker.wave.2.fill"
+            } else {
+                "speaker.wave.3.fill"
+            };
+            draw_idle_indicator(dc, br, left, wing_l, wing_r, cy, icon, &format!("{}%", (level * 100.0).round() as i32), WHITE);
+            true
+        }
+        IdleContent::Brightness => {
+            let Some(level) = brightness.filter(|v| v.is_finite() && (0.0..=1.0).contains(v)) else { return false };
+            let icon = if level < 0.5 { "sun.min" } else { "sun.max.fill" };
+            draw_idle_indicator(dc, br, left, wing_l, wing_r, cy, icon, &format!("{}%", (level * 100.0).round() as i32), WHITE);
+            true
+        }
+    }
+}
 fn update_timers() {
     let st = s();
     if st.foto.is_some() {
@@ -8716,30 +8831,51 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
         Mode::CaptureTools => draw_capture_tools(dc, br, b),
         Mode::Idle => {
             let quiet = st.style != Style::Aviso && !st.flow.recording && !t3_active();
-            let weather = if quiet { crate::widgets::clima_notch() } else { None };
-            if let Some((temp, code, day, gust)) = weather {
-                crate::widgets::draw_notch_weather(dc, br, code, day, gust, wing_l + 9.0, cy, 15.0);
-                let label = format!("{}°", temp.round() as i32);
-                text(dc, br, &label, &f.small, rf(wing_l + 21.0, cy - 8.0, wing_l + 61.0, cy + 8.0), WHITE);
-            }
-            if quiet && battery_in_notch() {
-                let icon = match (st.bat_ac, st.bat_pct) {
-                    (true, _) => "battery.100percent.bolt",
-                    (_, 88..) => "battery.100percent",
-                    (_, 63..=87) => "battery.75percent",
-                    (_, 38..=62) => "battery.50percent",
-                    (_, 13..=37) => "battery.25percent",
-                    _ => "battery.0percent",
-                };
-                let ink = if !st.bat_ac && st.bat_pct <= 20 { ORANGE } else { WHITE };
-                sym(dc, br, icon, around(wing_r - 9.0, cy, 19.0, 12.0), ink);
-                text(dc, br, &format!("{}%", st.bat_pct), &f.small_r, rf(wing_r - 61.0, cy - 8.0, wing_r - 23.0, cy + 8.0), ink);
+            let left_content = idle_content("ilha_repouso_esquerda", "clima");
+            let right_content = idle_content("ilha_repouso_direita", "bateria");
+            let weather = if quiet && (left_content == IdleContent::Weather || right_content == IdleContent::Weather) { crate::widgets::clima_notch() } else { None };
+            let battery = (quiet && st.has_battery && shell::setting("ilha_bateria_local", "notch") == "notch").then_some((st.bat_pct, st.bat_ac));
+            let sound = if quiet && (left_content == IdleContent::Sound || right_content == IdleContent::Sound) { crate::som::idle_volume() } else { None };
+            let brightness = if quiet && (left_content == IdleContent::Brightness || right_content == IdleContent::Brightness) {
+                crate::central::ilha_brilho_repouso()
+            } else {
+                None
+            };
+            let left_used = quiet && draw_idle_content(dc, br, left_content, true, wing_l, wing_r, cy, weather, battery, sound, brightness);
+            let right_used = quiet && draw_idle_content(dc, br, right_content, false, wing_l, wing_r, cy, weather, battery, sound, brightness);
+            if quiet && periph_in_notch() {
+                crate::perifericos::refresh();
+                let mut px = if right_used { wing_r - 70.0 } else { wing_r - 4.0 };
+                for p in crate::perifericos::list().into_iter().take(3) {
+                    let ink = if p.battery <= 20 { ORANGE } else { WHITE };
+                    let pct = format!("{}%", p.battery);
+                    let tw = ui::text_width(&f.small_r, &pct);
+                    text(dc, br, &pct, &f.small_r, rf(px - tw - 2.0, cy - 8.0, px, cy + 8.0), ink);
+                    let ibox = around(px - tw - 5.0 - 7.5, cy, 15.0, 12.0);
+                    match p.kind {
+                        crate::perifericos::Kind::Mouse => sym(dc, br, "computermouse.fill", ibox, ink),
+                        crate::perifericos::Kind::Keyboard => sym(dc, br, "keyboard.fill", ibox, ink),
+                        crate::perifericos::Kind::Headphones => sym(dc, br, "headphones", ibox, ink),
+                        crate::perifericos::Kind::Earbuds => match p.ear_side {
+                            crate::perifericos::EarSide::Both => sym(dc, br, "airpods.gen3", ibox, ink),
+                            crate::perifericos::EarSide::Left => {
+                                let _ = br.SetColor(&ink);
+                                let _ = comum::simbolo::draw_camadas(dc, "airpods.gen3", ibox, br, &[4, 5, 6, 7], 0.25);
+                            }
+                            crate::perifericos::EarSide::Right => {
+                                let _ = br.SetColor(&ink);
+                                let _ = comum::simbolo::draw_camadas(dc, "airpods.gen3", ibox, br, &[0, 1, 2, 3], 0.25);
+                            }
+                        },
+                    }
+                    px -= tw + 5.0 + 15.0 + 9.0;
+                }
             }
             if ia().mascote {
                 // o mascote no canto esquerdo (cenas: TM_PISCA); depois de 10 min sem mexer no PC, dorme
                 let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
                 let dorme = GetLastInputInfo(&mut li).as_bool() && GetTickCount().wrapping_sub(li.dwTime) > 10 * 60 * 1000;
-                let cx = if weather.is_some() { (b.left + b.right) * 0.5 } else { wing_l + 10.0 };
+                let cx = if left_used { (b.left + b.right) * 0.5 } else { wing_l + 10.0 };
                 draw_mascote(dc, br, pt(cx, cy), 18.0f32.min(closed_h - 5.0), if dorme { Humor::Dormindo } else { Humor::Parado }, 0.0, Adereco::Nada, -1.0);
             }
             if st.flow.recording {
@@ -10159,11 +10295,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_IL_BRI => {
             // o brilho da tela mudou; arrastando na Central não mostra
-            if st.on && st.vol_on && !st.full && !st.overview && !st.peek_on && st.mode != Mode::Open && !central::is_open() {
+            if st.on && !st.full && !st.overview && !st.peek_on && st.mode != Mode::Open && !central::is_open() {
                 st.bri = (wp.0 as i32).clamp(0, 100) as f32 / 100.0;
-                show_hud(Hud::Bri, 1500);
-                crate::brilho::hide_duplicate();
+                if l.0 == 0 && st.vol_on {
+                    show_hud(Hud::Bri, 1500);
+                    crate::brilho::hide_duplicate();
+                }
             }
+            return LRESULT(0);
+        }
+        WM_IL_PERIPH => {
+            update();
             return LRESULT(0);
         }
         WM_CLIPBOARDUPDATE => {
@@ -10210,6 +10352,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
             }
             return LRESULT(1);
+        }
+        0x0219 => {
+            // Refresh recognized connected devices after PnP arrival or removal.
+            if (wp.0 == 0x8000 || wp.0 == 0x8004) && periph_in_notch() {
+                crate::perifericos::invalidate();
+                crate::perifericos::refresh();
+            }
         }
         WM_TIMER => {
             match wp.0 {
@@ -11096,6 +11245,9 @@ pub fn reload() {
     st.vol_on = shell::setting("ilha_volume", "1") != "0";
     st.copy_on = shell::setting("ilha_copiado", "1") != "0";
     st.hover_open = shell::setting("ilha_passar", "1") != "0";
+    if periph_in_notch() {
+        crate::perifericos::refresh();
+    }
     // a posição e o "aparecer com a barra oculta" (Discord, 04/12/2026); ver DESVIO_Y e NO_TOPO
     NO_TOPO.store(shell::setting("ilha_no_topo", "0") == "1" && shell::setting("barra_ocultar", "0") == "1", Ordering::Relaxed);
     let dy = shell::setting("ilha_desvio_y", "0").trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 200.0).round() as i32;
@@ -11323,6 +11475,9 @@ pub fn volume(level: f32, mute: bool) -> bool {
 }
 pub fn brilho(pct: i32) {
     post(WM_IL_BRI, pct.max(0) as usize, 0);
+}
+pub fn brilho_repouso(pct: i32) {
+    post(WM_IL_BRI, pct.clamp(0, 100) as usize, 1);
 }
 pub fn botao_mouse(down: bool, p: POINT) {
     post(WM_IL_BOTAO, down as usize, ((p.y as u16 as isize) << 16) | p.x as u16 as isize);

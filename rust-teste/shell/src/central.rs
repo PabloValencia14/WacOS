@@ -857,6 +857,7 @@ static BRIGHT_WANT: AtomicU32 = AtomicU32::new(u32::MAX);
 static BRIGHT_BUSY: AtomicBool = AtomicBool::new(false);
 static BRIGHT_WMI: AtomicBool = AtomicBool::new(false);
 static BRILHO_TEM: AtomicI32 = AtomicI32::new(-1);
+static ILHA_BRILHO_LIDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn bright_pedir(v: f32) {
     if shell::foto() {
         return;
@@ -1866,6 +1867,10 @@ pub struct BtDevice {
     pub connected: bool,
     /// -1: sem leitura
     pub battery: i32,
+    pub cod: u32,
+    pub appearance: u16,
+    pub left_bat: i32,
+    pub right_bat: i32,
 }
 static BT_LOADING: AtomicBool = AtomicBool::new(false);
 /// quando a lista do Bluetooth foi pedida (GetTickCount64)
@@ -1928,22 +1933,23 @@ fn read_windows_bt_batteries(devices: &mut Vec<BtDevice>) {
                     let mut name = [0u16; 256];
                     size = std::mem::size_of_val(&name) as u32;
                     if CM_Get_DevNode_PropertyW(node, &name_key, &mut ty, Some(name.as_mut_ptr() as *mut u8), &mut size, 0) == CR_SUCCESS && ty == DEVPROP_TYPE_STRING && name[0] != 0 {
-                        devices.push(BtDevice { address, name: from_w(&name), connected: true, battery: level as i32 });
+                        devices.push(BtDevice { address, name: from_w(&name), connected: true, battery: level as i32, cod: 0, appearance: 0, left_bat: -1, right_bat: -1 });
                     }
                 }
             }
         }
     }
 }
-fn read_bt_battery(device: &comum::windows::Devices::Bluetooth::BluetoothLEDevice) -> i32 {
+fn read_bt_battery(device: &comum::windows::Devices::Bluetooth::BluetoothLEDevice) -> (i32, i32, i32) {
     use comum::windows::Devices::Bluetooth::BluetoothCacheMode;
     use comum::windows::Devices::Bluetooth::GenericAttributeProfile::*;
     use comum::windows::Foundation::AsyncStatus;
-    let r = || -> Result<i32> {
+    let r = || -> Result<(i32, i32, i32)> {
         let services = device.GetGattServicesForUuidWithCacheModeAsync(GattServiceUuids::Battery()?, BluetoothCacheMode::Cached)?.get()?;
         if services.Status()? != GattCommunicationStatus::Success {
-            return Ok(-1);
+            return Ok((-1, -1, -1));
         }
+        let (mut overall, mut left, mut right) = (-1i32, -1i32, -1i32);
         for service in services.Services()? {
             let chars = service.GetCharacteristicsForUuidWithCacheModeAsync(GattCharacteristicUuids::BatteryLevel()?, BluetoothCacheMode::Cached)?.get()?;
             if chars.Status()? != GattCommunicationStatus::Success {
@@ -1969,14 +1975,54 @@ fn read_bt_battery(device: &comum::windows::Devices::Bluetooth::BluetoothLEDevic
                     continue;
                 }
                 let level = comum::windows::Storage::Streams::DataReader::FromBuffer(&buf)?.ReadByte()? as i32;
-                if level <= 100 {
-                    return Ok(level);
+                if level > 100 {
+                    continue;
+                }
+                let mut side = 0u8; // 0=unknown, 1=left, 2=right, 3=case
+                let desc = ch.UserDescription().map(|s| s.to_string().to_lowercase()).unwrap_or_default();
+                if desc.contains("left") {
+                    side = 1;
+                } else if desc.contains("right") {
+                    side = 2;
+                } else if desc.contains("case") || desc.contains("box") {
+                    side = 3;
+                }
+                if side == 0 {
+                    if let Ok(fmts) = ch.PresentationFormats() {
+                        for fmt in fmts {
+                            if let Ok(d) = fmt.Description() {
+                                match d {
+                                    0x010D => side = 1, // Left
+                                    0x010E => side = 2, // Right
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                match side {
+                    1 => left = level,
+                    2 => right = level,
+                    3 => {}
+                    _ => {
+                        if overall < 0 {
+                            overall = level;
+                        }
+                    }
                 }
             }
         }
-        Ok(-1)
+        if overall < 0 {
+            overall = match (left >= 0, right >= 0) {
+                (true, true) => left.min(right),
+                (true, false) => left,
+                (false, true) => right,
+                (false, false) => -1,
+            };
+        }
+        Ok((overall, left, right))
     };
-    r().unwrap_or(-1)
+    r().unwrap_or((-1, -1, -1))
 }
 /// os dispositivos BLE conectados (fones, controles...), com a bateria do Windows ou lida pelo GATT
 fn add_bluetooth_devices(devices: &mut Vec<BtDevice>) {
@@ -2007,11 +2053,18 @@ fn add_bluetooth_devices(devices: &mut Vec<BtDevice>) {
                         if name.is_empty() {
                             return Ok(());
                         }
-                        devices.push(BtDevice { address, name, connected: true, battery: -1 });
+                        devices.push(BtDevice { address, name, connected: true, battery: -1, cod: 0, appearance: 0, left_bat: -1, right_bat: -1 });
                         devices.len() - 1
                     }
                 };
                 devices[i].connected = true;
+                if devices[i].appearance == 0 {
+                    if let Ok(app) = device.Appearance() {
+                        if let Ok(raw) = app.RawValue() {
+                            devices[i].appearance = raw;
+                        }
+                    }
+                }
                 if devices[i].battery < 0 {
                     let mut level = 255i32;
                     if let Ok(v) = info.Properties().and_then(|p| p.Lookup(&battery_key)) {
@@ -2021,7 +2074,14 @@ fn add_bluetooth_devices(devices: &mut Vec<BtDevice>) {
                             }
                         }
                     }
-                    devices[i].battery = if level <= 100 { level } else { read_bt_battery(&device) };
+                    if level <= 100 {
+                        devices[i].battery = level;
+                    } else {
+                        let (ov, lb, rb) = read_bt_battery(&device);
+                        devices[i].battery = ov;
+                        devices[i].left_bat = lb;
+                        devices[i].right_bat = rb;
+                    }
                 }
                 Ok(())
             };
@@ -2072,7 +2132,7 @@ fn load_detail_agora(kind: Det) {
             if let Ok(f) = BluetoothFindFirstDevice(&sp, &mut di) {
                 loop {
                     if di.fRemembered.as_bool() || di.fAuthenticated.as_bool() {
-                        r.push(BtDevice { address: di.Address.Anonymous.ullLong, name: from_w(&di.szName), connected: di.fConnected.as_bool(), battery: -1 });
+                        r.push(BtDevice { address: di.Address.Anonymous.ullLong, name: from_w(&di.szName), connected: di.fConnected.as_bool(), battery: -1, cod: di.ulClassofDevice, appearance: 0, left_bat: -1, right_bat: -1 });
                     }
                     di.dwSize = std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32;
                     if BluetoothFindNextDevice(f, &mut di).is_err() {
@@ -3815,6 +3875,31 @@ pub struct IlhaCc {
 pub fn ilha_estado() -> IlhaCc {
     with_st(|s| IlhaCc { radio: s.radio, ssid: s.ssid.clone(), volume: s.volume, mute: s.mute, bright: s.bright, focus: s.focus, escuro: ui::dark() })
 }
+/// Keep the Control Center's cached brightness in sync with WMI, whether or not its transient HUD is enabled.
+pub fn ilha_brilho_wmi(pct: i32) {
+    let b = pct.clamp(0, 100) as f32 / 100.0;
+    with_st(|s| s.bright = b);
+    BRIGHT_WMI.store(true, Ordering::Relaxed);
+    BRILHO_TEM.store(1, Ordering::Relaxed);
+    ILHA_BRILHO_LIDO.store(true, Ordering::Relaxed);
+}
+/// Brightness value for the idle notch. Read the existing DDC/WMI source once off the UI thread when needed.
+pub fn ilha_brilho_repouso() -> Option<f32> {
+    let b = with_st(|s| s.bright);
+    if b.is_finite() && (0.0..=1.0).contains(&b) {
+        return Some(b);
+    }
+    if !shell::foto() && !ILHA_BRILHO_LIDO.swap(true, Ordering::Relaxed) {
+        std::thread::spawn(|| {
+            let b = ler_brilho();
+            with_st(|s| s.bright = b);
+            if b.is_finite() && (0.0..=1.0).contains(&b) {
+                crate::ilha::brilho_repouso((b * 100.0).round() as i32);
+            }
+        });
+    }
+    None
+}
 /// a página abriu: lê o rápido (rede, volume, foco), os rádios e o brilho numa thread; `w` recebe `msg` ao chegar
 pub fn ilha_atualiza(w: isize, msg: u32) {
     if shell::foto() {
@@ -3972,4 +4057,7 @@ pub fn bluetooth_batteries() -> Vec<BtDevice> {
 /// modo foto --medir: só repinta (o estado do foto() continua)
 pub fn foto_repinta() {
     paint();
+}
+pub fn is_bt_loading() -> bool {
+    BT_LOADING.load(Ordering::Relaxed)
 }
