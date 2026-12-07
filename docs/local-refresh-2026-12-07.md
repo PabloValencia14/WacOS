@@ -41,6 +41,14 @@ Both upstream refs and the original personal branch are ancestors of `codex/waco
 
 ## Validation and limits
 
+Independent review follow-up:
+
+- Recording finalization now removes original MP4/WAV media only after a confirmed successful final save, or after explicit user discard. Audio stop, FFmpeg exit, mux, destination conflict and rename failures retain the source files. A complete staged mux is kept when only its final rename fails. The capture app writes a `.recovery.txt` report and shows the recovery paths; a retained source is not a guarantee that a prematurely interrupted MP4 is playable.
+- The Timer view fits its complete minimum canvas into a short expanded viewport through the same transform used by its hit targets. This keeps Start, running controls and the sound picker inside the clipped view while preserving existing section navigation and timer wheel routing. Very short viewports produce smaller controls; their appearance has not been inspected graphically.
+- App Nap writes a per-process recovery journal under the settings directory's `app-nap-recovery` folder before applying throttling. It records PID, process creation time and the original power/memory/priority state; failed snapshots or durable writes leave the app awake. Restore attempts compare creation time through the same opened process handle, so a reused PID is never changed. Completed/exited process records are removed; failures remain on disk and are loaded/retried by the next Shell startup. Shutdown logs state the remaining count and recovery folder instead of claiming every app recovered. An access-denied restore can remain pending until Windows permits access or that original process exits.
+- Shell restart no longer treats an early exit with code zero or a two-second survival interval as readiness. The replacement signals a unique named event after COM/Direct2D/DirectWrite initialization, and the old Shell verifies that the launched process is still alive before handing over. Missing readiness, launch failure and timeout preserve the old Shell and terminate the unconfirmed replacement. A legacy-named Shell launches its canonical sibling directly when present; the ordinary Sequoia migration path remains available.
+- Restart readiness is rendering preflight, not a fully running replacement UI: the replacement still waits for the old PID and single-instance mutex before creating its final windows/hooks. Later startup failure still relies on the existing Windows/Explorer recovery path. Live restart/migration failure cases remain unverified.
+
 - Confirmed both upstream refs and the original personal branch are ancestors of this branch.
 - Checked the integration diff with `git -c core.whitespace=cr-at-eol diff --check`; CRLF-aware handling is required by inherited files.
 - Parsed the changed Rust integration modules with `rustfmt --emit stdout --config skip_children=true`, discarding formatter output so files were not reformatted.
