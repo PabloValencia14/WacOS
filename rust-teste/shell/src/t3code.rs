@@ -1581,6 +1581,33 @@ impl Drop for WinHttpHandle {
     }
 }
 
+fn open_local_request(connection: *mut c_void, method: &str, path: &str) -> Option<WinHttpHandle> {
+    let method = wz(method);
+    let path = wz(path);
+    let request = WinHttpHandle::from_raw(unsafe {
+        WinHttpOpenRequest(
+            connection,
+            pc(&method),
+            pc(&path),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_OPEN_REQUEST_FLAGS(0),
+        )
+    })?;
+    // WinHTTP only accepts this option on a request handle. Keep local credentials on this endpoint.
+    let disabled_features = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
+    unsafe {
+        WinHttpSetOption(
+            Some(request.0.cast_const()),
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            Some(&disabled_features),
+        )
+        .ok()?;
+    }
+    Some(request)
+}
+
 fn winhttp_response_status(request: *mut c_void) -> Option<u32> {
     let mut status = 0u32;
     let mut size = std::mem::size_of::<u32>() as u32;
@@ -1638,21 +1665,8 @@ enum TicketError {
 }
 
 fn request_websocket_ticket(connection: *mut c_void, token: &str) -> std::result::Result<String, TicketError> {
-    let method = wz("POST");
-    let path = wz("/api/auth/websocket-ticket/rpc");
-    let Some(request) = WinHttpHandle::from_raw(unsafe {
-        WinHttpOpenRequest(
-            connection,
-            pc(&method),
-            pc(&path),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_OPEN_REQUEST_FLAGS(0),
-        )
-    }) else {
-        return Err(TicketError::Failure);
-    };
+    let request = open_local_request(connection, "POST", "/api/auth/websocket-ticket/rpc")
+        .ok_or(TicketError::Failure)?;
 
     let authorization = format!("Authorization: Bearer {token}\r\n");
     let headers: Vec<u16> = authorization.encode_utf16().collect();
@@ -1735,22 +1749,11 @@ fn dispatch_rpc_websocket(
     if rpc_envelope.len() > u32::MAX as usize {
         return false;
     }
-    let path = wz(&format!(
+    let path = format!(
         "/ws?orchestrationProtocol=2&wsTicket={}",
         encode_query_component(ticket)
-    ));
-    let method = wz("GET");
-    let Some(request) = WinHttpHandle::from_raw(unsafe {
-        WinHttpOpenRequest(
-            connection,
-            pc(&method),
-            pc(&path),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_OPEN_REQUEST_FLAGS(0),
-        )
-    }) else {
+    );
+    let Some(request) = open_local_request(connection, "GET", &path) else {
         return false;
     };
 
@@ -1849,11 +1852,6 @@ fn dispatch_command(rpc_envelope: String, done: impl FnOnce(bool) + Send + 'stat
             return;
         };
         if unsafe { WinHttpSetTimeouts(session.0, 4000, 4000, 5000, 8000) }.is_err() {
-            finish(false);
-            return;
-        }
-        let disabled_features = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
-        if unsafe { WinHttpSetOption(Some(session.0.cast_const()), WINHTTP_OPTION_DISABLE_FEATURE, Some(&disabled_features)) }.is_err() {
             finish(false);
             return;
         }
