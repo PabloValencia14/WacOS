@@ -1039,6 +1039,23 @@ unsafe fn botao_redondo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: P
     add_hit(id, around(c.x, c.y, r * 2.0, r * 2.0), 0);
 }
 unsafe fn px_timer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
+    let minimum = if s().t_run { 204.0 } else { 300.0 };
+    let height = (ca.bottom - ca.top).max(0.0);
+    if height < minimum {
+        if height <= 0.0 {
+            return;
+        }
+        // Fit the complete timer canvas, including Start and the sound picker, to the bounded viewport.
+        // escalado applies the same transform to hit targets and preserves wheel/drag routing.
+        let scale = height / minimum;
+        let x = (ca.left + ca.right) * 0.5 * (1.0 - scale);
+        let y = ca.top * (1.0 - scale);
+        escalado(dc, scale, x, y, || px_timer_body(dc, br, rf(ca.left, ca.top, ca.right, ca.top + minimum)));
+    } else {
+        px_timer_body(dc, br, ca);
+    }
+}
+unsafe fn px_timer_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
     let st = s();
     let f = fonts();
     let p = px();
