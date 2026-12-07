@@ -1827,40 +1827,62 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 return LRESULT(0);
             }
         };
-        // A instância nova espera este PID e o mutex; só confirmamos a saída após ela sobreviver à janela de falha inicial.
-        match std::process::Command::new(&exe).arg("--depois-de").arg(GetCurrentProcessId().to_string()).current_dir(shell::dir()).spawn() {
+        // A legacy-named instance can launch its canonical sibling directly, without an unverified relay exit.
+        let replacement = if exe.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("SequoiaShell.exe")) {
+            exe.parent().map(|dir| dir.join("WacOSShell.exe")).filter(|p| p.is_file()).unwrap_or(exe)
+        } else { exe };
+        let event_name = format!("Local\\WacOSRestartReady-{}-{}", GetCurrentProcessId(), GetTickCount());
+        let name = wz(&event_name);
+        let Ok(ready) = CreateEventW(None, true, false, pc(&name)) else {
+            REINICIO_PENDENTE.store(false, Ordering::Release);
+            log!("restart: cannot create readiness event; current Shell stays alive");
+            return LRESULT(0);
+        };
+        match std::process::Command::new(&replacement)
+            .args(["--depois-de", &GetCurrentProcessId().to_string(), "--reinicio-pronto", &event_name])
+            .current_dir(shell::dir()).spawn()
+        {
             Ok(mut child) => {
-                let janela = h.0 as isize;
-                let pronto = reg_msg("ShellReiniciarConfirmado");
-                std::thread::spawn(move || {
-                    let inicio = std::time::Instant::now();
-                    loop {
-                        match child.try_wait() {
-                            // Ex.: SequoiaShell.exe migrando para WacOSShell.exe e saindo com código 0 logo em seguida.
-                            Ok(Some(status)) if status.success() => break,
-                            Ok(Some(status)) => {
-                                REINICIO_PENDENTE.store(false, Ordering::Release);
-                                log!("reiniciar: o Shell novo terminou antes da troca (código {})", status.code().unwrap_or(-1));
-                                return;
-                            }
-                            Err(e) => {
-                                REINICIO_PENDENTE.store(false, Ordering::Release);
-                                log!("reiniciar: não foi possível verificar o Shell novo ({e})");
-                                return;
-                            }
-                            Ok(None) if inicio.elapsed() >= std::time::Duration::from_secs(2) => break,
-                            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                let child_pid = child.id();
+                let window = h.0 as isize;
+                let event = ready.0 as isize;
+                let worker = std::thread::Builder::new().spawn(move || {
+                    let ready = HANDLE(event as *mut _);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    let confirmed = loop {
+                        if !matches!(child.try_wait(), Ok(None)) { break false; }
+                        if unsafe { WaitForSingleObject(ready, 50) } == WAIT_OBJECT_0 {
+                            // Readiness is emitted by this process after COM/Direct2D/DirectWrite initialization.
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            break matches!(child.try_wait(), Ok(None));
                         }
+                        if std::time::Instant::now() >= deadline { break false; }
+                    };
+                    unsafe { let _ = CloseHandle(ready); }
+                    if confirmed {
+                        let posted = unsafe { PostMessageW(HWND(window as *mut _), reg_msg("ShellReiniciarConfirmado"), WPARAM(0), LPARAM(0)) }.is_ok();
+                        if posted { return; }
                     }
-                    if unsafe { PostMessageW(HWND(janela as *mut _), pronto, WPARAM(0), LPARAM(0)) }.is_err() {
-                        REINICIO_PENDENTE.store(false, Ordering::Release);
-                        log!("reiniciar: não foi possível confirmar a troca; o Shell atual continua aberto");
-                    }
+                    // A timed-out replacement must not wake up later and take over after a subsequent retry.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    REINICIO_PENDENTE.store(false, Ordering::Release);
+                    log!("restart: replacement readiness not confirmed; current Shell stays alive");
                 });
+                if worker.is_err() {
+                    if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, child_pid) {
+                        let _ = TerminateProcess(process, 1);
+                        let _ = CloseHandle(process);
+                    }
+                    let _ = CloseHandle(ready);
+                    REINICIO_PENDENTE.store(false, Ordering::Release);
+                    log!("restart: readiness worker unavailable; current Shell stays alive");
+                }
             }
             Err(e) => {
+                let _ = CloseHandle(ready);
                 REINICIO_PENDENTE.store(false, Ordering::Release);
-                log!("reiniciar: não abriu o Shell novo ({e}); mantendo o Shell atual");
+                log!("restart: cannot launch replacement ({e}); current Shell stays alive");
             }
         }
         return LRESULT(0);
@@ -2369,6 +2391,20 @@ pub fn rodar(args: &[String]) -> i32 {
         return 0;
     }
     unsafe {
+        let restart_ready = args.iter().position(|arg| arg == "--reinicio-pronto").and_then(|i| args.get(i + 1));
+        let preinitialized = if let Some(name) = restart_ready {
+            // Prepare rendering while the old Shell still owns the single-instance mutex and is fully usable.
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let hi = GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default();
+            shell::set_inst(hi);
+            if OleInitialize(None).is_err() || !ui::init() { return 1; }
+            let wide = wz(name);
+            let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, pc(&wide)) else { return 1; };
+            let signaled = SetEvent(event).is_ok();
+            let _ = CloseHandle(event);
+            if !signaled { return 1; }
+            true
+        } else { false };
         if let Some(i) = args.iter().position(|a| a == "--depois-de") {
             // reinício: espera o Shell antigo sair (até 20 s)
             if let Some(pid) = args.get(i + 1).and_then(|p| p.parse().ok()) {
@@ -2397,8 +2433,8 @@ pub fn rodar(args: &[String]) -> i32 {
         let _ = std::fs::rename(format!("{dir}\\shell.log"), format!("{dir}\\shell-anterior.log"));
         shell::log_abrir(&format!("{dir}\\shell.log"));
         log!("Shell iniciando (porte em Rust)");
-        let _ = OleInitialize(None);
-        if !ui::init() {
+        if !preinitialized { let _ = OleInitialize(None); }
+        if !preinitialized && !ui::init() {
             log!("erro: Direct2D/DirectWrite");
             return 1;
         }
