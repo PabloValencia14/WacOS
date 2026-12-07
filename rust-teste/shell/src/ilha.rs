@@ -2159,7 +2159,30 @@ fn ia_corpo() -> f32 {
     IA_ROW + if a.fase == IaFase::Resposta && a.resp_h > 0.0 { a.resp_h + 12.0 } else { 0.0 }
 }
 fn expanded_panel_limit() -> f32 {
-    panel_h().max(392.0 * panel_z())
+    let preferred = panel_h().max(392.0 * panel_z());
+    let st = s();
+    if st.foto.is_some() || st.wnd.0.is_null() {
+        return preferred;
+    }
+    unsafe {
+        let mon = mon_ilha();
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return preferred;
+        }
+        // Use the same monitor, DPI and vertical offset as place(). The island can follow a secondary monitor.
+        let (mut dx, mut dy) = (0u32, 0u32);
+        let dpi = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+            dx as f32 / 96.0
+        } else {
+            ui::scale(st.wnd).max(0.5)
+        };
+        let scale = (dpi * escala_ilha()).max(0.1);
+        let start = mi.rcMonitor.top + (DESVIO_Y.load(Ordering::Relaxed) as f32 * dpi).round() as i32;
+        let available = (mi.rcWork.bottom - start).max(0) as f32 / scale;
+        let chrome = top_off() + head_h() + 8.0;
+        preferred.min((available - chrome).max(0.0))
+    }
 }
 fn expanded_panel_gap() -> f32 {
     if notch() { 4.0 } else { 6.0 }
@@ -2182,7 +2205,7 @@ fn expanded_panel_height() -> f32 {
     let st = s();
     let z = panel_z();
     let chrome = expanded_panel_gap() + (PANEL_TOP + PANEL_BOTTOM) * z;
-    let max_content = (expanded_panel_limit() - chrome) / z;
+    let max_content = ((expanded_panel_limit() - chrome) / z).max(0.0);
     let content = match st.tab {
         TAB_HOME => {
             let library = simpmusic::has_items();
@@ -2230,9 +2253,9 @@ fn expanded_panel_height() -> f32 {
             }
         }
         TAB_IA if ia().sub == SUB_CONTROLE => 274.0,
-        _ => return panel_h(),
+        _ => return panel_h().min(expanded_panel_limit()),
     };
-    (chrome + content.min(max_content) * z).ceil()
+    (chrome + content.min(max_content) * z).ceil().min(expanded_panel_limit())
 }
 fn periph_in_notch() -> bool {
     shell::setting("ilha", "0") == "1"
@@ -3708,23 +3731,19 @@ fn around(cx: f32, cy: f32, w: f32, h: f32) -> RectF {
 }
 /// a área visível de uma página com rolagem: o que sai dela não recebe clique (02/12/2026, Ajustes da Ilha)
 static HIT_CLIP: Global<Option<RectF>> = Global::new(None);
+fn clip_hit_rect(r: RectF, clip: RectF) -> RectF {
+    rf(r.left.max(clip.left), r.top.max(clip.top), r.right.min(clip.right), r.bottom.min(clip.bottom))
+}
 fn add_hit(id: HitId, r: RectF, arg: i32) {
+    // Clip after applying the drawing transform: all nested viewports use window coordinates.
+    let r = xf_rect(r);
     let r = match *HIT_CLIP.get() {
         Some(c) => {
-            let i = rf(r.left.max(c.left), r.top.max(c.top), r.right.min(c.right), r.bottom.min(c.bottom));
+            let i = clip_hit_rect(r, c);
             if i.right <= i.left || i.bottom <= i.top {
                 return;
             }
             i
-        }
-        None => r,
-    };
-    // o que é desenhado com escala (no painel) registra o clique já no lugar
-    let r = match ia().hitxf {
-        Some(m) => {
-            let t = |x: f32, y: f32| (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32);
-            let (a, b) = (t(r.left, r.top), t(r.right, r.bottom));
-            rf(a.0, a.1, b.0, b.1)
         }
         None => r,
     };
@@ -8670,7 +8689,15 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
     let top0 = b.top + head_h() + expanded_panel_gap();
     let z = panel_z();
     let d = rf(0.0, 0.0, (b.right - b.left) / z, (b.bottom - top0) / z);
-    escalado(dc, z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
+    escalado(dc, z, b.left, top0, || {
+        let old_clip = *HIT_CLIP.get();
+        let viewport = xf_rect(d);
+        *HIT_CLIP.get() = Some(old_clip.map(|old| clip_hit_rect(old, viewport)).unwrap_or(viewport));
+        dc.PushAxisAlignedClip(&d, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        draw_painel_corpo(dc, br, d, t);
+        dc.PopAxisAlignedClip();
+        *HIT_CLIP.get() = old_clip;
+    });
 }
 unsafe fn draw_capture_recording(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let rec = CAPTURE_RECORDING.get();
