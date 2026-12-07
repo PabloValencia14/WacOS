@@ -8699,15 +8699,6 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
         *HIT_CLIP.get() = old_clip;
     });
 }
-fn notch_text(pt: &str, en: &str, es: &str) -> String {
-    match idioma::current() {
-        idioma::PT => pt.to_owned(),
-        idioma::EN => en.to_owned(),
-        idioma::ES => es.to_owned(),
-        _ => idioma::tr_pick(pt, en),
-    }
-}
-
 unsafe fn draw_capture_recording(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let rec = CAPTURE_RECORDING.get();
     let f = fonts();
