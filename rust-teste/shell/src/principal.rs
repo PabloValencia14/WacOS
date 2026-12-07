@@ -1920,6 +1920,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         if !REINICIO_PENDENTE.load(Ordering::Acquire) {
             return LRESULT(0);
         }
+        mesa::suspend_restart_watchdog();
         mesa::no_explorer_on_exit();
         tray::sem_aviso_ao_sair();
         janelas::manter_ao_reiniciar();
@@ -2439,6 +2440,19 @@ fn restart_process_active(process: HANDLE, active: HANDLE, timeout_ms: u32) -> b
         if std::time::Instant::now() >= deadline { return false; }
     }
 }
+fn transfer_restart_watchdog(process: HANDLE, ownership: HANDLE, armed: HANDLE, accepted: HANDLE) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        unsafe {
+            if WaitForSingleObject(process, 0) != WAIT_TIMEOUT { return false; }
+            if WaitForSingleObject(armed, 100) == WAIT_OBJECT_0 {
+                // Wait for acknowledgement even if the app exits concurrently: an accepting watcher now owns exit recovery.
+                return SetEvent(ownership).is_ok() && WaitForSingleObject(accepted, 5000) == WAIT_OBJECT_0;
+            }
+        }
+        if std::time::Instant::now() >= deadline { return false; }
+    }
+}
 /// A separate process with no windows/hooks keeps recovery alive after the old Shell releases its mutex.
 fn restart_guard(args: &[String]) -> Option<i32> {
     let index = args.iter().position(|arg| arg == "--reinicio-vigia")?;
@@ -2448,13 +2462,23 @@ fn restart_guard(args: &[String]) -> Option<i32> {
         let child: u32 = values[1].parse().ok()?;
         unsafe {
             // Hold process handles from before handoff; PID reuse cannot redirect recovery to another process.
-            let parent = RestartHandle(OpenProcess(PROCESS_SYNCHRONIZE, false, parent).ok()?);
+            let parent = RestartHandle(OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, parent).ok()?);
             let child = RestartHandle(OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, child).ok()?);
             let active = RestartHandle(OpenEventW(SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE, false, pc(&wz(&values[2]))).ok()?);
+            let ownership = RestartHandle(CreateEventW(None, true, false, pc(&wz(&format!("{}-watchdog-{}", values[2], values[1])))).ok()?);
+            let watcher_armed = RestartHandle(CreateEventW(None, true, false, pc(&wz(&format!("{}-watchdog-armed-{}", values[2], values[1])))).ok()?);
+            let watcher_accepted = RestartHandle(CreateEventW(None, true, false, pc(&wz(&format!("{}-watchdog-accepted-{}", values[2], values[1])))).ok()?);
             let armed = RestartHandle(OpenEventW(EVENT_MODIFY_STATE, false, pc(&wz(&values[3]))).ok()?);
             SetEvent(armed.0).ok()?;
-            if WaitForSingleObject(parent.0, INFINITE) != WAIT_OBJECT_0 { return None; }
-            if restart_process_active(child.0, active.0, 60_000) { return Some(()); }
+            if WaitForSingleObject(parent.0, 60_000) != WAIT_OBJECT_0 {
+                let _ = TerminateProcess(parent.0, 1);
+                if WaitForSingleObject(parent.0, 5000) != WAIT_OBJECT_0 {
+                    let _ = std::process::Command::new("explorer.exe").spawn();
+                    return None;
+                }
+            }
+            if restart_process_active(child.0, active.0, 60_000)
+                && transfer_restart_watchdog(child.0, ownership.0, watcher_armed.0, watcher_accepted.0) { return Some(()); }
             // Never create a second active Shell. Confirm the failed replacement has exited first.
             if WaitForSingleObject(child.0, 0) == WAIT_TIMEOUT {
                 let _ = TerminateProcess(child.0, 1);
@@ -2471,7 +2495,14 @@ fn restart_guard(args: &[String]) -> Option<i32> {
             if let Ok(mut recovery) = recovery {
                 if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, recovery.id()) {
                     let process = RestartHandle(process);
-                    if restart_process_active(process.0, active.0, 60_000) { return Some(()); }
+                    let recovery_ownership = CreateEventW(None, true, false, pc(&wz(&format!("{}-watchdog-{}", values[2], recovery.id()))));
+                    let recovery_armed = CreateEventW(None, true, false, pc(&wz(&format!("{}-watchdog-armed-{}", values[2], recovery.id()))));
+                    let recovery_accepted = CreateEventW(None, true, false, pc(&wz(&format!("{}-watchdog-accepted-{}", values[2], recovery.id()))));
+                    if let (Ok(ownership), Ok(armed), Ok(accepted)) = (recovery_ownership, recovery_armed, recovery_accepted) {
+                        let (ownership, armed, accepted) = (RestartHandle(ownership), RestartHandle(armed), RestartHandle(accepted));
+                        if restart_process_active(process.0, active.0, 60_000)
+                            && transfer_restart_watchdog(process.0, ownership.0, armed.0, accepted.0) { return Some(()); }
+                    }
                 }
                 let _ = recovery.kill(); let _ = recovery.wait();
             }
@@ -2610,7 +2641,8 @@ pub fn rodar(args: &[String]) -> i32 {
         gestos::sync();
         boot::progress(0.7);
         tray::start(Box::new(menubar::update));
-        mesa::start(hi, g_msg);
+        let watchdog_handoff = args.iter().position(|a| a == "--reinicio-ativo").and_then(|i| args.get(i + 1));
+        mesa::start(hi, g_msg, watchdog_handoff.map(String::as_str));
         menus::start();
         if !so_dock {
             dialogs::start();
