@@ -1637,6 +1637,8 @@ fn destroy_overlays() {
         }
     }
 }
+const OVERLAY_EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
+
 fn ensure_overlays(ms: &[Mon]) {
     let same = ms.len() == a().ov.len() && ms.iter().zip(a().ov.iter()).all(|(m, o)| m.rc == o.m.rc && m.sc == o.m.sc);
     if same {
@@ -1654,7 +1656,7 @@ fn ensure_overlays(ms: &[Mon]) {
             RegisterClassExW(&wc);
         }
         for m in ms {
-            let h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("SequoiaCapturaTela"), w!("Captura de Tela"), WS_POPUP, m.rc.left, m.rc.top, m.rc.right - m.rc.left, m.rc.bottom - m.rc.top, None, None, hi, None).unwrap_or_default();
+            let h = CreateWindowExW(OVERLAY_EX_STYLE, w!("SequoiaCapturaTela"), w!("Captura de Tela"), WS_POPUP, m.rc.left, m.rc.top, m.rc.right - m.rc.left, m.rc.bottom - m.rc.top, None, None, hi, None).unwrap_or_default();
             let t = BOOL(1);
             let _ = DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &t as *const _ as *const c_void, 4);
             let corner = 1i32; // sem cantos arredondados
@@ -1888,10 +1890,17 @@ fn show_options() {
     let o = &a().ov[ss().bar_ov];
     let oh = o.h;
     let p = POINT { x: ss().btn[B_OPTIONS].left, y: ss().btn[B_OPTIONS].top - (6.0 * o.m.sc) as i32 };
-    unsafe {
-        let _ = SetForegroundWindow(oh);
-    }
+    let prev = unsafe {
+        let prev = GetForegroundWindow();
+        focus_for_menu(oh);
+        prev
+    };
     let mut id = ctxmenu::show_items(oh, p, &items);
+    unsafe {
+        if !prev.0.is_null() && prev != oh && IsWindow(prev).as_bool() && GetForegroundWindow() == oh {
+            let _ = SetForegroundWindow(prev);
+        }
+    }
     if !ss().on {
         return;
     }
@@ -2023,8 +2032,6 @@ fn start_session(kind: i32, clip: bool) {
             let c = BOOL(0);
             let _ = DwmSetWindowAttribute(o.h, DWMWA_CLOAK, &c as *const _ as *const c_void, 4);
         }
-        let mi = mon_index_at(&s.mons, s.cur).filter(|&i| i < a().ov.len()).unwrap_or(0);
-        let _ = SetForegroundWindow(a().ov[mi].h);
         SetCursor(cursor_now());
     }
     if s.notch { notify_notch(true); }
@@ -2309,6 +2316,9 @@ fn on_key(vk: u16, down: bool) {
     }
 }
 extern "system" fn ov_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
+    if m == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
     unsafe {
         if A.get().is_none() {
             return DefWindowProcW(h, m, w_, l);
@@ -2469,6 +2479,16 @@ fn thumb_tick() {
     }
     thumb_place();
 }
+fn focus_for_menu(h: HWND) {
+    unsafe {
+        let m = 0x53484C4Cusize;
+        keybd_event(VK_MENU.0 as u8, 0, KEYBD_EVENT_FLAGS(0), m);
+        keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), m);
+        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, m);
+        keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, m);
+        let _ = SetForegroundWindow(h);
+    }
+}
 fn thumb_menu(h: HWND) {
     use ctxmenu::Item;
     let items = [Item::new(tr("Abrir"), 1), Item::new(tr("Editar"), 2), Item::sep(), Item::new(tr("Mostrar no Finder"), 3), Item::new(tr("Copiar"), 4), Item::sep(), Item::new(tr("Apagar"), 5), Item::new(tr("Fechar"), 6)];
@@ -2477,15 +2497,7 @@ fn thumb_menu(h: HWND) {
         t.down = false;
         t.hover = true;
     }
-    unsafe {
-        // a miniatura não ativa: Alt com uma tecla sem uso no meio (vkE8) libera a frente sem o app de trás abrir o menu dele
-        let m = 0x53484C4Cusize;
-        keybd_event(VK_MENU.0 as u8, 0, KEYBD_EVENT_FLAGS(0), m);
-        keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), m);
-        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, m);
-        keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, m);
-        let _ = SetForegroundWindow(h);
-    }
+    focus_for_menu(h);
     let mut p = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut p);
@@ -2960,5 +2972,23 @@ fn main() {
         destroy_thumb();
         destroy_overlays();
         OleUninitialize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_ex_style_prevents_foreground_activation() {
+        assert_ne!(OVERLAY_EX_STYLE.0 & WS_EX_TOPMOST.0, 0);
+        assert_ne!(OVERLAY_EX_STYLE.0 & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(OVERLAY_EX_STYLE.0 & WS_EX_NOACTIVATE.0, 0);
+    }
+
+    #[test]
+    fn overlay_mouse_activate_does_not_steal_focus() {
+        let res = ov_proc(HWND::default(), WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0));
+        assert_eq!(res, LRESULT(MA_NOACTIVATE as isize));
     }
 }

@@ -474,6 +474,7 @@ struct S {
     style: Style,
     bar_pt: f32,
     full: bool,
+    overview: bool,
     shown: bool,
     mode: Mode,
     prev: Mode,
@@ -594,6 +595,7 @@ fn s() -> &'static mut S {
         style: Style::Notch,
         bar_pt: 24.0,
         full: false,
+        overview: false,
         shown: false,
         mode: Mode::Hidden,
         prev: Mode::Hidden,
@@ -2097,6 +2099,9 @@ fn capture_tool_click(action: i32) {
 
 fn want() -> Mode {
     let st = s();
+    if st.overview {
+        return Mode::Hidden;
+    }
     if *CAPTURE_PAUSE.get() != 0 {
         return st.mode;
     }
@@ -10154,7 +10159,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_IL_BRI => {
             // o brilho da tela mudou; arrastando na Central não mostra
-            if st.on && st.vol_on && !st.full && !st.peek_on && st.mode != Mode::Open && !central::is_open() {
+            if st.on && st.vol_on && !st.full && !st.overview && !st.peek_on && st.mode != Mode::Open && !central::is_open() {
                 st.bri = (wp.0 as i32).clamp(0, 100) as f32 / 100.0;
                 show_hud(Hud::Bri, 1500);
                 crate::brilho::hide_duplicate();
@@ -11220,34 +11225,50 @@ fn apply_full(on: bool) {
     log!("ilha: {}", if on { "tela cheia, some" } else { "saiu da tela cheia" });
     if on {
         // some na hora, sem animar: uma janela "sempre no topo" por cima do jogo pode tirá-lo da tela cheia
-        unsafe {
-            let _ = KillTimer(st.wnd, TM_EQ);
-            let _ = KillTimer(st.wnd, TM_HOVER);
-            let _ = KillTimer(st.wnd, TM_LEAVE);
-            if st.running {
-                st.running = false;
-                ui::frame_clock(st.wnd, WM_IL_FRAME, false);
-            }
-            let _ = ShowWindow(st.wnd, SW_HIDE);
-        }
-        st.shown = false;
-        st.rgn = RECT::default();
-        // com ilha_vidro=1 o fundo de vidro é outra janela: só o vidro_segue a esconde, e o caminho que o chama
-        // (fim da animação para Hidden) não roda aqui, porque o modo já foi trocado à força. Sem isto a pílula de
-        // vidro ficava por cima do vídeo em tela cheia
-        vidro_segue();
-        st.mode = Mode::Hidden;
-        st.prev = Mode::Hidden;
-        st.open_on = false;
-        st.hover_in = false;
-        let z = size_of(Mode::Hidden);
-        st.w = Spr { x: z.w, v: 0.0, t: z.w };
-        st.h = Spr { x: z.h, v: 0.0, t: z.h };
-        st.rt = Spr { x: z.rt, v: 0.0, t: z.rt };
-        st.rb = Spr { x: z.rb, v: 0.0, t: z.rb };
-        st.a = Spr::default();
+        hide_now();
     }
     update();
+}
+fn hide_now() {
+    let st = s();
+    unsafe {
+        let _ = KillTimer(st.wnd, TM_EQ);
+        let _ = KillTimer(st.wnd, TM_HOVER);
+        let _ = KillTimer(st.wnd, TM_LEAVE);
+        if st.running {
+            st.running = false;
+            ui::frame_clock(st.wnd, WM_IL_FRAME, false);
+        }
+        let _ = ShowWindow(st.wnd, SW_HIDE);
+    }
+    st.shown = false;
+    st.rgn = RECT::default();
+    // com ilha_vidro=1 o fundo de vidro é outra janela: só o vidro_segue a esconde, e o caminho que o chama
+    // (fim da animação para Hidden) não roda aqui, porque o modo já foi trocado à força. Sem isto a pílula de
+    // vidro ficava por cima do vídeo em tela cheia
+    vidro_segue();
+    st.mode = Mode::Hidden;
+    st.prev = Mode::Hidden;
+    st.open_on = false;
+    st.hover_in = false;
+    let z = size_of(Mode::Hidden);
+    st.w = Spr { x: z.w, v: 0.0, t: z.w };
+    st.h = Spr { x: z.h, v: 0.0, t: z.h };
+    st.rt = Spr { x: z.rt, v: 0.0, t: z.rt };
+    st.rb = Spr { x: z.rb, v: 0.0, t: z.rb };
+    st.a = Spr::default();
+}
+pub fn set_overview(open: bool) {
+    let st = s();
+    if st.wnd.0.is_null() || st.overview == open {
+        return;
+    }
+    st.overview = open;
+    if open {
+        hide_now();
+    } else {
+        update();
+    }
 }
 /// a cada mudança da janela da frente: nada com a Ilha desligada; ligada, no máximo a cada 250 ms, com uma última
 /// conferência 250 ms depois do último movimento
