@@ -1752,18 +1752,16 @@ fn start_recording(rect: RECT) -> bool {
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(&video_path);
-            let _ = std::fs::remove_dir_all(&audio_dir);
             notify_record(5, 0);
+            recording_recovery(&video_path, &audio_dir, &path);
             return false;
         }
     };
     std::thread::sleep(Duration::from_millis(250));
     if child.try_wait().ok().flatten().is_some() {
         let _ = audio.stop();
-        let _ = std::fs::remove_file(&video_path);
-        let _ = std::fs::remove_dir_all(&audio_dir);
         notify_record(5, 0);
+        recording_recovery(&video_path, &audio_dir, &path);
         return false;
     }
     a().recording = Some(Record { child, path, video_path, audio_dir, audio, started: Instant::now(), paused: false });
@@ -1775,6 +1773,16 @@ fn chrono_stamp() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     // Monotonic unique enough for filenames without adding a date/time dependency.
     now.to_string()
+}
+fn recording_recovery(video_path: &str, audio_dir: &std::path::Path, output_path: &str) {
+    let mux_path = std::path::Path::new(output_path).with_extension("muxing.mp4");
+    let message = format!(
+        "The recording could not be saved completely. Any captured media has been kept for recovery.\n\nVideo: {video_path}\nAudio: {}\nStaged output: {}",
+        audio_dir.display(), mux_path.display()
+    );
+    let report = std::path::Path::new(output_path).with_extension("recovery.txt");
+    let _ = std::fs::write(&report, &message);
+    app2d::message_box(&message, "Screen recording", MB_OK | MB_ICONERROR);
 }
 fn finish_recording(save: bool) {
     if !save {
@@ -1803,18 +1811,24 @@ fn finish_recording(save: bool) {
     let audio_paths = rec.audio.stop();
     let ok = if video_ok {
         match audio_paths {
-            Ok(paths) if paths.is_empty() => std::fs::rename(&video_path, &path).is_ok(),
+            Ok(paths) if paths.is_empty() => !std::path::Path::new(&path).exists()
+                && std::fs::rename(&video_path, &path).is_ok(),
             Ok(paths) => mux_recording(&video_path, &paths, &path),
             Err(_) => false,
         }
     } else {
         false
     };
-    let _ = std::fs::remove_file(&video_path);
-    let _ = std::fs::remove_dir_all(&audio_dir);
+    if ok {
+        let _ = std::fs::remove_file(&video_path);
+        let _ = std::fs::remove_dir_all(&audio_dir);
+    }
     unsafe { let _ = KillTimer(a().msg, T_RECORD); }
     a().recording = None;
     notify_record(if ok { 3 } else { 5 }, elapsed);
+    if !ok {
+        recording_recovery(&video_path, &audio_dir, &path);
+    }
 }
 fn discard_recording(result_status: usize) {
     let Some(rec) = a().recording.as_mut() else { return; };
@@ -1826,13 +1840,20 @@ fn discard_recording(result_status: usize) {
     let _ = rec.child.wait();
     let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
     let video_path = rec.video_path.clone();
+    let path = rec.path.clone();
     let audio_dir = rec.audio_dir.clone();
     let _ = rec.audio.stop();
-    let _ = std::fs::remove_file(video_path);
-    let _ = std::fs::remove_dir_all(audio_dir);
+    if result_status == 4 {
+        // Only an explicit user discard is allowed to remove original media.
+        let _ = std::fs::remove_file(&video_path);
+        let _ = std::fs::remove_dir_all(&audio_dir);
+    }
     unsafe { let _ = KillTimer(a().msg, T_RECORD); }
     a().recording = None;
     notify_record(result_status, elapsed);
+    if result_status != 4 {
+        recording_recovery(&video_path, &audio_dir, &path);
+    }
 }
 fn mux_recording(video_path: &str, audio_paths: &[std::path::PathBuf], output_path: &str) -> bool {
     if audio_paths.is_empty() {
@@ -1864,7 +1885,7 @@ fn mux_recording(video_path: &str, audio_paths: &[std::path::PathBuf], output_pa
         && mux_path.metadata().map(|metadata| metadata.len() > 1024).unwrap_or(false);
     if ok {
         if std::fs::rename(&mux_path, output_path).is_err() {
-            let _ = std::fs::remove_file(&mux_path);
+            // A complete staged MP4 is also recoverable if the final rename failed.
             false
         } else {
             true
