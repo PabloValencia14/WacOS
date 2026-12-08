@@ -296,6 +296,12 @@ fn pergunta(q: &str, num: i32, proprio: Option<&str>) -> (String, bool) {
     let sistema = if let Some(p) = proprio { p.to_string() } else { sr::com_instrucoes(&format!("You are Siri inside WacOS, a macOS-style desktop for Windows. Answer briefly and clearly, in the same language as the question. Use plain text, without Markdown. {}", contexto())) };
     let cab = sr::cabecalhos(pv, &chave);
     drop(chave);
+    // a IA da Ilha no modo agente com um serviço por chave (GitLab #2): a conversa com a ferramenta do PowerShell
+    if proprio.is_some() && agente_api_ativo() && pv.fmt == Formato::OpenAi {
+        let r = pergunta_agente_api(pv, &modelo, &cab, &sistema, q, num);
+        drop(cab); // a chave ia no cabeçalho
+        return r;
+    }
     let mut web = shell::setting("siri_web", "1") != "0";
     if web && pv.fmt == Formato::Gemini && SEM_BUSCA.lock().unwrap().contains(&modelo) {
         web = false; // já se sabe: sem cota para a pesquisa
@@ -661,7 +667,7 @@ fn tfs() -> (IDWriteTextFormat, IDWriteTextFormat) {
             let a = ui::fmt(15.0, DWRITE_FONT_WEIGHT_NORMAL);
             unsafe {
                 for f in [&q, &a] {
-                    let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    let _ = comum::cjk::quebrar(f, DWRITE_WORD_WRAPPING_WRAP);
                     let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                 }
             }
@@ -1398,3 +1404,4 @@ pub fn pergunta_ilha(sistema: &str, q: &str) -> (String, bool) {
     pergunta(q, NUM.load(Ordering::SeqCst), Some(&s))
 }
 include!("siri_claude_aberto.rs");
+include!("siri_agente_api.rs");

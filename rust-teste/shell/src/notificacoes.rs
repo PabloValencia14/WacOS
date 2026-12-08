@@ -76,6 +76,93 @@ const WM_NC_BFRAME: u32 = WM_APP + 93;
 const T_TICK: usize = 1;
 const T_FOCO: usize = 2;
 const T_ANIM: usize = 3;
+const T_WIN: usize = 4;
+// pedido de 07/12/2026 (2ª rodada): o Win com a Central aberta. Com ela em foco o gancho do teclado não vê as teclas;
+// fechar a Central no Win (1ª rodada) impedia tirar print dela aberta. Agora a Central só sai da FRENTE: a frente vai para
+// a janela que estava antes dela (o gancho volta a ver as teclas) e ela continua visível. Win sozinho → a ação do Win
+// (Launchpad/Spotlight) e a Central fecha; Win+Shift+S/3/4 → a Captura do WacOS pega a Central aberta e, quando a captura
+// termina, a Central volta a ter o foco
+static WIN_EST: AtomicU32 = AtomicU32::new(0); // 0 nada; 1 Win apertado; 2 soltou; 3 a captura está na frente
+static WIN_COMBO: AtomicU32 = AtomicU32::new(0);
+static WIN_T: AtomicU32 = AtomicU32::new(0);
+static WIN_ALVO: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static WIN_ANTES: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+fn tecla_desce(v: VIRTUAL_KEY) -> bool {
+    unsafe { comum::windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(v.0 as i32) as u16 & 0x8000 != 0 }
+}
+fn win_solta_frente(h: HWND) {
+    unsafe {
+        let mut alvo = HWND(WIN_ANTES.load(Ordering::Relaxed) as *mut c_void);
+        let mut pid = 0;
+        if !alvo.0.is_null() {
+            GetWindowThreadProcessId(alvo, Some(&mut pid));
+        }
+        if alvo.0.is_null() || !IsWindowVisible(alvo).as_bool() || pid == GetCurrentProcessId() {
+            alvo = GetShellWindow();
+        }
+        WIN_ALVO.store(alvo.0 as isize, Ordering::Relaxed);
+        WIN_COMBO.store(0, Ordering::Relaxed);
+        WIN_EST.store(1, Ordering::Relaxed);
+        let _ = SetForegroundWindow(alvo);
+        SetTimer(h, T_WIN, 40, None);
+    }
+}
+fn win_fim(h: HWND, volta: bool) {
+    WIN_EST.store(0, Ordering::Relaxed);
+    unsafe {
+        let _ = KillTimer(h, T_WIN);
+        if volta && n().open {
+            let _ = SetForegroundWindow(h);
+            let _ = SetFocus(h);
+        }
+    }
+}
+fn win_vigia(h: HWND) {
+    if !n().open {
+        WIN_EST.store(0, Ordering::Relaxed);
+        unsafe {
+            let _ = KillTimer(h, T_WIN);
+        }
+        return;
+    }
+    let agora = unsafe { GetTickCount() };
+    let win = tecla_desce(VK_LWIN) || tecla_desce(VK_RWIN);
+    let f = unsafe { GetForegroundWindow() };
+    let cls = shell::class_name(f);
+    match WIN_EST.load(Ordering::Relaxed) {
+        1 => {
+            if tecla_desce(VK_SHIFT) || tecla_desce(VK_CONTROL) || tecla_desce(VK_MENU) {
+                WIN_COMBO.store(1, Ordering::Relaxed);
+            }
+            if !win {
+                WIN_EST.store(2, Ordering::Relaxed);
+                WIN_T.store(agora, Ordering::Relaxed);
+            }
+        }
+        2 => {
+            let dt = agora.wrapping_sub(WIN_T.load(Ordering::Relaxed));
+            if cls.contains("Captura") {
+                WIN_EST.store(3, Ordering::Relaxed);
+            } else if f == h {
+                win_fim(h, false);
+            } else if WIN_COMBO.load(Ordering::Relaxed) == 0 {
+                // Win sozinho: o gancho abre a ação do Win; a Central sai
+                log!("notificações: fechou (tecla Windows)");
+                win_fim(h, false);
+                close("tecla Windows");
+            } else if dt > 2500 || (f.0 as isize != WIN_ALVO.load(Ordering::Relaxed) && dt > 300) {
+                // atalho sem captura (ou ela não veio): a Central volta para a frente
+                win_fim(h, true);
+            }
+        }
+        _ => {
+            // a captura na frente: espera ela sair
+            if !cls.contains("Captura") {
+                win_fim(h, true);
+            }
+        }
+    }
+}
 const T_BANNER: usize = 2;
 const MAX_BANS: usize = 3;
 const BAN_GAP: f32 = 8.0;
@@ -761,7 +848,9 @@ fn glass_end() {
         unsafe {
             let _ = GetClientRect(st.back, &mut wr);
         }
-        backdrop::set_pieces(st.back, wr.right as f32, wr.bottom as f32, &st.pecas, st.peca_tinta, 0.0);
+        // cartões com texto: piso de tinta e um desfoque leve, como a Central de Controle (4,5); com 0 a tinta baixa
+        // deixava o texto em cima do app de trás, com 20 o vidro real virava fosco chapado (sem clareza nem refração)
+        backdrop::set_pieces(st.back, wr.right as f32, wr.bottom as f32, &st.pecas, st.peca_tinta, 5.0);
         st.pecas.clear();
         return;
     }
@@ -796,7 +885,7 @@ fn colors() -> Pal {
         return if dark {
             p([col(0.10, 0.10, 0.11, 0.40), col(0.16, 0.16, 0.17, 0.36), col(1.0, 1.0, 1.0, 0.95), col(1.0, 1.0, 1.0, 0.62), col(1.0, 1.0, 1.0, 0.10), col(0.24, 0.24, 0.25, 0.98), col(1.0, 1.0, 1.0, 0.85), col(1.0, 1.0, 1.0, 0.14), col(1.0, 1.0, 1.0, 0.97)])
         } else {
-            p([col(1.0, 1.0, 1.0, 0.50), col(1.0, 1.0, 1.0, 0.42), col(0.0, 0.0, 0.0, 0.88), col(0.0, 0.0, 0.0, 0.55), col(1.0, 1.0, 1.0, 0.45), col(0.98, 0.98, 0.98, 0.98), col(0.0, 0.0, 0.0, 0.62), col(0.0, 0.0, 0.0, 0.07), col(1.0, 1.0, 1.0, 0.97)])
+            p([col(0.98, 0.98, 0.99, 0.56), col(0.98, 0.98, 0.99, 0.48), col(0.0, 0.0, 0.0, 0.88), col(0.0, 0.0, 0.0, 0.55), col(1.0, 1.0, 1.0, 0.45), col(0.98, 0.98, 0.98, 0.98), col(0.0, 0.0, 0.0, 0.62), col(0.0, 0.0, 0.0, 0.07), col(1.0, 1.0, 1.0, 0.97)])
         };
     }
     if dark {
@@ -855,7 +944,7 @@ fn fmt(size: f32, wt: DWRITE_FONT_WEIGHT, family: Option<&str>, wrap: bool) -> I
         None => ui::fmt(size, wt),
     };
     unsafe {
-        let _ = tf.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
+        let _ = comum::cjk::quebrar(&tf, if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
         let ell = ui::dw().CreateEllipsisTrimmingSign(&tf).ok();
         let t = DWRITE_TRIMMING { granularity: if wrap { DWRITE_TRIMMING_GRANULARITY_WORD } else { DWRITE_TRIMMING_GRANULARITY_CHARACTER }, delimiter: 0, delimiterCount: 0 };
         let _ = tf.SetTrimming(&t, ell.as_ref());
@@ -875,7 +964,7 @@ unsafe fn text(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, s: &str, tf: 
     if s.is_empty() {
         return;
     }
-    let _ = tf.SetTextAlignment(al);
+    let _ = comum::cjk::alinhar(tf, al);
     let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     let w_ = w(s);
     if shadow {
@@ -1276,6 +1365,23 @@ unsafe fn draw_x(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, a
     dc.DrawLine(pt(c.x - arm, c.y - arm), pt(c.x + arm, c.y + arm), br, stroke, ss.as_ref());
     dc.DrawLine(pt(c.x - arm, c.y + arm), pt(c.x + arm, c.y - arm), br, stroke, ss.as_ref());
 }
+/// vidro real no claro: um véu branco suave só no miolo do cartão (atrás do texto), sumindo antes da borda; a
+/// faixa da borda fica limpa para a refração e o texto preto não cai direto em cima do app escuro de trás
+unsafe fn realce(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, rad: f32) {
+    let st = n();
+    if !st.real || st.banner_host || st.foto.is_some() || ui::dark() || !liquid::on() {
+        return;
+    }
+    for i in 0..5 {
+        let inn = 5.0 + 2.5 * i as f32;
+        if r.right - r.left < 2.0 * inn + 4.0 || r.bottom - r.top < 2.0 * inn + 4.0 {
+            break;
+        }
+        br.SetColor(&col(1.0, 1.0, 1.0, 0.055));
+        let rr_ = (rad - inn).max(4.0);
+        dc.FillRoundedRectangle(&comum::rr(rf(r.left + inn, r.top + inn, r.right - inn, r.bottom - inn), rr_, rr_), br);
+    }
+}
 unsafe fn border(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal, r: RectF, rad: f32) {
     if liquid::on() {
         liquid::rim(&dc.cast().unwrap(), r, rad, ui::dark(), 0.9, 1.0, -1.0, -1.0);
@@ -1503,7 +1609,7 @@ fn default_widgets() {
             w: WIDGET_S,
             h: WIDGET_S,
             paint: Box::new(|dc, w_, h, d| if liquid::leopard() { paint_clock_leo(dc, w_, h, d) } else { paint_clock(dc, w_, h, d) }),
-            click: Some(Rc::new(|| shell::abrir(Some("open"), "ms-clock:", "", "", SW_SHOWNORMAL))),
+            click: Some(Rc::new(|| crate::widgets::abrir_relogio(""))),
         });
         st.widget_kind.push(1);
     }
@@ -1604,6 +1710,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, _k: f32, vh: f32) {
                     if no_glass {
                         fill_solid(r, card_r(), col(0.17, 0.17, 0.18, 0.96), col(0.95, 0.95, 0.96, 0.96));
                     }
+                    realce(dc, &br, r, card_r());
                 }
                 draw_card(dc, &br, &p, g, &nt, r, &e.key);
                 hit(r, e.act, e.group, e.note, -1, e.key.clone());
@@ -2266,9 +2373,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                 }
                 return LRESULT(0);
             }
+            if w.0 == T_WIN {
+                win_vigia(h);
+                return LRESULT(0);
+            }
             if w.0 == T_FOCO {
                 let _ = KillTimer(h, T_FOCO);
-                if !st.open || st.menu {
+                if !st.open || st.menu || WIN_EST.load(Ordering::Relaxed) != 0 {
                     return LRESULT(0);
                 }
                 let f = GetForegroundWindow();
@@ -2324,14 +2435,27 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             animate();
             return LRESULT(0);
         }
-        WM_KEYDOWN => {
-            if w.0 == VK_ESCAPE.0 as usize {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            // pedido de 07/12/2026: com a Central em foco o gancho do teclado não vê as teclas e o Win (e o Win+Shift+S
+            // da Captura) ia para o Windows. O Win chega aqui: o gancho fica sabendo dele e a Central sai da frente na
+            // hora (sem o deslize), para as próximas teclas passarem pelo gancho como com ela fechada
+            if crate::principal::win_na_janela(w.0 as u16) {
+                win_solta_frente(h);
+                return LRESULT(0);
+            }
+            if m == WM_KEYDOWN && w.0 == VK_ESCAPE.0 as usize {
                 close("Esc");
+            }
+            if m == WM_SYSKEYDOWN {
+                return DefWindowProcW(h, m, w, l); // Alt+F4 e afins seguem como antes
             }
             return LRESULT(0);
         }
         WM_ACTIVATE => {
-            if w.0 & 0xFFFF == WA_INACTIVE as usize && !st.menu {
+            if w.0 & 0xFFFF == WA_INACTIVE as usize && WIN_EST.load(Ordering::Relaxed) != 0 {
+                return LRESULT(0); // a frente foi dada de propósito pelo Win (win_solta_frente): o painel fica aberto
+            }
+            if w.0 & 0xFFFF == WA_INACTIVE as usize && !st.menu && st.open {
                 // a ativação foi para outra janela do próprio Shell (o vidro, o banner, a barra): não fecha
                 let to = HWND(l.0 as *mut c_void);
                 let mut pid = 0;
@@ -2675,7 +2799,9 @@ fn banner_show_note(nt: Note) {
     // Ilha Dinâmica ligada: a notificação aparece nela, no lugar do banner do canto
     // um clique na ilha abre o app, como no banner do canto
     let n2 = nt.clone();
-    if !st.open && !st.closing && ilha::notificacao(&nt.app, &nt.title, &nt.body, Some(Box::new(move || { open_app(&n2); }))) {
+    if !st.open && !st.closing && ilha::notificacao(&nt.app, &nt.title, &nt.body, Some(Box::new(move || {
+        open_app(&n2);
+    }))) {
         log!("notificação na ilha: {}", nt.app);
         return;
     }
@@ -3018,6 +3144,7 @@ pub fn toggle() {
     paint();
     unsafe {
         let _ = ShowWindow(st.wnd, SW_SHOWNOACTIVATE);
+        WIN_ANTES.store(GetForegroundWindow().0 as isize, Ordering::Relaxed);
         let _ = SetForegroundWindow(st.wnd);
         let _ = SetFocus(st.wnd);
         SetTimer(st.wnd, T_TICK, 1000, None);
