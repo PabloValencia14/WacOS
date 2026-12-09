@@ -4,7 +4,7 @@ name: Notch release and screenshots
 
 on:
   push:
-    branches: [fix/flow-live-fancyzones-workarea]
+    branches: [fix/flow-live-fancyzones-workarea, feature/boring-notch-completion]
   workflow_dispatch:
 
 permissions:
@@ -22,6 +22,9 @@ jobs:
       RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v4
+      - name: Test meeting URL validation
+        shell: pwsh
+        run: cargo test --manifest-path rust-teste/Cargo.toml -p wacos-shell notch_meeting_tests
       - name: Build experimental executables (MSVC)
         shell: pwsh
         run: |
