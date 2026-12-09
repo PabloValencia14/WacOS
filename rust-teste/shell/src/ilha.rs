@@ -6498,7 +6498,7 @@ fn expanded_max_viewport_h() -> f32 {
         let start_y = mi.rcMonitor.top + (DESVIO_Y.load(Ordering::Relaxed) as f32 * scale).round() as i32;
         let available = (mi.rcWork.bottom - start_y) as f32 / scale;
         let chrome = top_off() + head_h() + if notch() { 4.0 } else { 6.0 };
-        ((available - chrome) / PANEL_Z).max(0.0)
+        ((available - chrome) / panel_z().max(0.1)).max(0.0)
     }
 }
 
