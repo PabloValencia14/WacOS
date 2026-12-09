@@ -2187,6 +2187,13 @@ fn load_detail_agora(kind: Det) {
                 add_bluetooth_devices(&mut r); // (WinRT: só fora da foto, que roda na thread da interface)
             }
             read_windows_bt_batteries(&mut r);
+            if !shell::foto() {
+                for device in r.iter_mut().filter(|d| d.connected) {
+                    if let Some(parts) = crate::realme_battery::read(&device.name, device.address) {
+                        device.parts = parts;
+                    }
+                }
+            }
             r.sort_by(|a, b| b.connected.cmp(&a.connected));
             DET_LIST.lock().unwrap().1 = r;
         }
