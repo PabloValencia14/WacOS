@@ -578,7 +578,14 @@ pub fn ilha_dinamica() -> Page {
             ilha.push(toggle("Mostrar clima no notch", is1("ilha_idle_weather", "1"), flag_set_rb("ilha_idle_weather"), ""));
             ilha.push(toggle("Mostrar bateria do computador no notch", is1("ilha_idle_pc_battery", "1"), flag_set_rb("ilha_idle_pc_battery"), ""));
             ilha.push(toggle("Mostrar controles de avanço e retrocesso de 15 segundos", is1("ilha_media_skip", "1"), flag_set_rb("ilha_media_skip"), ""));
-            ilha.push(toggle("Mostrar botão de letras", is1("ilha_media_lyrics", "1"), flag_set_rb("ilha_media_lyrics"), ""));
+            ilha.push(toggle("Mostrar botão de letras", is1("ilha_media_lyrics", "1"), flag_set_rb("ilha_media_lyrics"), "Music view"));
+            ilha.push(button("Google Calendar", "Connect / manage", || {
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        let _ = std::process::Command::new(dir.join(comum::nomes::EXE_CALENDAR)).arg("--google-calendar").spawn();
+                    }
+                }
+            }, "Configure Google Calendar account in the Calendar app."));
             ilha.push(toggle("Mostrar botão de volume", is1("ilha_media_volume", "1"), flag_set_rb("ilha_media_volume"), ""));
             ilha.push(toggle("Mostrar seletor de saída de áudio", is1("ilha_media_output", "1"), flag_set_rb("ilha_media_output"), ""));
             ilha.push(toggle("Gestos do notch", is1("ilha_gestos", "1"), flag_set_rb("ilha_gestos"), ""));
