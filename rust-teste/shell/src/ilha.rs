@@ -8236,6 +8236,7 @@ unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
 static BORING_DAY: AtomicI32 = AtomicI32::new(0);
 static BORING_AGENDA_SCROLL: AtomicI32 = AtomicI32::new(0);
 static BORING_SEEK_PREVIEW: AtomicI32 = AtomicI32::new(-1);
+static BORING_GESTURE_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 type BoringAgendaCache = Option<(i32, std::time::Instant, Vec<crate::assistente::NotchAgendaItem>)>;
 static BORING_AGENDA_CACHE: Mutex<BoringAgendaCache> = Mutex::new(None);
 
@@ -8395,7 +8396,7 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         let c = cor_da_capa_suave();
         mancha(dc, pt(l + 50.0, y + 50.0), 59.0, 63.0, col(c.r, c.g, c.b, 0.5));
     }
-    draw_art(dc, br, art, 13.0);
+    if !boring_art_morph_active() { draw_art(dc, br, art, 13.0); }
     if st.m.has { add_hit(HitId::Art, art, 0); }
     let x = l + 110.0;
     let title = if st.m.has { st.m.title.clone() } else { tr("Nada tocando") };
@@ -8770,12 +8771,12 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             if m == Mode::Media {
                 // com o mascote: ele de fones ao lado da capa, balançando a cabeça (como no vídeo)
                 let mut ax = wing_l;
-                if ia().mascote {
+                if ia().mascote && !notch() {
                     draw_mascote(dc, br, pt(wing_l + 9.0, cy), 17.0f32.min(closed_h - 6.0), Humor::Parado, 0.0, if st.m.playing { Adereco::Musica } else { Adereco::Nada }, -1.0);
                     ax = wing_l + 21.0;
                 }
                 let side = if notch() { (closed_h - 12.0).max(8.0) } else { 16.0 };
-                draw_art(dc, br, rf(ax, cy - side / 2.0, ax + side, cy + side / 2.0), 4.0);
+                if !boring_art_morph_active() { draw_art(dc, br, rf(ax, cy - side / 2.0, ax + side, cy + side / 2.0), 4.0); }
             } else {
                 // fechada: o anel do que falta em volta do ícone do timer (com o mascote ao lado, apontando)
                 let mut rx = wing_l;
@@ -8996,6 +8997,30 @@ fn outline(p: RectF, rb: f32) -> Option<ID2D1PathGeometry> {
         Some(g)
     }
 }
+fn boring_art_morph_active() -> bool {
+    let st = s();
+    notch() && st.tab == TAB_HOME && st.m.has && !anim::reduce_motion()
+        && ((st.mode == Mode::Open && st.prev == Mode::Media) || (st.mode == Mode::Media && st.prev == Mode::Open))
+        && anim::now() - st.mode_at < 450.0
+}
+unsafe fn draw_boring_art_morph(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush) {
+    if !boring_art_morph_active() { return; }
+    let st = s();
+    let closed = box_of(Mode::Media);
+    let open = box_of(Mode::Open);
+    let side = (st.bar_pt - 12.0).max(8.0);
+    let closed_x = closed.left + size_of(Mode::Media).rt + 6.0;
+    let closed_y = closed.top + st.bar_pt / 2.0 - side / 2.0;
+    let open_x = open.left + size_of(Mode::Open).rt + 17.0;
+    let open_y = open.top + head_h() + 4.0 + 17.0 - st.panel_scroll;
+    let width = (open.right - open.left) - (closed.right - closed.left);
+    let t = if width.abs() > 0.1 { ((st.w.x - (closed.right - closed.left)) / width).clamp(0.0, 1.0) } else { 1.0 };
+    let lerp = |a: f32, b: f32| a + (b - a) * t;
+    let x = lerp(closed_x, open_x);
+    let y = lerp(closed_y, open_y);
+    let size = lerp(side, 90.0);
+    draw_art(dc, br, rf(x, y, x + size, y + size), lerp(4.0, 13.0));
+}
 fn shape_rect() -> RectF {
     let st = s();
     let (w, h, top) = (st.w.x.max(1.0), st.h.x.max(1.0), top_off());
@@ -9209,6 +9234,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
         40.0
     };
     layer(st.mode, anim::ease_out(((t - delay) / 200.0).clamp(0.0, 1.0) as f32), t);
+    draw_boring_art_morph(dc, &br);
     let line = if leo_notch && !wacos_open { outline(p, st.rb.x.max(0.0)) } else { None };
     if let Some(l) = &line {
         br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.22)));
@@ -10527,6 +10553,47 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 if !st.running {
                     paint();
                 }
+            }
+        }
+        WM_GESTURENOTIFY if notch() => {
+            use comum::windows::Win32::UI::Input::Touch::*;
+            // Single-finger vertical pan, without inertia; native Windows gesture messages.
+            let cfg = GESTURECONFIG { dwID: GID_PAN, dwWant: 0x01 | 0x02, dwBlock: 0x04 | 0x10 };
+            let _ = SetGestureConfig(h, 0, &[cfg], std::mem::size_of::<GESTURECONFIG>() as u32);
+            return LRESULT(0);
+        }
+        WM_GESTURE if notch() => {
+            use comum::windows::Win32::UI::Input::Touch::*;
+            let handle = HGESTUREINFO(l.0 as *mut std::ffi::c_void);
+            let mut info = GESTUREINFO { cbSize: std::mem::size_of::<GESTUREINFO>() as u32, ..Default::default() };
+            if GetGestureInfo(handle, &mut info).is_ok() && info.dwID == GID_PAN.0 {
+                let y = info.ptsLocation.y as i32;
+                if info.dwFlags & GF_BEGIN != 0 {
+                    let mut q = POINT { x: info.ptsLocation.x as i32, y };
+                    let _ = comum::windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut q);
+                    let p = pt(q.x as f32 / sc(), q.y as f32 / sc());
+                    // Do not steal scroll gestures from the calendar, shelf, or transcription.
+                    let header = p.y <= top_off() + head_h() + 4.0;
+                    let eligible = header && !matches!(st.mode, Mode::FlowLive | Mode::T3Prompt | Mode::Ia | Mode::Peek | Mode::Hud);
+                    BORING_GESTURE_Y.store(if eligible { y } else { i32::MIN }, Ordering::Relaxed);
+                }
+                let start = BORING_GESTURE_Y.load(Ordering::Relaxed);
+                if start != i32::MIN {
+                    let delta = (y - start) as f32 / sc().max(0.5);
+                    if delta >= 48.0 && st.mode != Mode::Open {
+                        let _ = KillTimer(h, TM_HOVER);
+                        st.open_on = true;
+                        DE_PASSAGEM.store(false, Ordering::Relaxed);
+                        BORING_GESTURE_Y.store(i32::MIN, Ordering::Relaxed);
+                        update();
+                    } else if delta <= -48.0 && st.mode == Mode::Open && !ia().digitando && !px().liga && !st.drag_in {
+                        BORING_GESTURE_Y.store(i32::MIN, Ordering::Relaxed);
+                        close();
+                    }
+                }
+                if info.dwFlags & GF_END != 0 { BORING_GESTURE_Y.store(i32::MIN, Ordering::Relaxed); }
+                let _ = CloseGestureInfoHandle(handle);
+                return LRESULT(0);
             }
         }
         WM_MOUSEWHEEL => {
