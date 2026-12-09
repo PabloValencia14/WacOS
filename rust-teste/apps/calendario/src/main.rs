@@ -1470,6 +1470,12 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 invalidate();
                 return LRESULT(0);
             }
+            m if m == WM_APP + 9 => {
+                let mut cursor = POINT::default();
+                let _ = GetCursorPos(&mut cursor);
+                google_menu(cursor);
+                return LRESULT(0);
+            }
             WM_GOOGLE => {
                 google_reload(true);
                 if let Some(result) = GOOGLE_RESULT.lock().unwrap().take() {
@@ -1630,5 +1636,10 @@ fn main() {
     }
     load_holiday_cache();
     show(h, SW_SHOWNORMAL);
+    if google_allowed() && std::env::args().any(|arg| arg == "--google-calendar") {
+        unsafe {
+            let _ = PostMessageW(h, WM_APP + 9, WPARAM(0), LPARAM(0));
+        }
+    }
     std::process::exit(run());
 }
