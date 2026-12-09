@@ -4725,13 +4725,7 @@ unsafe fn draw_t3_idle_strip(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let _ = f;
     add_hit(HitId::T3Wing, closed_box, 0);
 }
-fn t3_pulse() -> f32 {
-    if anim::reduce_motion() || s().foto.is_some() {
-        1.0
-    } else {
-        0.55 + 0.45 * ((anim::now() / 1000.0) as f32 * 4.2).sin()
-    }
-}
+
 fn t3_status_label(t: &t3code::ActiveThread) -> (String, Cor) {
     if t.pending_requests > 0 {
         let lbl = if t.pending_kind == "user_input" {
