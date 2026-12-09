@@ -51,6 +51,8 @@ mod flow;
 mod t3code;
 #[path = "ilha_share.rs"]
 mod ilha_share;
+#[path = "ilha_mirror.rs"]
+mod ilha_mirror;
 
 const WM_IL_FRAME: u32 = WM_APP + 1;
 const WM_IL_MEDIA: u32 = WM_APP + 2;
@@ -235,7 +237,7 @@ const HUB_DETAIL_TOTAL_H: f32 = HUB_DETAIL_BAR_H + HUB_DETAIL_BODY_H;
 const PANEL_CONTENT_TOP_INSET: f32 = 48.0;
 /// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; o painel respeita o limite de área disponível
 fn wmax() -> f32 {
-    if ia().grande { WMAX0.max(panel_w() + 38.0 + 40.0) } else { WMAX0 }
+    if notch() && ia().grande { 880.0f32.max(panel_w() + 78.0) } else if ia().grande { WMAX0.max(panel_w() + 78.0) } else { WMAX0 }
 }
 fn hmax() -> f32 {
     if ia().grande {
@@ -252,6 +254,7 @@ const NOTCH_W: f32 = 185.0;
 const BORING_OPEN_W: f32 = 640.0;
 const BORING_OPEN_H: f32 = 190.0;
 const TM_BORING_STATUS: usize = 149; // distinct from monitor (147) and privacy (148)
+const TM_BORING_MIRROR: usize = 151;
 const WING_ACT: f32 = 12.0;
 const WING_HUD: f32 = 18.0;
 const CLIP_MAX: usize = 20;
@@ -418,6 +421,7 @@ enum HitId {
     BoringShelfPreview,
     BoringShelfRemove,
     BoringShelfShare,
+    BoringMirror,
     T3Wing,
     T3Thread,
     T3Focus,
@@ -1975,7 +1979,8 @@ fn size_of(m: Mode) -> Size {
     if m == Mode::Open && ia().grande {
         if notch() && matches!(st.tab, TAB_HOME | TAB_SHELF) {
             let body = expanded_layout().viewport_h;
-            return sz(BORING_OPEN_W, st.bar_pt + body + 6.0, 19.0, 24.0);
+            let width = BORING_OPEN_W + if st.tab == TAB_HOME && ilha_mirror::active() { 160.0 } else { 0.0 };
+            return sz(width, st.bar_pt + body + 6.0, 19.0, 24.0);
         }
         let (pw, ph) = (panel_w(), expanded_layout().viewport_h * panel_z() * panel_h_scale() + 6.0);
         let panel = if !notch() {
@@ -2245,6 +2250,7 @@ fn update() {
         }
         st.mode = m;
         if m != Mode::T3Prompt && st.t3_reply_focus { t3_reply_focus_set(false); }
+        if m != Mode::Open && ilha_mirror::active() { stop_boring_mirror(); }
         if m == Mode::Open {
             BORING_DAY.store(0, Ordering::Relaxed);
             BORING_AGENDA_SCROLL.store(0, Ordering::Relaxed);
@@ -3544,6 +3550,12 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
     }
     sym(dc, br, "gearshape.fill", around((gr.left + gr.right) / 2.0, (gr.top + gr.bottom) / 2.0, 12.0, 12.0), GRAY);
     add_hit(HitId::Gear, gr, 0);
+    if notch() && st.tab == TAB_HOME && st.mode == Mode::Open {
+        let mx = gr.left - if ia().on { 40.0 } else { 14.0 };
+        let rr = around(mx, cy, 24.0, 22.0);
+        sym(dc, br, "web.camera", around(mx, cy, 14.0, 14.0), if ilha_mirror::active() || hover(HitId::BoringMirror, 0) { WHITE } else { GRAY });
+        add_hit(HitId::BoringMirror, rr, 0);
+    }
     if ia().on {
         // a IA: o microfone ao lado da engrenagem
         let mr = rf(gr.left - 26.0, gr.top, gr.left - 4.0, gr.bottom);
@@ -8370,6 +8382,48 @@ unsafe fn draw_boring_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     *HIT_CLIP.get() = old_clip;
 }
 
+fn stop_boring_mirror() {
+    ilha_mirror::stop();
+    unsafe { let _ = KillTimer(s().wnd, TM_BORING_MIRROR); }
+    BORING_MIRROR_BITMAP.with(|cache| *cache.borrow_mut() = None);
+}
+thread_local! {
+    static BORING_MIRROR_BITMAP: std::cell::RefCell<Option<(u64, ID2D1Bitmap)>> = const { std::cell::RefCell::new(None) };
+}
+unsafe fn draw_boring_mirror(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.06)));
+    dc.FillRoundedRectangle(&comum::rr(b, 13.0, 13.0), br);
+    let Some(frame) = ilha_mirror::snapshot() else {
+        let f = fonts();
+        let cx = (b.left + b.right) / 2.0;
+        let cy = (b.top + b.bottom) / 2.0;
+        sym(dc, br, "web.camera", around(cx, cy - 14.0, 22.0, 22.0), GRAY);
+        let title = if ilha_mirror::status() == 3 { "Camera unavailable" } else { "Starting camera" };
+        text(dc, br, &tr(title), &f.small_c, rf(b.left + 4.0, cy + 6.0, b.right - 4.0, cy + 24.0), GRAY);
+        return;
+    };
+    let bitmap = BORING_MIRROR_BITMAP.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.as_ref().map(|(seq, _)| *seq) != Some(frame.seq) {
+            *cache = ui::bitmap(&dc.cast().unwrap(), frame.width, frame.height, &frame.pixels).map(|bitmap| (frame.seq, bitmap));
+        }
+        cache.as_ref().map(|(_, bitmap)| bitmap.clone())
+    });
+    let Some(bitmap) = bitmap else { return; };
+    let (w, h) = (frame.width as f32, frame.height as f32);
+    let target_ratio = (b.right - b.left) / (b.bottom - b.top).max(1.0);
+    let (sw, sh) = if w / h > target_ratio { (h * target_ratio, h) } else { (w, w / target_ratio) };
+    let src = rf((w - sw) / 2.0, (h - sh) / 2.0, (w + sw) / 2.0, (h + sh) / 2.0);
+    let Ok(geo) = ui::d2d().CreateRoundedRectangleGeometry(&comum::rr(b, 13.0, 13.0)) else { return; };
+    layer_op(dc, 1.0, Some(geo.cast().unwrap()), None, INF);
+    let mut old = Default::default();
+    dc.GetTransform(&mut old);
+    dc.SetTransform(&mat::mul(&mat::scale(-1.0, 1.0, (b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0), &old));
+    dc.DrawBitmap(&bitmap, Some(&b), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&src), None);
+    dc.SetTransform(&old);
+    dc.PopLayer();
+}
+
 unsafe fn draw_boring_device_ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, pct: i32) {
     let rad = 12.0;
     br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.20)));
@@ -8407,7 +8461,9 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     dc.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     let l = b.left + 12.0;
     let full_r = b.right - 12.0;
-    let calendar_left = full_r - 215.0;
+    let mirror = ilha_mirror::active();
+    let calendar_right = full_r - if mirror { 160.0 } else { 0.0 };
+    let calendar_left = calendar_right - 215.0;
     let r = calendar_left - 15.0;
     let y = b.top + 12.0 - scroll;
     let art = rf(l + 5.0, y + 5.0, l + 95.0, y + 95.0);
@@ -8458,7 +8514,8 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         sym(dc, br, icon, around(bx, cy, size, size), c);
         if enabled { add_hit(id, around(bx, cy, 30.0, 30.0), 0); }
     }
-    draw_boring_calendar(dc, br, rf(calendar_left, y, full_r, y + 120.0));
+    draw_boring_calendar(dc, br, rf(calendar_left, y, calendar_right, y + 120.0));
+    if mirror { draw_boring_mirror(dc, br, rf(calendar_right + 15.0, y, full_r, y + 120.0)); }
     let devices = central::bluetooth_batteries();
     let base_y = b.top + (BORING_OPEN_H - st.bar_pt - 6.0).max(140.0) - scroll;
     let cell = (full_r - l) / 4.0;
@@ -9397,6 +9454,7 @@ fn set_tab(t: usize) {
     }
     st.tab_dir = if t > st.tab { 1.0 } else { -1.0 };
     st.tab = t;
+    if t != TAB_HOME && ilha_mirror::active() { stop_boring_mirror(); }
     st.hub_music = false;
     st.panel_scroll = 0.0;
     st.expanded_content_override_h = 0.0;
@@ -9505,6 +9563,16 @@ fn click_hit(h: Hit, p: Ponto) {
             if let Some(path) = st.shelf.get(h.arg.max(0) as usize).cloned() {
                 close();
                 crate::quicklook::toggle(&path);
+            }
+        }
+        HitId::BoringMirror => {
+            if st.foto.is_none() {
+                if ilha_mirror::active() { stop_boring_mirror(); }
+                else {
+                    ilha_mirror::start();
+                    unsafe { SetTimer(st.wnd, TM_BORING_MIRROR, 100, None); }
+                }
+                update();
             }
         }
         HitId::BoringShelfShare => {
@@ -10206,6 +10274,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             match wp.0 {
                 TM_T3 => {
                     if st.shown && !st.running {
+                        paint();
+                    }
+                }
+                TM_BORING_MIRROR => {
+                    if st.mode != Mode::Open || st.tab != TAB_HOME || !ilha_mirror::active() || crate::leve::tela_apagada() {
+                        stop_boring_mirror();
+                        update();
+                    } else if !st.running {
                         paint();
                     }
                 }
