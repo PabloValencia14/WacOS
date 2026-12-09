@@ -577,6 +577,10 @@ pub fn ilha_dinamica() -> Page {
         if setting("ilha_estilo", "notch") == "notch" {
             ilha.push(toggle("Mostrar clima no notch", is1("ilha_idle_weather", "1"), flag_set_rb("ilha_idle_weather"), ""));
             ilha.push(toggle("Mostrar bateria do computador no notch", is1("ilha_idle_pc_battery", "1"), flag_set_rb("ilha_idle_pc_battery"), ""));
+            ilha.push(toggle("Mostrar controles de avanço e retrocesso de 15 segundos", is1("ilha_media_skip", "1"), flag_set_rb("ilha_media_skip"), ""));
+            ilha.push(toggle("Mostrar botão de letras", is1("ilha_media_lyrics", "1"), flag_set_rb("ilha_media_lyrics"), ""));
+            ilha.push(toggle("Mostrar botão de volume", is1("ilha_media_volume", "1"), flag_set_rb("ilha_media_volume"), ""));
+            ilha.push(toggle("Mostrar seletor de saída de áudio", is1("ilha_media_output", "1"), flag_set_rb("ilha_media_output"), ""));
             ilha.push(toggle("Gestos do notch", is1("ilha_gestos", "1"), flag_set_rb("ilha_gestos"), ""));
             if setting("ilha_gestos", "1") != "0" {
                 ilha.push(toggle("Fechar o notch com gesto para cima", is1("ilha_gestos_fechar", "1"), flag_set_rb("ilha_gestos_fechar"), ""));
