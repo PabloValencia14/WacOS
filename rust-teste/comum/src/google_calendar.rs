@@ -296,7 +296,7 @@ fn http(host: &str, method: &str, resource: &str, headers: &str, body: &[u8]) ->
         let result = (|| -> GResult<(u32, Vec<u8>)> {
             if req.is_null() { return Err("Cannot connect to Google".into()); }
             let redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-            WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, Some(&redirect as *const _ as *const c_void), std::mem::size_of_val(&redirect) as u32).map_err(|_| "Cannot secure Google HTTPS request")?;
+            WinHttpSetOption(Some(req), WINHTTP_OPTION_REDIRECT_POLICY, Some(&redirect.to_ne_bytes())).map_err(|_| "Cannot secure Google HTTPS request")?;
             let header: Vec<u16> = headers.encode_utf16().collect();
             WinHttpSendRequest(req, if header.is_empty() { None } else { Some(&header) }, if body.is_empty() { None } else { Some(body.as_ptr() as *const c_void) }, body.len() as u32, body.len() as u32, 0).map_err(|_| "Google network request failed")?;
             WinHttpReceiveResponse(req, std::ptr::null_mut()).map_err(|_| "Google network response failed")?;
