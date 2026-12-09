@@ -102,20 +102,31 @@ fn main() {
     for l in LINGUAS {
         let p = raiz.join(format!("idioma_{l}.inc"));
         println!("cargo:rerun-if-changed={}", p.display());
-        let t = std::fs::read_to_string(&p).unwrap();
-        let t = t.trim_start_matches('\u{feff}');
-        let mut v = pares(t);
+        // A árvore legada não inclui o árabe. Nesse caso, o dicionário Rust
+        // é obrigatório e as chaves ausentes usam o fallback normal em execução.
+        let (mut v, base_ar_ausente) = match std::fs::read_to_string(&p) {
+            Ok(t) => (pares(t.trim_start_matches('\u{feff}')), false),
+            Err(e) if l == "ar" && e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
+            Err(e) => panic!("{}: {e}", p.display()),
+        };
         // complemento: traduções que entraram no main do C++ depois do ponto do porte (rust-teste/comum/idioma)
         // e os arquivos de cada assunto (ajustes-windows_<l>.inc: o Configurações do Windows no Ajustes), à parte para
         // várias sessões não mexerem no mesmo arquivo
         let pasta = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("idioma");
         // instalador_<l>.inc: os textos do WacOSSetup, com a chave "pt|en" (lida pelo tr_pick)
-        for extra in [pasta.join(format!("idioma_{l}.inc")), pasta.join(format!("ajustes-windows_{l}.inc")), pasta.join(format!("instalador_{l}.inc"))] {
+        let complemento = pasta.join(format!("idioma_{l}.inc"));
+        for extra in [&complemento, &pasta.join(format!("ajustes-windows_{l}.inc")), &pasta.join(format!("instalador_{l}.inc"))] {
             println!("cargo:rerun-if-changed={}", extra.display());
-            if let Ok(x) = std::fs::read_to_string(&extra) {
-                let novos = pares(x.trim_start_matches('\u{feff}'));
-                v.retain(|(a, _)| !novos.iter().any(|(n, _)| n == a));
-                v.extend(novos);
+            let obrigatorio = base_ar_ausente && extra == &complemento;
+            match std::fs::read_to_string(extra) {
+                Ok(x) => {
+                    let novos = pares(x.trim_start_matches('\u{feff}'));
+                    assert!(!obrigatorio || !novos.is_empty(), "{}: dicionário árabe vazio", extra.display());
+                    v.retain(|(a, _)| !novos.iter().any(|(n, _)| n == a));
+                    v.extend(novos);
+                }
+                Err(e) if obrigatorio => panic!("{}: {e}", extra.display()),
+                Err(_) => {}
             }
         }
         writeln!(gen, "pub static T_{}: &[(&str, &str)] = &[", l.to_uppercase()).unwrap();
