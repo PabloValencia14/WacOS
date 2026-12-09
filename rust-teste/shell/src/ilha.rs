@@ -220,6 +220,7 @@ const PANEL_Z_GRANDE: f32 = 1.35;
 const PANEL_W0: f32 = 660.0;
 const PANEL_H0: f32 = 400.0;
 fn panel_z() -> f32 {
+    if notch() { return 1.0; }
     if ia().panel_z > 0.0 { ia().panel_z } else { PANEL_Z_GRANDE }
 }
 fn panel_h_scale() -> f32 {
@@ -1979,10 +1980,10 @@ fn size_of(m: Mode) -> Size {
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
     let t3w = if t3_active() { 36.0 } else { 0.0 };
     if m == Mode::Open && ia().grande {
-        if notch() && matches!(st.tab, TAB_HOME | TAB_SHELF) {
+        if notch() {
             let body = expanded_layout().viewport_h;
             let width = BORING_OPEN_W + if st.tab == TAB_HOME && ilha_mirror::active() { 160.0 } else { 0.0 };
-            return sz(width, st.bar_pt + body + 6.0, 19.0, 24.0);
+            return sz(width, boring_header_h() + body + 12.0, 19.0, 24.0);
         }
         let (pw, ph) = (panel_w(), expanded_layout().viewport_h * panel_z() * panel_h_scale() + 6.0);
         let panel = if !notch() {
@@ -3423,6 +3424,12 @@ fn accent() -> Cor {
 }
 /// ficha/botão de fundo: level 0 repouso, 1 ponteiro, 2 apertado
 unsafe fn chip(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, rad: f32, level: f32) {
+    if notch() && s().mode == Mode::Open {
+        let rr = rad.min((r.bottom - r.top) / 2.0).max(0.0);
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if level >= 2.0 { 0.22 } else if level >= 1.0 { 0.14 } else { 0.07 })));
+        dc.FillRoundedRectangle(&comum::rr(r, rr, rr), br);
+        return;
+    }
     if painel_wacos_aberto() {
         let rr = rad.min(6.0).min((r.bottom - r.top) / 2.0);
         let fill = if level >= 2.0 { 0x30373c } else if level >= 1.0 { 0x22282d } else { 0x171c20 };
@@ -4215,7 +4222,7 @@ unsafe fn draw_flow_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c
     add_hit(HitId::FlowFocus, btn, -1);
 
     let mut y = hdr.bottom + 10.0;
-    let viewport_bottom = ca.top - PANEL_CONTENT_TOP_INSET + expanded_content_viewport_h();
+    let viewport_bottom = if notch() { ca.bottom } else { ca.top - PANEL_CONTENT_TOP_INSET + expanded_content_viewport_h() };
     let preview = st.flow.live.preview.trim();
     if !preview.is_empty() {
         let preview_font = fonte_painel(11.5, DWRITE_FONT_WEIGHT_NORMAL);
@@ -4242,7 +4249,7 @@ unsafe fn draw_flow_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c
     let title_font = fonte_painel(16.0, DWRITE_FONT_WEIGHT_BOLD);
     let _ = title_font.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
     for (i, d) in st.flow.recent.iter().enumerate() {
-        let row_h = flow_recent_row_h(d, &title_font, 502.0);
+        let row_h = flow_recent_row_h(d, &title_font, (r - l - 130.0).max(1.0));
         let card = rf(l, y, r, y + row_h);
         let q = hover(HitId::FlowItem, i as i32);
         cartao(dc, br, card, 12.0, q);
@@ -6987,6 +6994,12 @@ unsafe fn mancha(dc: &ID2D1DeviceContext, c: Ponto, rx: f32, ry: f32, cor: Cor) 
 /// o ícone da seção: o símbolo SF branco num quadradinho arredondado com degradê
 unsafe fn quadradinho(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, cores: (u32, u32), simb: &str) {
     let w = r.right - r.left;
+    if notch() && s().mode == Mode::Open {
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08)));
+        dc.FillRoundedRectangle(&comum::rr(r, 8.0, 8.0), br);
+        sym(dc, br, simb, around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, w * 0.58, w * 0.58), WHITE);
+        return;
+    }
     let (a, b) = (hexcor(cores.0, 1.0), hexcor(cores.1, 1.0));
     let meio = col((a.r + b.r) / 2.0, (a.g + b.g) / 2.0, (a.b + b.b) / 2.0, 1.0);
     let c = pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
@@ -7809,6 +7822,10 @@ fn luz_pausa(on: bool) -> bool {
 /// a cor dos cartões no Meia-noite
 const NAVY: Cor = Cor { r: 0.42, g: 0.52, b: 1.0, a: 1.0 };
 unsafe fn cartao(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, rad: f32, quente: bool) {
+    if notch() && s().mode == Mode::Open {
+        hub_card(dc, br, r, quente);
+        return;
+    }
     if painel_wacos_aberto() {
         let rr = rad.min(9.0);
         let fundo = if quente { 0x20262b } else { 0x171c20 };
@@ -8043,6 +8060,7 @@ fn hub_grid_height() -> f32 {
 }
 
 /// Shared work-area cap for every expanded panel content view.
+fn boring_header_h() -> f32 { s().bar_pt.max(36.0) }
 fn expanded_max_viewport_h() -> f32 {
     let st = s();
     if st.foto.is_some() || st.wnd.0.is_null() {
@@ -8057,7 +8075,7 @@ fn expanded_max_viewport_h() -> f32 {
         let scale = sc().max(0.5);
         let start_y = mi.rcMonitor.top + (DESVIO_Y.load(Ordering::Relaxed) as f32 * scale).round() as i32;
         let available = (mi.rcWork.bottom - start_y) as f32 / scale;
-        let chrome = top_off() + head_h() + if notch() { 4.0 } else { 6.0 };
+        let chrome = top_off() + if notch() { boring_header_h() + 12.0 } else { head_h() + 6.0 };
         ((available - chrome) / (panel_z() * panel_h_scale()).max(0.1)).max(0.0)
     }
 }
@@ -8162,14 +8180,14 @@ fn flow_panel_natural_h(recent: &[flow::DictationItem], preview: &str) -> f32 {
     let preview_h = if preview.trim().is_empty() {
         0.0
     } else {
-        50.0 + flow_wrapped_text_h(preview.trim(), &preview_format, 600.0)
+        50.0 + flow_wrapped_text_h(preview.trim(), &preview_format, if notch() { BORING_OPEN_W - 38.0 - 24.0 - 28.0 } else { 600.0 })
     };
     let history_h = if recent.is_empty() {
         72.0
     } else {
-        recent.iter().map(|item| flow_recent_row_h(item, &title_format, 502.0) + 6.0).sum()
+        recent.iter().map(|item| flow_recent_row_h(item, &title_format, if notch() { BORING_OPEN_W - 38.0 - 24.0 - 130.0 } else { 502.0 }) + 6.0).sum()
     };
-    PANEL_CONTENT_TOP_INSET + (56.0 + preview_h + if preview_h > 0.0 { 10.0 } else { 0.0 } + history_h).max(120.0)
+    (if notch() { 24.0 } else { PANEL_CONTENT_TOP_INSET }) + (56.0 + preview_h + if preview_h > 0.0 { 10.0 } else { 0.0 } + history_h).max(120.0)
 }
 
 fn expanded_natural_content_h() -> f32 {
@@ -8204,7 +8222,7 @@ fn expanded_natural_content_h() -> f32 {
 
 fn expanded_layout() -> ExpandedLayout {
     let st = s();
-    if st.hub_style && st.tab == TAB_HOME {
+    if !notch() && st.hub_style && st.tab == TAB_HOME {
         return hub_layout();
     }
     let content_h = if st.expanded_content_override_h >= 120.0 {
@@ -8652,14 +8670,125 @@ unsafe fn draw_hub(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF,
 }
 
 /// o corpo do painel em 660 x 400 pt (sem escala): a barra lateral e a seção escolhida
+/// All notch views use the same fixed-width chrome, capsule navigation and clipped content viewport.
+unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let f = fonts();
+    let cy = b.top + boring_header_h() / 2.0;
+    let mut x = b.left + 12.0;
+    let tabs = [
+        (TAB_HOME, "Início", "house.fill"), (TAB_SHELF, "Estante", "tray.fill"),
+        (TAB_FLOW, "Flow", "flow.logo"), (TAB_T3, "T3 Code", "bolt.fill"),
+        (TAB_TIMER, "Timer", "timer"), (TAB_CLIP, "Copiados", "paperclip"),
+        (TAB_STATS, "Meu PC", "desktopcomputer"), (TAB_IA, "Conversa", "sparkles"),
+    ];
+    for (tab, label, icon) in tabs {
+        if tab == TAB_FLOW && !st.flow.available && !st.flow.running && st.tab != tab { continue; }
+        if tab == TAB_T3 && !st.t3.server_alive && st.t3.threads.is_empty() && st.tab != tab { continue; }
+        if tab == TAB_IA && !ia().on && st.tab != tab { continue; }
+        let named = matches!(tab, TAB_HOME | TAB_SHELF | TAB_FLOW | TAB_T3);
+        let label = tr(label);
+        let width = if named { (largura_texto(&label, &f.small) + 33.0).clamp(54.0, 92.0) } else { 28.0 };
+        let r = rf(x, cy - 13.0, x + width, cy + 13.0);
+        let on = st.tab == tab;
+        if on || hover(HitId::Tab, tab as i32) {
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if on { 0.16 } else { 0.07 })));
+            dc.FillRoundedRectangle(&comum::rr(r, 13.0, 13.0), br);
+        }
+        let c = if on { WHITE } else { GRAY };
+        let ic = around(if named { x + 13.0 } else { x + width / 2.0 }, cy, 13.0, 13.0);
+        if tab == TAB_FLOW { draw_flow_logo(dc, br, ic); } else { sym(dc, br, icon, ic, c); }
+        if named { text(dc, br, &label, &f.small, rf(x + 24.0, cy - 10.0, x + width - 3.0, cy + 10.0), c); }
+        if (tab == TAB_FLOW && st.flow.recording) || (tab == TAB_T3 && t3_active()) {
+            br.SetColor(&tinta(&if tab == TAB_FLOW { RED } else if st.t3.pending_requests > 0 { ORANGE } else { GREEN }));
+            dc.FillEllipse(&ell(pt(r.right - 4.0, r.top + 4.0), 2.4, 2.4), br);
+        }
+        add_hit(HitId::Tab, r, tab as i32);
+        x += width + 2.0;
+    }
+    let gx = b.right - 24.0;
+    let gr = around(gx, cy, 24.0, 24.0);
+    sym(dc, br, "gearshape.fill", around(gx, cy, 14.0, 14.0), if hover(HitId::Gear, 0) { WHITE } else { GRAY });
+    add_hit(HitId::Gear, gr, 0);
+    if st.tab == TAB_HOME {
+        let mx = gx - 28.0;
+        sym(dc, br, "web.camera", around(mx, cy, 14.0, 14.0), if ilha_mirror::active() || hover(HitId::BoringMirror, 0) { WHITE } else { GRAY });
+        add_hit(HitId::BoringMirror, around(mx, cy, 24.0, 24.0), 0);
+        if st.has_battery && (0..=100).contains(&st.bat_pct) {
+            let bx = mx - 43.0;
+            if bx - 30.0 > x {
+                let c = if st.bat_ac || st.bat_pct == 100 { GREEN } else if st.bat_pct <= 20 { RED } else { WHITE };
+                sym(dc, br, if st.bat_ac { "battery.100percent.bolt" } else { "battery.50percent" }, around(bx - 16.0, cy, 20.0, 12.0), c);
+                text(dc, br, &format!("{}%", st.bat_pct), &f.small, rf(bx - 2.0, cy - 9.0, bx + 30.0, cy + 9.0), c);
+                add_hit(HitId::BoringBatteryDetails, around(bx, cy, 60.0, 24.0), 0);
+            }
+        }
+    }
+}
+
+unsafe fn draw_boring_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, t: f64) {
+    let st = s();
+    if st.tab == TAB_HOME { draw_boring_home(dc, br, b); return; }
+    if st.tab == TAB_SHELF { draw_boring_shelf(dc, br, b); return; }
+    let layout = expanded_layout();
+    let viewport = rf(b.left, b.top, b.right, b.top + (b.bottom - b.top).min(layout.viewport_h).max(0.0));
+    let old_clip = *HIT_CLIP.get();
+    let hit = hit_space_rect(viewport);
+    *HIT_CLIP.get() = Some(old_clip.map(|old| clip_hit_rect(old, hit)).unwrap_or(hit));
+    dc.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let mut top = b.top + 8.0;
+    if st.tab == TAB_IA {
+        let selected = ia().sub;
+        let mut x = b.left + 12.0;
+        for (i, (_, icon, tab, sub)) in SECOES.iter().enumerate() {
+            if *tab != TAB_IA || !secao_visivel(i) { continue; }
+            let r = rf(x, top, x + 26.0, top + 26.0);
+            if *sub == selected || hover(HitId::Painel, i as i32) { chip(dc, br, r, 13.0, if *sub == selected { 1.0 } else { 0.0 }); }
+            sym(dc, br, icon, around(x + 13.0, top + 13.0, 14.0, 14.0), if *sub == selected { WHITE } else { GRAY });
+            add_hit(HitId::Painel, r, i as i32);
+            x += 28.0;
+        }
+        top += 34.0;
+    }
+    let scroll = if st.tab == TAB_CLIP || (st.tab == TAB_IA && ia().sub == 0 && !px().liga) { 0.0 } else { st.panel_scroll.clamp(0.0, layout.max_scroll) };
+    st.panel_scroll = scroll;
+    let content_bottom = if st.tab == TAB_CLIP { viewport.bottom } else { viewport.bottom + layout.max_scroll };
+    let ca = rf(b.left + 12.0, top, b.right - 12.0, (content_bottom - 10.0).max(top + 1.0));
+    let opacity = if anim::reduce_motion() { 1.0 } else { ((anim::now() - st.tab_at).min(t) / 160.0).clamp(0.0, 1.0) as f32 };
+    if opacity < 1.0 { layer_op(dc, opacity, None, None, INF); }
+    escalado(dc, 1.0, 0.0, -scroll, || match st.tab {
+        TAB_TIMER => px_timer(dc, br, ca),
+        TAB_CLIP => px_copiados(dc, br, ca),
+        TAB_STATS => px_pc(dc, br, ca),
+        TAB_FLOW => draw_flow_grande(dc, br, ca),
+        TAB_T3 => draw_t3_grande(dc, br, ca),
+        TAB_IA => match ia().sub {
+            SUB_INICIO => { px_inicio(dc, br, ca); draw_t3_inicio_card(dc, br, ca); }
+            SUB_MEMORIA => px_memoria(dc, br, ca),
+            SUB_PERSONALIZAR => draw_personalizar(dc, br, ca),
+            SUB_CONTROLE => px_controle(dc, br, ca),
+            SUB_AJUSTES => px_ajustes(dc, br, ca),
+            SUB_VOZES => px_vozes(dc, br, ca),
+            SUB_TEMAS => px_temas(dc, br, ca),
+            SUB_GUIA => px_guia(dc, br, ca),
+            0 => px_conversa(dc, br, ca),
+            _ => {
+                let k = 1.15;
+                ia().linhas = (((ca.bottom - ca.top) / k / 20.0) as usize).max(3);
+                escalado(dc, k, ca.left, ca.top, || draw_lista(dc, br, 0.0, (ca.right - ca.left) / k, 0.0));
+            }
+        },
+        _ => {}
+    });
+    if opacity < 1.0 { dc.PopLayer(); }
+    dc.PopAxisAlignedClip();
+    *HIT_CLIP.get() = old_clip;
+}
+
 unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, t: f64) {
     let st = s();
-    if notch() && st.tab == TAB_HOME {
-        draw_boring_home(dc, br, b);
-        return;
-    }
-    if notch() && st.tab == TAB_SHELF {
-        draw_boring_shelf(dc, br, b);
+    if notch() {
+        draw_boring_body(dc, br, b, t);
         return;
     }
     if st.hub_style && st.tab == TAB_HOME {
@@ -8831,11 +8960,11 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
     if eh < 1.0 {
         layer_op(dc, eh, None, None, INF);
     }
-    draw_header_com(dc, br, b, notch() && matches!(st.tab, TAB_HOME | TAB_SHELF));
+    if notch() { draw_boring_header(dc, br, b); } else { draw_header_com(dc, br, b, false); }
     if eh < 1.0 {
         dc.PopLayer();
     }
-    let top0 = b.top + head_h() + if notch() { 4.0 } else { 6.0 };
+    let top0 = b.top + if notch() { boring_header_h() + 4.0 } else { head_h() + 6.0 };
     let z = panel_z();
     let sy = z * panel_h_scale();
     let d = rf(0.0, 0.0, (b.right - b.left) / z, (b.bottom - top0) / sy);
@@ -9123,7 +9252,7 @@ unsafe fn draw_boring_art_morph(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBru
     let closed_x = closed.left + size_of(Mode::Media).rt + 6.0;
     let closed_y = closed.top + st.bar_pt / 2.0 - side / 2.0;
     let open_x = open.left + size_of(Mode::Open).rt + 17.0;
-    let open_y = open.top + head_h() + 4.0 + 17.0 - st.panel_scroll;
+    let open_y = open.top + boring_header_h() + 4.0 + 17.0 - st.panel_scroll;
     let width = (open.right - open.left) - (closed.right - closed.left);
     let t = if width.abs() > 0.1 { ((st.w.x - (closed.right - closed.left)) / width).clamp(0.0, 1.0) } else { 1.0 };
     let lerp = |a: f32, b: f32| a + (b - a) * t;
