@@ -426,6 +426,7 @@ enum HitId {
     BoringShelfRemove,
     BoringShelfShare,
     BoringMirror,
+    BoringMirrorCamera,
     BoringBatteryDetails,
     BoringBatterySettings,
     BoringHudVolume,
@@ -8459,6 +8460,17 @@ thread_local! {
     static BORING_MIRROR_BITMAP: std::cell::RefCell<Option<(u64, ID2D1Bitmap)>> = const { std::cell::RefCell::new(None) };
 }
 unsafe fn draw_boring_mirror(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    // Keep the switch control outside the live frame so it is usable even if capture fails.
+    let choice = ilha_mirror::camera_choice();
+    let b = if let Some((name, count)) = choice {
+        let control = rf(b.left, b.bottom - 22.0, b.right, b.bottom);
+        let label = if count > 1 { format!("{} · ›", name) } else { name };
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if count > 1 && hover(HitId::BoringMirrorCamera, 0) { 0.18 } else { 0.06 })));
+        dc.FillRoundedRectangle(&comum::rr(control, 6.0, 6.0), br);
+        text(dc, br, &label, &fonts().small_c, control, WHITE);
+        if count > 1 { add_hit(HitId::BoringMirrorCamera, control, 0); }
+        rf(b.left, b.top, b.right, b.bottom - 26.0)
+    } else { b };
     br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.06)));
     dc.FillRoundedRectangle(&comum::rr(b, 13.0, 13.0), br);
     let Some(frame) = ilha_mirror::snapshot() else {
@@ -9952,6 +9964,13 @@ fn click_hit(h: Hit, p: Ponto) {
         HitId::BoringBatterySettings => {
             close();
             shell::abrir(Some("open"), "ms-settings:batterysaver", "", "", SW_SHOWNORMAL);
+        }
+        HitId::BoringMirrorCamera => {
+            if st.foto.is_none() {
+                ilha_mirror::next_camera();
+                BORING_MIRROR_BITMAP.with(|cache| *cache.borrow_mut() = None);
+                update();
+            }
         }
         HitId::BoringMirror => {
             if st.foto.is_none() {
