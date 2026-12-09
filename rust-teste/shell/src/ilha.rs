@@ -425,6 +425,9 @@ enum HitId {
     BoringMirror,
     BoringBatteryDetails,
     BoringBatterySettings,
+    BoringHudVolume,
+    BoringHudBrightness,
+    BoringMediaSkip,
     T3Wing,
     T3Thread,
     T3Focus,
@@ -1946,7 +1949,7 @@ fn want() -> Mode {
         Mode::T3Prompt
     } else if st.peek_on {
         Mode::Peek
-    } else if st.hud_on {
+    } else if st.hud_on && !(notch() && st.open_on && matches!(st.hud, Hud::Vol | Hud::Bri)) {
         Mode::Hud
     } else if st.open_on {
         Mode::Open
@@ -2033,6 +2036,9 @@ fn size_of(m: Mode) -> Size {
         if m == Mode::Media {
             return sz(NOTCH_W + 2.0 * (h - 12.0).max(0.0) + 20.0 + pv + t3w, h, 6.0, 14.0);
         }
+        if m == Mode::Hud && matches!(st.hud, Hud::Vol | Hud::Bri) {
+            return sz(410.0, h, 6.0, 14.0);
+        }
         if liquid::leopard() {
             // o HUD do 10.5 pendurado reto da barra, cantos de painel 6/10
             return match m {
@@ -2113,7 +2119,7 @@ fn update_timers() {
         // timer correndo, a resposta letra a letra e o Início (o mascote e o tempo animados)
         tick = tick || (st.shown && st.mode == Mode::Open && a.grande && ((st.tab == TAB_IA && matches!(a.sub, SUB_MEMORIA | SUB_INICIO | 0)) || (st.tab == TAB_TIMER && st.t_run && !st.t_paused)));
         // só o fundo de manchas anda (~0,1 rad/s): 15 quadros por segundo bastam, metade do trabalho de repintar o painel
-        let so_fundo = !tick && st.shown && st.mode == Mode::Open && a.grande && px_fundo_animado();
+        let so_fundo = !notch() && !tick && st.shown && st.mode == Mode::Open && a.grande && px_fundo_animado();
         crate::espectro::liga(st.shown && st.mode == Mode::Open && a.grande && (st.tab == TAB_HOME || (st.tab == TAB_IA && a.sub == SUB_INICIO)) && st.m.has && st.m.playing);
         // re-armar a cada chamada (o TM_EQ chama a 33 ms) adiaria um relógio mais lento para sempre: só quando muda
         if (tick || so_fundo) && !crate::leve::tela_apagada() {
@@ -2335,10 +2341,8 @@ fn show_hud(k: Hud, ms: u32) {
     st.hud = k;
     st.hud_on = true;
     unsafe { SetTimer(st.wnd, TM_HUD, ms, None) };
-    if st.mode == Mode::Hud {
-        if !st.running {
-            paint();
-        }
+    if st.mode == Mode::Hud || (notch() && st.mode == Mode::Open && matches!(k, Hud::Vol | Hud::Bri)) {
+        if !st.running { paint(); }
     } else {
         update();
     }
@@ -8671,11 +8675,53 @@ unsafe fn draw_hub(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF,
 
 /// o corpo do painel em 660 x 400 pt (sem escala): a barra lateral e a seção escolhida
 /// All notch views use the same fixed-width chrome, capsule navigation and clipped content viewport.
+unsafe fn draw_boring_hud(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, cy: f32, inline: bool) {
+    let st = s();
+    let f = fonts();
+    let (id, value, icon, name) = if st.hud == Hud::Bri {
+        (HitId::BoringHudBrightness, st.bri, if st.bri > 0.5 { "sun.max.fill" } else { "sun.min" }, tr("Brilho"))
+    } else {
+        let v = if st.mute { 0.0 } else { st.vol };
+        (HitId::BoringHudVolume, v, if v < 0.001 { "speaker.slash.fill" } else if v < 0.33 { "speaker.wave.1.fill" } else if v < 0.66 { "speaker.wave.2.fill" } else { "speaker.wave.3.fill" }, tr("Volume"))
+    };
+    sym(dc, br, icon, around(b.left + 17.0, cy, 17.0, 15.0), WHITE);
+    if inline { text(dc, br, &name, &f.small, rf(b.left + 30.0, cy - 9.0, b.left + 105.0, cy + 9.0), WHITE); }
+    let left = if inline { b.right - 113.0 } else { b.left + 31.0 };
+    let right = b.right - 39.0;
+    let thick = if st.press_hit == id { 8.0 } else { 5.0 };
+    let track = rf(left, cy - thick / 2.0, right, cy + thick / 2.0);
+    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.23)));
+    dc.FillRoundedRectangle(&comum::rr(track, thick / 2.0, thick / 2.0), br);
+    let fill = left + (right - left) * value.clamp(0.0, 1.0);
+    if fill > left {
+        br.SetColor(&tinta(&WHITE));
+        dc.FillRoundedRectangle(&comum::rr(rf(left, track.top, fill, track.bottom), thick / 2.0, thick / 2.0), br);
+    }
+    text(dc, br, &format!("{}%", (value * 100.0).round() as i32), &f.small_r, rf(right + 3.0, cy - 9.0, b.right - 7.0, cy + 9.0), GRAY);
+    add_hit(id, rf(left, cy - 10.0, right, cy + 10.0), 0);
+}
+fn boring_hud_set(id: HitId, p: Ponto) {
+    let st = s();
+    let Some(hit) = st.hits.iter().find(|h| h.id == id).copied() else { return; };
+    let v = ((p.x - hit.r.left) / (hit.r.right - hit.r.left).max(1.0)).clamp(0.0, 1.0);
+    if id == HitId::BoringHudBrightness {
+        if (st.bri - v).abs() >= 0.01 { st.bri = v; central::ilha_brilho(v); }
+    } else {
+        if (st.vol - v).abs() >= 0.005 || st.mute {
+            st.vol = v;
+            st.mute = v == 0.0;
+            central::ilha_volume(v);
+        }
+    }
+    unsafe { SetTimer(st.wnd, TM_HUD, 1500, None); }
+}
+
 unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let st = s();
     let f = fonts();
     let cy = b.top + boring_header_h() / 2.0;
     let mut x = b.left + 12.0;
+    let system_hud = st.hud_on && matches!(st.hud, Hud::Vol | Hud::Bri);
     let tabs = [
         (TAB_HOME, "Início", "house.fill"), (TAB_SHELF, "Estante", "tray.fill"),
         (TAB_FLOW, "Flow", "flow.logo"), (TAB_T3, "T3 Code", "bolt.fill"),
@@ -8686,7 +8732,7 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         if tab == TAB_FLOW && !st.flow.available && !st.flow.running && st.tab != tab { continue; }
         if tab == TAB_T3 && !st.t3.server_alive && st.t3.threads.is_empty() && st.tab != tab { continue; }
         if tab == TAB_IA && !ia().on && st.tab != tab { continue; }
-        let named = matches!(tab, TAB_HOME | TAB_SHELF | TAB_FLOW | TAB_T3);
+        let named = !system_hud && matches!(tab, TAB_HOME | TAB_SHELF | TAB_FLOW | TAB_T3);
         let label = tr(label);
         let width = if named { (largura_texto(&label, &f.small) + 33.0).clamp(54.0, 92.0) } else { 28.0 };
         let r = rf(x, cy - 13.0, x + width, cy + 13.0);
@@ -8710,6 +8756,12 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let gr = around(gx, cy, 24.0, 24.0);
     sym(dc, br, "gearshape.fill", around(gx, cy, 14.0, 14.0), if hover(HitId::Gear, 0) { WHITE } else { GRAY });
     add_hit(HitId::Gear, gr, 0);
+    if system_hud {
+        let r = rf(gx - 182.0, cy - 13.0, gx - 16.0, cy + 13.0);
+        hub_card(dc, br, r, false);
+        draw_boring_hud(dc, br, r, cy, false);
+        return;
+    }
     if st.tab == TAB_HOME {
         let mx = gx - 28.0;
         sym(dc, br, "web.camera", around(mx, cy, 14.0, 14.0), if ilha_mirror::active() || hover(HitId::BoringMirror, 0) { WHITE } else { GRAY });
@@ -9047,6 +9099,10 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             draw_priv_dot(dc, br, closed_box);
         }
         Mode::Hud => {
+            if notch() && matches!(st.hud, Hud::Vol | Hud::Bri) {
+                draw_boring_hud(dc, br, b, cy, true);
+                return;
+            }
             let rr = b.right - if notch() { 10.0 } else { 11.0 };
             match st.hud {
                 Hud::Vol => {
@@ -9729,6 +9785,15 @@ fn click_hit(h: Hit, p: Ponto) {
                 crate::quicklook::toggle(&path);
             }
         }
+        HitId::BoringHudVolume | HitId::BoringHudBrightness => boring_hud_set(h.id, p),
+        HitId::BoringMediaSkip => {
+            if st.m.len > 0.0 {
+                let pos = st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 };
+                st.m.pos = (pos + h.arg as f64).clamp(0.0, st.m.len);
+                st.m.at = anim::now();
+                media_cmd(5, st.m.pos);
+            }
+        }
         HitId::BoringBatteryDetails => {
             BORING_BATTERY_DETAILS.fetch_xor(true, Ordering::Relaxed);
             update();
@@ -10394,7 +10459,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_IL_BRI => {
             // o brilho da tela mudou; arrastando na Central não mostra
-            if st.on && st.vol_on && !st.full && !st.overview && !st.peek_on && st.mode != Mode::Open && !central::is_open() {
+            if st.on && st.vol_on && !st.full && !st.overview && !st.peek_on && (notch() || st.mode != Mode::Open) && !central::is_open() {
                 st.bri = (wp.0 as i32).clamp(0, 100) as f32 / 100.0;
                 show_hud(Hud::Bri, 1500);
                 // !47 (Hoàng Việt Quang): o aviso de brilho do Windows 11 aparecia junto com o da Ilha; é a mesma janela do
@@ -10617,9 +10682,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     }
                 }
                 TM_HUD => {
-                    let _ = KillTimer(h, TM_HUD);
-                    st.hud_on = false;
-                    update();
+                    if matches!(st.press_hit, HitId::BoringHudVolume | HitId::BoringHudBrightness) {
+                        SetTimer(h, TM_HUD, 800, None);
+                    } else {
+                        let _ = KillTimer(h, TM_HUD);
+                        st.hud_on = false;
+                        update();
+                        if !st.running { paint(); }
+                    }
                 }
                 TM_PAUSE => {
                     let _ = KillTimer(h, TM_PAUSE);
@@ -10981,6 +11051,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
                 return LRESULT(0);
             }
+            if matches!(st.press_hit, HitId::BoringHudVolume | HitId::BoringHudBrightness) && wp.0 & 1 != 0 {
+                boring_hud_set(st.press_hit, p);
+                paint();
+                return LRESULT(0);
+            }
             if st.press_hit == HitId::AppVol && wp.0 & 1 != 0 {
                 // arrastando o volume do app
                 app_vol_do_ponto(p);
@@ -11038,7 +11113,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_LBUTTONDOWN => {
             DE_PASSAGEM.store(false, Ordering::Relaxed); // clicou dentro: agora fica aberta como aberta de propósito
-            let ht = if matches!(st.mode, Mode::Open | Mode::Ia | Mode::T3Prompt) { hit_at(lp(l)) } else { None };
+            let ht = if matches!(st.mode, Mode::Open | Mode::Ia | Mode::T3Prompt) || (notch() && st.mode == Mode::Hud) { hit_at(lp(l)) } else { None };
             st.press_hit = ht.map(|x| x.id).unwrap_or(HitId::None);
             st.press_arg = ht.map(|x| x.arg).unwrap_or(-1);
             st.press_pt = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
@@ -11047,6 +11122,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     let frac = ((lp(l).x - hit.r.left) / (hit.r.right - hit.r.left).max(1.0)).clamp(0.0, 1.0);
                     BORING_SEEK_PREVIEW.store((frac * 10000.0).round() as i32, Ordering::Relaxed);
                 }
+            }
+            if matches!(st.press_hit, HitId::BoringHudVolume | HitId::BoringHudBrightness) {
+                boring_hud_set(st.press_hit, lp(l));
             }
             if st.press_hit == HitId::AppVol {
                 app_vol_do_ponto(lp(l));
@@ -11083,6 +11161,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     st.m.at = anim::now();
                     media_cmd(5, st.m.pos);
                 }
+                paint();
+                return LRESULT(0);
+            }
+            if matches!(pressed, HitId::BoringHudVolume | HitId::BoringHudBrightness) {
+                boring_hud_set(pressed, p);
+                SetTimer(h, TM_HUD, 1500, None);
                 paint();
                 return LRESULT(0);
             }
