@@ -60,21 +60,31 @@ fn query(address: u64, uuid: [u8;16]) -> Option<Vec<BtBatteryPart>> {
     }
     let battery = request(s.0, 6, 1)?;
     let wearing = request(s.0, 9, 2).and_then(|p| parse_wearing(&p));
-    let mut parts = parse_payload(&battery)?;
-    // Charging is not evidence that a bud is available for listening. The wear
-    // query distinguishes out-of-ear from inside-case/disconnected.
+    active_components(&battery, wearing)
+}
+
+// If the model doesn't return wearing status, a single reported noncharging
+// bud with no reported case can be the outside bud. Two battery readings alone
+// are NOT proof that both earbuds are available.
+fn active_components(battery: &[u8], wearing: Option<[Option<u8>; 3]>) -> Option<Vec<BtBatteryPart>> {
+    let mut parts = parse_payload(battery)?;
+    let ear_count = parts.iter().filter(|p| p.label == "Left" || p.label == "Right").count();
+    let case_reported = parts.iter().any(|p| p.label == "Case");
+    let explicit = wearing.as_ref().is_some_and(|w| w[0].is_some() || w[1].is_some());
     parts.retain(|p| match p.label.as_str() {
         "Left" | "Right" => {
             let index = if p.label == "Left" { 0 } else { 1 };
             match wearing.as_ref().and_then(|w| w[index]) {
                 Some(1 | 3 | 5 | 7) => true,
                 Some(0 | 4) => false,
-                _ => battery_raw(&battery, index + 1).is_some_and(|v| v & 0x80 == 0),
+                _ => !explicit && ear_count == 1 && !case_reported
+                    && battery_raw(battery, index + 1).is_some_and(|v| v & 0x80 == 0),
             }
         }
-        _ => true,
+        "Case" => wearing.as_ref().and_then(|w| w[2]) != Some(0),
+        _ => false,
     });
-    Some(parts)
+    if parts.is_empty() && !explicit && ear_count > 0 { None } else { Some(parts) }
 }
 
 fn request(s: usize, cmd: u8, seq: u8) -> Option<Vec<u8>> {
@@ -161,7 +171,7 @@ type Cache = HashMap<u64,(Instant,Option<Vec<BtBatteryPart>>)>;
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 pub fn supported(name: &str) -> bool {
     let model: String = name.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    matches!(model.as_str(), "realmebudsair7pro" | "realmeair7pro")
+    matches!(model.as_str(), "realmebudsair7pro" | "realmeair7pro" | "realmebudsair7" | "realmebudsair6pro" | "realmebudsair6" | "realmebudsair5pro" | "realmebudsair5" | "realmebudsair8" | "realmebudsair8pro")
 }
 pub fn read(name: &str, address: u64) -> Option<Vec<BtBatteryPart>> {
     if !supported(name) { return None }
@@ -187,6 +197,15 @@ mod tests {
         assert_eq!(parts.len(),2); assert_eq!(parts[0].label,"Left"); assert_eq!(parts[0].level,70); assert_eq!(parts[1].level,84);
         assert!(parse_payload(&[2,1,50,1,80]).is_none());
         assert!(parse_payload(&[1,2,127]).is_none());
+    }
+    #[test] fn only_active_buds_and_known_case() {
+        let data = [3, 1, 84, 2, 70, 3, 92];
+        let parts = active_components(&data, Some([Some(3), Some(4), Some(4)])).unwrap();
+        assert_eq!(parts.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(), vec!["Left", "Case"]);
+        assert_eq!(active_components(&data, Some([Some(1), Some(7), Some(4)])).unwrap().len(), 3);
+        assert!(active_components(&[2,1,80,2,70], None).is_none());
+        assert_eq!(active_components(&[1,2,81], None).unwrap()[0].label, "Right");
+        assert!(active_components(&[2,1,80,2,70], Some([Some(0), Some(4), None])).unwrap().is_empty());
     }
     #[test] fn frame_and_status_variant() {
         let packet=[0xaa,11,0,0,6,0x81,1,4,0,0,1,2,91];
