@@ -19,3 +19,11 @@ jobs:
         run: |
           call build.cmd || exit /b 1
           call build.cmd janelas || exit /b 1
+
+  rust-check:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Rust shell and settings
+        shell: pwsh
+        run: cargo check --manifest-path rust-teste/Cargo.toml -p wacos-shell -p wacos-ajustes
