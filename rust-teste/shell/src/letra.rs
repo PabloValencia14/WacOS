@@ -597,7 +597,6 @@ pub fn janela(titulo: &str, artista: &str, pos: f64) -> Vec<(f64, String, i32)> 
     let at = e.linhas.partition_point(|l| l.t <= pos) as i32 - 1;
     let first = (at - 2).max(0) as usize;
     e.linhas.iter().enumerate().skip(first).take(7)
-        .filter(|(_, l)| !l.s.is_empty())
         .map(|(i, l)| (l.t, l.s.clone(), i as i32 - at)).collect()
 }
 pub fn duracao_faixa(titulo: &str, artista: &str) -> f64 {
