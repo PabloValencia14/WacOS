@@ -769,3 +769,14 @@
 
 { L"Mostrar clima no notch", L"Mostrar el tiempo en el notch" },
 { L"Mostrar bateria do computador no notch", L"Mostrar la batería del ordenador en el notch" },
+
+{ L"Gestos do notch", L"Gestos del notch" },
+{ L"Fechar o notch com gesto para cima", L"Cerrar el notch con un gesto hacia arriba" },
+{ L"Distância do gesto", L"Distancia del gesto" },
+{ L"No events or reminders", L"No hay eventos ni recordatorios" },
+{ L"Battery settings", L"Ajustes de batería" },
+{ L"Connected to power", L"Conectado a la corriente" },
+{ L"On battery", L"Usando la batería" },
+{ L"Charging", L"Cargando" },
+{ L"Camera unavailable", L"Cámara no disponible" },
+{ L"Starting camera", L"Iniciando cámara" },
