@@ -4,7 +4,7 @@ name: Notch release and screenshots
 
 on:
   push:
-    branches: [fix/flow-live-fancyzones-workarea, feature/boring-notch-completion]
+    branches: [feature/google-calendar]
   workflow_dispatch:
 
 permissions:
@@ -22,6 +22,9 @@ jobs:
       RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v4
+      - name: Test Google OAuth PKCE, callback and date parsing
+        shell: pwsh
+        run: cargo test --locked --manifest-path rust-teste/Cargo.toml -p wacos-comum google_calendar::tests
       - name: Test meeting URL validation
         shell: pwsh
         run: cargo test --manifest-path rust-teste/Cargo.toml -p wacos-shell notch_meeting_tests
@@ -29,14 +32,14 @@ jobs:
         shell: pwsh
         run: |
           rustup target add x86_64-pc-windows-msvc
-          cargo build --manifest-path rust-teste/Cargo.toml --release --target x86_64-pc-windows-msvc -p wacos-shell -p wacos-ajustes -p wacos-lembretes
+          cargo build --manifest-path rust-teste/Cargo.toml --release --target x86_64-pc-windows-msvc -p wacos-shell -p wacos-ajustes -p wacos-lembretes -p wacos-calendario
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package test executables and provenance
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force notch-build | Out-Null
           $src = 'rust-teste/target/x86_64-pc-windows-msvc/release'
-          foreach ($exe in 'WacOSShell.exe','WacOSSettings.exe','WacOSReminders.exe') {
+          foreach ($exe in 'WacOSShell.exe','WacOSSettings.exe','WacOSReminders.exe','WacOSCalendar.exe') {
             Copy-Item "$src/$exe" notch-build
           }
           $env:GITHUB_SHA | Set-Content notch-build/commit.txt
