@@ -1539,9 +1539,11 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         txt(rt, &t, &tf_n, rf(r - w_ + padd, 0.0, r, hh), &br);
         r -= w_;
     }
+    // The visible notch owns overlapping indicators on this display only.
+    let notch_status = if embaixo() { 0 } else { ilha::menu_status(bar) };
     // #342: a letra da música à esquerda do relógio (a linha que está tocando, cortada se for longa). Sem faixa ou sem
     // letra nada ocupa o lugar; barra_letra=0 tira
-    if shell::setting("barra_letra", "1") != "0" {
+    if notch_status & ilha::STATUS_LYRICS == 0 && shell::setting("barra_letra", "1") != "0" {
         let mut t = ilha::letra_texto();
         if !t.is_empty() {
             const MAX_W: f32 = 260.0;
@@ -1564,7 +1566,8 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     // microfone/câmera em uso (issue #8): a bolinha laranja (microfone) ou verde (câmera) no vão antes da data/hora
     if shell::setting("barra_privacidade", "1") != "0" {
         let pv = ilha::privacidade();
-        if pv != 0 {
+        let same_dot = if pv & 2 != 0 { ilha::STATUS_PRIV_CAMERA } else { ilha::STATUS_PRIV_MIC };
+        if pv != 0 && notch_status & same_dot == 0 {
             let antes = br.GetColor();
             br.SetColor(&if pv & 2 != 0 { col(0.20, 0.78, 0.35, 1.0) } else { col(1.0, 0.58, 0.0, 1.0) });
             rt.FillEllipse(&ell(pt(r, hh / 2.0), 3.0, 3.0), &br);
@@ -1616,9 +1619,9 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     let mut bt_w = if show_bt { 9.0f32 } else { 0.0 };
     let escolhidos = shell::setting("barra_baterias_bt", "");
     let bt_inset = if bs().hits.last().map(|h| h.kind == Kind::Input).unwrap_or(false) { padd.min(2.0) } else { padd };
-    if !escolhidos.is_empty() {
+    if notch_status & ilha::STATUS_BT_BATTERY == 0 && !escolhidos.is_empty() {
         for d in central::bluetooth_batteries() {
-            if !escolhidos.contains(&format!("|{}|", d.address)) {
+            if !(0..=100).contains(&d.battery) || !escolhidos.contains(&format!("|{}|", d.address)) {
                 continue;
             }
             let nome = d.name.to_lowercase();
@@ -1687,7 +1690,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             glyph(0xE701, bx);
         }
     }
-    if st.batt && shell::setting("barra_bateria", "1") == "1" {
+    if notch_status & ilha::STATUS_BATTERY == 0 && st.batt && shell::setting("barra_bateria", "1") == "1" {
         let name = if st.charging {
             "battery.100percent.bolt"
         } else if st.pct > 87 {
@@ -1772,7 +1775,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     // Clima na barra (pedido do Discord; barra_clima, desligado por padrão): o símbolo do tempo e a temperatura de agora,
     // como o item do Tempo no macOS. Os dados são os do widget Tempo (Open-Meteo, já buscados a cada 15 min); sem
     // dados ainda, o item não aparece
-    if shell::setting("barra_clima", "0") == "1" {
+    if notch_status & ilha::STATUS_WEATHER == 0 && shell::setting("barra_clima", "0") == "1" {
         if let Some((temp, code, day, _, _, _)) = crate::widgets::clima_agora() {
             let t = format!("{temp:.0}°");
             let tw = ui::text_width(&tf_n, &t);
@@ -2570,6 +2573,27 @@ fn render_if_changed() {
             sig += &format!("|{}x{}", rc.right, IsWindowVisible(*b).as_bool() as i32);
         }
     }
+    // A notch can switch content or monitor without a change in the clock or power state.
+    if !embaixo() {
+        sig += &format!("|notch:{}", ilha::menu_status(s().bar));
+        for b in s().extras.clone() {
+            sig += &format!(":{}", ilha::menu_status(b));
+        }
+    }
+    if shell::setting("barra_clima", "0") == "1" {
+        if let Some((temp, code, day, _, _, _)) = crate::widgets::clima_agora() {
+            sig += &format!("|weather:{temp:.0}:{code}:{day}");
+        }
+    }
+    if shell::setting("barra_letra", "1") != "0" {
+        sig += &format!("|lyrics:{}", ilha::letra_texto());
+    }
+    if !shell::setting("barra_baterias_bt", "").is_empty() {
+        for d in central::bluetooth_batteries() {
+            sig += &format!("|bt:{}:{}:{}", d.address, d.name, d.battery);
+        }
+    }
+    sig += &format!("|privacy:{}", ilha::privacidade());
     sig += &format!("|{}-{}", s().vao_e, s().vao_d);
     if sig == s().last_sig {
         return;
@@ -2578,6 +2602,15 @@ fn render_if_changed() {
     render_all();
 }
 const WM_BARDISPLAYS: u32 = WM_APP + 41;
+const WM_NOTCH_STATUS: u32 = WM_APP + 47;
+
+/// Post rather than rendering recursively from the notch's paint function.
+pub fn notch_status_changed() {
+    let bar = s().bar;
+    if !bar.0.is_null() && !shell::foto() {
+        unsafe { let _ = PostMessageW(bar, WM_NOTCH_STATUS, WPARAM(0), LPARAM(0)); }
+    }
+}
 /// estado da leitura assíncrona do menu do app (issue #115): um clique por vez; o resultado volta pela WM_BARMENU.
 /// Enquanto uma leitura está no ar, outro clique em título de menu é ignorado (a barra e o Dock seguem respondendo).
 const WM_BARMENU: u32 = WM_APP + 46; // lParam: Box<MenuLido>
@@ -2891,6 +2924,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         }
         WM_WINDOWPOSCHANGED => sync_vidro(h),
         WM_DESTROY => drop_vidro(h),
+        WM_NOTCH_STATUS => {
+            if s().open < 0 { render_if_changed(); }
+            return LRESULT(0);
+        }
         WM_BARSTATUS => {
             pega_status();
             update();
