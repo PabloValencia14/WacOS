@@ -422,6 +422,8 @@ enum HitId {
     BoringShelfRemove,
     BoringShelfShare,
     BoringMirror,
+    BoringBatteryDetails,
+    BoringBatterySettings,
     T3Wing,
     T3Thread,
     T3Focus,
@@ -2252,6 +2254,7 @@ fn update() {
         if m != Mode::T3Prompt && st.t3_reply_focus { t3_reply_focus_set(false); }
         if m != Mode::Open && ilha_mirror::active() { stop_boring_mirror(); }
         if m == Mode::Open {
+            BORING_BATTERY_DETAILS.store(false, Ordering::Relaxed);
             BORING_DAY.store(0, Ordering::Relaxed);
             BORING_AGENDA_SCROLL.store(0, Ordering::Relaxed);
         }
@@ -3555,6 +3558,14 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
         let rr = around(mx, cy, 24.0, 22.0);
         sym(dc, br, "web.camera", around(mx, cy, 14.0, 14.0), if ilha_mirror::active() || hover(HitId::BoringMirror, 0) { WHITE } else { GRAY });
         add_hit(HitId::BoringMirror, rr, 0);
+        if st.has_battery && (0..=100).contains(&st.bat_pct) {
+            let bx = mx - 45.0;
+            let battery = around(bx, cy, 60.0, 22.0);
+            let tint = if st.bat_ac || st.bat_pct == 100 { GREEN } else if st.bat_pct <= 20 { RED } else { WHITE };
+            sym(dc, br, if st.bat_ac { "battery.100percent.bolt" } else { "battery.50percent" }, around(bx - 16.0, cy, 20.0, 12.0), tint);
+            text(dc, br, &format!("{}%", st.bat_pct), &f.small, rf(bx - 2.0, cy - 8.0, bx + 30.0, cy + 8.0), tint);
+            add_hit(HitId::BoringBatteryDetails, battery, 0);
+        }
     }
     if ia().on {
         // a IA: o microfone ao lado da engrenagem
@@ -8177,7 +8188,7 @@ fn expanded_natural_content_h() -> f32 {
         TAB_HOME if notch() => {
             let devices = central::bluetooth_batteries().len();
             let rows = (devices + 3) / 4;
-            (BORING_OPEN_H - st.bar_pt - 6.0).max(140.0) + rows as f32 * 46.0
+            (BORING_OPEN_H - st.bar_pt - 6.0).max(140.0) + rows as f32 * 46.0 + if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery { 76.0 } else { 0.0 }
         }
         TAB_HOME => if st.m.has { PANEL_H0 } else { 300.0 },
         TAB_FLOW => flow_panel_natural_h(&st.flow.recent, &st.flow.live.preview),
@@ -8255,6 +8266,7 @@ unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     }
 }
 
+static BORING_BATTERY_DETAILS: AtomicBool = AtomicBool::new(false);
 static BORING_DAY: AtomicI32 = AtomicI32::new(0);
 static BORING_AGENDA_SCROLL: AtomicI32 = AtomicI32::new(0);
 static BORING_SEEK_PREVIEW: AtomicI32 = AtomicI32::new(-1);
@@ -8517,7 +8529,30 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     draw_boring_calendar(dc, br, rf(calendar_left, y, calendar_right, y + 120.0));
     if mirror { draw_boring_mirror(dc, br, rf(calendar_right + 15.0, y, full_r, y + 120.0)); }
     let devices = central::bluetooth_batteries();
-    let base_y = b.top + (BORING_OPEN_H - st.bar_pt - 6.0).max(140.0) - scroll;
+    let mut base_y = b.top + (BORING_OPEN_H - st.bar_pt - 6.0).max(140.0) - scroll;
+    if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery {
+        let card = rf(l, base_y, full_r, base_y + 66.0);
+        hub_card(dc, br, card, false);
+        let mut ps = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut ps).is_ok() && ps.BatteryFlag & 128 == 0 && ps.BatteryLifePercent <= 100 {
+            let charging = ps.BatteryFlag & 8 != 0;
+            let on_ac = ps.ACLineStatus == 1;
+            let status = if charging { "Charging" } else if on_ac { "Connected to power" } else { "On battery" };
+            let mut description = tr(status);
+            if ps.SystemStatusFlag == 1 { description.push_str(" · Energy saver"); }
+            if !on_ac && ps.BatteryLifeTime != u32::MAX {
+                let minutes = ps.BatteryLifeTime / 60;
+                description.push_str(&format!(" · {}h {:02}m", minutes / 60, minutes % 60));
+            }
+            text(dc, br, &tr("Bateria"), &fonte_painel(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l + 12.0, base_y + 6.0, full_r - 85.0, base_y + 24.0), WHITE);
+            text(dc, br, &format!("{}%", ps.BatteryLifePercent), &f.small_r, rf(full_r - 80.0, base_y + 6.0, full_r - 12.0, base_y + 24.0), WHITE);
+            text(dc, br, &description, &f.small, rf(l + 12.0, base_y + 25.0, full_r - 12.0, base_y + 43.0), GRAY);
+        }
+        let settings = rf(l + 12.0, base_y + 44.0, full_r - 12.0, base_y + 62.0);
+        text(dc, br, &tr("Battery settings"), &f.small, settings, WHITE);
+        add_hit(HitId::BoringBatterySettings, settings, 0);
+        base_y += 76.0;
+    }
     let cell = (full_r - l) / 4.0;
     for (i, d) in devices.iter().enumerate() {
         let x = l + (i % 4) as f32 * cell + 18.0;
@@ -8897,11 +8932,11 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                         "speaker.wave.3.fill"
                     };
                     sym(dc, br, n, rf(wing_l + 2.0, cy - 5.5, wing_l + 19.0, cy + 5.5), WHITE);
-                    draw_progress(dc, br, rf((rr - 120.0).max(wing_l + 28.0), cy - 2.0, rr, cy + 2.0), v);
+                    draw_progress(dc, br, rf((rr - 120.0).max(wing_l + 28.0), cy - if notch() { 3.0 } else { 2.0 }, rr, cy + if notch() { 3.0 } else { 2.0 }), v);
                 }
                 Hud::Bri => {
                     sym(dc, br, if st.bri < 0.5 { "sun.min" } else { "sun.max.fill" }, rf(wing_l + 2.0, cy - 7.0, wing_l + 16.0, cy + 7.0), WHITE);
-                    draw_progress(dc, br, rf((rr - 120.0).max(wing_l + 28.0), cy - 2.0, rr, cy + 2.0), st.bri);
+                    draw_progress(dc, br, rf((rr - 120.0).max(wing_l + 28.0), cy - if notch() { 3.0 } else { 2.0 }, rr, cy + if notch() { 3.0 } else { 2.0 }), st.bri);
                 }
                 Hud::Caps => {
                     let c = if st.caps { GREEN } else { GRAY };
@@ -9564,6 +9599,14 @@ fn click_hit(h: Hit, p: Ponto) {
                 close();
                 crate::quicklook::toggle(&path);
             }
+        }
+        HitId::BoringBatteryDetails => {
+            BORING_BATTERY_DETAILS.fetch_xor(true, Ordering::Relaxed);
+            update();
+        }
+        HitId::BoringBatterySettings => {
+            close();
+            shell::abrir(Some("open"), "ms-settings:batterysaver", "", "", SW_SHOWNORMAL);
         }
         HitId::BoringMirror => {
             if st.foto.is_none() {
