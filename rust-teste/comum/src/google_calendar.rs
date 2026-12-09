@@ -535,6 +535,16 @@ pub fn disconnect() -> GResult<()> {
     }
     Ok(())
 }
+pub fn start_background() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) { return; }
+    std::thread::spawn(|| loop {
+        refresh_if_due();
+        std::thread::sleep(Duration::from_secs(300));
+    });
+}
+
 pub fn refresh_if_due() {
     if !connected() { return; }
     let due = path("events.dpapi").ok().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok())
