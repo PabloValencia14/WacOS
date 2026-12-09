@@ -18,7 +18,7 @@ use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
-use comum::windows::Win32::Graphics::Gdi::{BeginPaint, CreateRectRgn, EndPaint, GetMonitorInfoW, IntersectRect, MonitorFromPoint, SetWindowRgn, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
+use comum::windows::Win32::Graphics::Gdi::{BeginPaint, CreateRectRgn, EndPaint, GetMonitorInfoW, IntersectRect, MonitorFromPoint, MonitorFromWindow, SetWindowRgn, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
 use comum::windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use comum::windows::Win32::Media::Audio::*;
 use comum::windows::Win32::NetworkManagement::IpHelper::*;
@@ -781,6 +781,7 @@ fn monitor_segue() {
         MON.store(m.0 as isize, Ordering::Relaxed);
         log!("ilha: segue o ponteiro para outro monitor");
         place();
+        menubar::notch_status_changed();
         if st.shown {
             update();
             if !st.running {
@@ -2294,6 +2295,7 @@ fn update() {
             st.press_hit = HitId::None;
         }
         log!("ilha: {:?} -> {:?}", st.prev, m);
+        if st.foto.is_none() { menubar::notch_status_changed(); }
     }
     let z = size_of(m);
     let a = if m == Mode::Hidden { 0.0 } else { 1.0 };
@@ -3396,6 +3398,7 @@ unsafe fn draw_priv_dot(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: R
     if p == 0 {
         return;
     }
+    mark_menu_status(if p & 2 != 0 { STATUS_PRIV_CAMERA } else { STATUS_PRIV_MIC });
     br.SetColor(&tinta(&if p & 2 != 0 { GREEN } else { ORANGE })); // câmera ganha (verde); só o microfone, laranja
     dc.FillEllipse(&ell(pt(b.right - 13.0, (b.top + b.bottom) / 2.0), 3.2, 3.2), br);
 }
@@ -8269,6 +8272,53 @@ pub fn expanded_content_viewport_h() -> f32 {
     expanded_layout().viewport_h
 }
 
+// The menu bar consumes claims from the last rendered notch frame, rather than
+// guessing from settings. Only the monitor containing the visible notch yields
+// its indicators; a hidden notch or another style never claims menu-bar space.
+pub const STATUS_BATTERY: i32 = 1;
+pub const STATUS_WEATHER: i32 = 2;
+pub const STATUS_LYRICS: i32 = 4;
+pub const STATUS_PRIV_MIC: i32 = 8;
+pub const STATUS_PRIV_CAMERA: i32 = 16;
+pub const STATUS_BT_BATTERY: i32 = 32;
+static FRAME_STATUS: AtomicI32 = AtomicI32::new(0);
+static PAINTED_STATUS: AtomicI32 = AtomicI32::new(0);
+
+fn mark_menu_status(flag: i32) {
+    FRAME_STATUS.fetch_or(flag, Ordering::Relaxed);
+}
+
+fn status_for_bar(visible: bool, same_monitor: bool, painted: i32, expanded_available: bool) -> i32 {
+    if !visible || !same_monitor { return 0; }
+    painted | if expanded_available { STATUS_BT_BATTERY } else { 0 }
+}
+
+pub fn menu_status(bar: HWND) -> i32 {
+    let st = s();
+    if st.foto.is_some() || st.wnd.0.is_null() || bar.0.is_null() || !st.on || !notch() || st.full || st.overview || !st.shown || st.mode == Mode::Hidden {
+        return 0;
+    }
+    let visible = unsafe { IsWindowVisible(st.wnd).as_bool() } && st.a.x > 0.05;
+    let same_monitor = unsafe {
+        MonitorFromWindow(st.wnd, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST)
+    };
+    status_for_bar(visible, same_monitor, PAINTED_STATUS.load(Ordering::Relaxed), ia().grande)
+}
+
+#[cfg(test)]
+mod menu_status_tests {
+    use super::*;
+    #[test]
+    fn only_visible_notch_on_same_display_claims_indicators() {
+        let flags = STATUS_BATTERY | STATUS_WEATHER | STATUS_PRIV_CAMERA;
+        assert_eq!(status_for_bar(false, true, flags, true), 0);
+        assert_eq!(status_for_bar(true, false, flags, true), 0);
+        assert_eq!(status_for_bar(true, true, flags, true), flags | STATUS_BT_BATTERY);
+        assert_eq!(status_for_bar(true, true, 0, false), 0);
+        assert_eq!(status_for_bar(true, true, STATUS_WEATHER, false), STATUS_WEATHER);
+    }
+}
+
 fn idle_weather() -> bool {
     shell::setting("ilha_idle_weather", "1") != "0"
 }
@@ -8281,11 +8331,13 @@ unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let f = fonts();
     if idle_weather() {
         if let Some((temp, code, day, _, _, _)) = widgets::clima_agora() {
+            mark_menu_status(STATUS_WEATHER);
             widgets::icone_clima_cor(dc, br, code, day, b.left + 18.0, cy, 12.0, WHITE);
             text(dc, br, &format!("{temp:.0}°"), &f.small, rf(b.left + 29.0, cy - 8.0, b.left + 66.0, cy + 8.0), WHITE);
         }
     }
     if idle_pc_battery() {
+        mark_menu_status(STATUS_BATTERY);
         let right = b.right - if st.priv_ != 0 { 20.0 } else { 6.0 };
         let color = if st.bat_ac { GREEN } else if st.bat_pct <= 20 { RED } else { WHITE };
         let bat = rf(right - 58.0, cy - 5.0, right - 35.0, cy + 5.0);
@@ -8736,7 +8788,11 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         if enabled { add_hit(id, around(bx, utility_y, gap.min(30.0), 24.0), arg); }
     }
     if lyrics && st.m.playing {
-        boring_marquee(dc, br, &crate::letra::texto(pos), &f.small, rf(l, y + 139.0, r, y + 157.0), tint);
+        let line = crate::letra::texto(pos);
+        if !line.is_empty() && y + 139.0 >= viewport.top && y + 157.0 <= viewport.bottom {
+            mark_menu_status(STATUS_LYRICS);
+        }
+        boring_marquee(dc, br, &line, &f.small, rf(l, y + 139.0, r, y + 157.0), tint);
     }
     draw_boring_calendar(dc, br, rf(calendar_left, y, calendar_right, y + 120.0));
     if mirror { draw_boring_mirror(dc, br, rf(calendar_right + 15.0, y, full_r, y + 120.0)); }
@@ -8988,6 +9044,7 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         if st.has_battery && (0..=100).contains(&st.bat_pct) {
             let bx = mx - 43.0;
             if bx - 30.0 > x {
+                mark_menu_status(STATUS_BATTERY);
                 let c = if st.bat_ac || st.bat_pct == 100 { GREEN } else if st.bat_pct <= 20 { RED } else { WHITE };
                 sym(dc, br, if st.bat_ac { "battery.100percent.bolt" } else { "battery.50percent" }, around(bx - 16.0, cy, 20.0, 12.0), c);
                 text(dc, br, &format!("{}%", st.bat_pct), &f.small, rf(bx - 2.0, cy - 9.0, bx + 30.0, cy + 9.0), c);
@@ -9356,6 +9413,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                     text(dc, br, &tr("Copiado"), &f.wing_r, rf(rr - 120.0, cy - 8.0, rr, cy + 8.0), WHITE);
                 }
                 Hud::Bat => {
+                    if st.has_battery && (0..=100).contains(&st.bat_pct) { mark_menu_status(STATUS_BATTERY); }
                     let c = if st.bat_ac {
                         GREEN
                     } else if st.bat_pct <= 20 {
@@ -9581,6 +9639,7 @@ fn paint() {
         st.art_gen_ui = st.m.art_gen;
         st.art = if st.m.art.is_empty() { None } else { ui::bitmap(&dc.cast().unwrap(), st.m.aw, st.m.ah, &st.m.art) };
     }
+    FRAME_STATUS.store(0, Ordering::Relaxed);
     unsafe { paint_on(&dc) };
     // o buffer tem o tamanho máximo da Ilha (~1000x650 px), mas só a forma aparece: com a forma parada (o equalizador e
     // o relógio repintam ~20x/s com música), o DWM recompõe só ela e uma folga para a sombra, não o buffer inteiro
@@ -9596,6 +9655,10 @@ fn paint() {
     ui::gpu_end_sujo(&mut st.s, sujo);
     set_region();
     vidro_pinta();
+    let claims = FRAME_STATUS.load(Ordering::Relaxed);
+    if PAINTED_STATUS.swap(claims, Ordering::Relaxed) != claims && st.foto.is_none() {
+        menubar::notch_status_changed();
+    }
 }
 unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     LUZ.store(false, std::sync::atomic::Ordering::Relaxed);
