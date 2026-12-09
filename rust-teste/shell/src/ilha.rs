@@ -49,6 +49,8 @@ use crate::{anim, apps, central, liquid, log, menubar, shell, tray, ui, widgets}
 mod flow;
 #[path = "t3code.rs"]
 mod t3code;
+#[path = "ilha_share.rs"]
+mod ilha_share;
 
 const WM_IL_FRAME: u32 = WM_APP + 1;
 const WM_IL_MEDIA: u32 = WM_APP + 2;
@@ -415,6 +417,7 @@ enum HitId {
     BoringCalendarList,
     BoringShelfPreview,
     BoringShelfRemove,
+    BoringShelfShare,
     T3Wing,
     T3Thread,
     T3Focus,
@@ -1604,15 +1607,28 @@ impl IDropTarget_Impl for Alvo_Impl {
         }
         Ok(())
     }
-    fn Drop(&self, d: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, _: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
+    fn Drop(&self, d: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
         let st = s();
         st.drag_in = false;
         let files = crate::dock::files_of(d);
+        if !self.faixa && notch() && st.mode == Mode::Open && st.tab == TAB_SHELF && !files.is_empty() {
+            let mut q = POINT { x: p.x, y: p.y };
+            unsafe { let _ = comum::windows::Win32::Graphics::Gdi::ScreenToClient(st.wnd, &mut q); }
+            if hit_at(pt(q.x as f32 / sc(), q.y as f32 / sc())).is_some_and(|x| x.id == HitId::BoringShelfShare) {
+                let paths = files.iter().cloned().collect::<Vec<_>>();
+                match ilha_share::show(st.wnd, paths) {
+                    Ok(()) => unsafe { *e = DROPEFFECT_COPY; },
+                    Err(err) => { log!("ilha: compartilhamento indisponível: {err}"); unsafe { *e = DROPEFFECT_NONE; } }
+                }
+                return Ok(());
+            }
+        }
         for f in &files {
             shelf_add(f);
         }
         if !files.is_empty() {
             log!("ilha: {} arquivo(s) na Estante", files.len());
+            update();
         }
         unsafe {
             *e = if files.is_empty() { DROPEFFECT_NONE } else { DROPEFFECT_COPY };
@@ -8156,7 +8172,7 @@ fn expanded_natural_content_h() -> f32 {
         TAB_T3 => 400.0,
         TAB_TIMER => if st.t_run { 320.0 } else { 360.0 },
         TAB_CLIP => if st.clips.is_empty() { 180.0 } else { (84.0 + st.clips.len() as f32 * 56.0).max(180.0) },
-        TAB_SHELF if notch() => 48.0 + ((st.shelf.len().max(1) + 6) / 7) as f32 * 96.0,
+        TAB_SHELF if notch() => 48.0 + ((st.shelf.len().max(1) + 5) / 6) as f32 * 96.0,
         TAB_SHELF => 224.0,
         TAB_STATS => 232.0 + pc_info().discos.len() as f32 * 46.0,
         _ => PANEL_H0,
@@ -8302,21 +8318,30 @@ unsafe fn draw_boring_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     let l = b.left + 12.0;
     let r = b.right - 12.0;
     let top = b.top + 8.0 - st.panel_scroll.clamp(0.0, layout.max_scroll);
-    let rows = (st.shelf.len().max(1) + 6) / 7;
-    let area = rf(l, top, r, top + rows as f32 * 96.0 + 8.0);
+    let rows = (st.shelf.len().max(1) + 5) / 6;
+    let share = rf(l, top, l + 106.0, top + 104.0);
+    let area = rf(l + 118.0, top, r, top + rows as f32 * 96.0 + 8.0);
     let style = ui::d2d().CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: D2D1_DASH_STYLE_CUSTOM, dashOffset: 0.0 }, Some(&[10.0, 10.0])).ok();
     let ac = ui::accent();
     br.SetColor(&tinta(&if st.drag_in { col(ac.r, ac.g, ac.b, 0.9) } else { col(1.0, 1.0, 1.0, 0.1) }));
     dc.DrawRoundedRectangle(&comum::rr(area, 16.0, 16.0), br, 3.0, style.as_ref());
+    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if hover(HitId::BoringShelfShare, 0) { 0.22 } else { 0.10 })));
+    dc.DrawRoundedRectangle(&comum::rr(share, 12.0, 12.0), br, 3.0, style.as_ref());
+    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.09)));
+    dc.FillEllipse(&ell(pt(l + 53.0, top + 36.0), 27.5, 27.5), br);
+    sym(dc, br, "square.and.arrow.up", around(l + 53.0, top + 36.0, 32.0, 32.0), WHITE);
+    text(dc, br, &tr("Compartilhar"), &f.small_c, rf(l, top + 70.0, l + 106.0, top + 90.0), GRAY);
+    add_hit(HitId::BoringShelfShare, share, 0);
+    let l = area.left;
     if st.shelf.is_empty() {
         sym(dc, br, "tray.and.arrow.down.fill", around((l + r) / 2.0, top + 36.0, 28.0, 28.0), GRAY);
         text(dc, br, &tr("Arraste arquivos para cá"), &f.small_c, rf(l, top + 56.0, r, top + 80.0), GRAY);
     } else {
         let rt: ID2D1RenderTarget = dc.cast().unwrap();
-        let width = (r - l - 16.0) / 7.0;
+        let width = (r - l - 16.0) / 6.0;
         for i in 0..st.shelf.len() {
-            let x = l + 8.0 + (i % 7) as f32 * width;
-            let y = top + 8.0 + (i / 7) as f32 * 96.0;
+            let x = l + 8.0 + (i % 6) as f32 * width;
+            let y = top + 8.0 + (i / 6) as f32 * 96.0;
             let cell = rf(x + 2.0, y, x + width - 2.0, y + 84.0);
             if cell.bottom < viewport.top || cell.top > viewport.bottom { continue; }
             let path = st.shelf[i].clone();
@@ -9480,6 +9505,13 @@ fn click_hit(h: Hit, p: Ponto) {
             if let Some(path) = st.shelf.get(h.arg.max(0) as usize).cloned() {
                 close();
                 crate::quicklook::toggle(&path);
+            }
+        }
+        HitId::BoringShelfShare => {
+            if !st.shelf.is_empty() && st.foto.is_none() {
+                if let Err(e) = ilha_share::show(st.wnd, st.shelf.clone()) {
+                    log!("ilha: compartilhamento indisponível: {e}");
+                }
             }
         }
         HitId::BoringShelfRemove => {
