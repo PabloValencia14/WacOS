@@ -139,9 +139,23 @@ impl Drop for AccountLock {
 }
 
 pub fn connected() -> bool { path("account.dpapi").is_ok_and(|p| p.is_file()) }
-pub fn snapshot() -> Snapshot {
-    if !connected() { return Snapshot::default(); }
-    load("events.dpapi").unwrap_or_default()
+type SnapshotCache = Option<(SystemTime, u64, std::sync::Arc<Snapshot>)>;
+static SNAPSHOT_CACHE: std::sync::Mutex<SnapshotCache> = std::sync::Mutex::new(None);
+
+pub fn snapshot() -> std::sync::Arc<Snapshot> {
+    let empty = || std::sync::Arc::new(Snapshot::default());
+    let mut cache = SNAPSHOT_CACHE.lock().unwrap();
+    if !connected() { *cache = None; return empty(); }
+    let Ok(file) = path("events.dpapi") else { return empty(); };
+    let Ok(metadata) = std::fs::metadata(&file) else { *cache = None; return empty(); };
+    let Ok(modified) = metadata.modified() else { return empty(); };
+    if let Some((at, len, data)) = cache.as_ref() {
+        if *at == modified && *len == metadata.len() { return data.clone(); }
+    }
+    let Ok(data) = load::<Snapshot>("events.dpapi") else { return empty(); };
+    let data = std::sync::Arc::new(data);
+    *cache = Some((modified, metadata.len(), data.clone()));
+    data
 }
 pub fn hidden_calendars() -> HashSet<i32> {
     if !connected() { return HashSet::new(); }
@@ -150,6 +164,8 @@ pub fn hidden_calendars() -> HashSet<i32> {
 pub fn set_visible(id: i32, visible: bool) -> GResult<()> {
     if id > GOOGLE_CAL_MAX { return Err("Not a Google calendar".into()); }
     // A separate file is written only by explicit UI interactions.
+    let _lock = AccountLock::acquire()?;
+    if !connected() { return Err("Google account is not connected".into()); }
     let mut hidden = hidden_calendars();
     if visible { hidden.remove(&id); } else { hidden.insert(id); }
     store("hidden.dpapi", &hidden)
@@ -417,6 +433,7 @@ fn pages(resource: &str, access: &str, budget: &mut usize) -> GResult<Vec<Value>
         *budget -= 1;
         let url = if page.is_empty() { resource.to_string() } else { format!("{resource}&pageToken={}", encode(&page)) };
         let v = google_get(&url, access)?;
+        if !v.is_object() || v.get("items").is_some_and(|items| !items.is_array()) { return Err("Invalid Google Calendar page".into()); }
         if let Some(items) = v["items"].as_array() {
             if result.len() + items.len() > 20_000 { return Err("Google Calendar exceeds the sync event limit".into()); }
             result.extend(items.iter().cloned());
