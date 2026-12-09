@@ -73,3 +73,44 @@ pub fn json_num(j: &str, chave: &str, de: usize) -> Option<f64> {
     let fim = s.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E' || c == '+')).unwrap_or(s.len());
     s[..fim].parse().ok()
 }
+
+
+// Exact title and artist only: different versions of a song can have different lengths.
+// Apple Search API: https://performance-partners.apple.com/search-api
+fn normalized_music_name(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+fn matched_music_duration(body: &[u8], title: &str, artist: &str) -> Option<f64> {
+    let title = normalized_music_name(title);
+    let artist = normalized_music_name(artist);
+    if title.is_empty() || artist.is_empty() { return None; }
+    let json: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let mut values: Vec<u64> = json["results"].as_array()?.iter().filter_map(|row| {
+        if row["kind"].as_str()? != "song" || normalized_music_name(row["trackName"].as_str()?) != title
+            || normalized_music_name(row["artistName"].as_str()?) != artist { return None; }
+        let millis = row["trackTimeMillis"].as_u64()?;
+        (1000..=7_200_000).contains(&millis).then_some(millis)
+    }).collect();
+    values.sort_unstable();
+    let first = *values.first()?;
+    if *values.last()? - first > 2000 { return None; }
+    Some(values[values.len() / 2] as f64 / 1000.0)
+}
+pub fn music_duration(title: &str, artist: &str) -> Option<f64> {
+    if title.is_empty() || artist.is_empty() || title.len() + artist.len() > 800 { return None; }
+    let term = url_encode(&format!("{artist} {title}"));
+    let body = get("itunes.apple.com", &format!("/search?entity=song&limit=12&term={term}"), "WacOS/1.0", 256 * 1024)?;
+    matched_music_duration(&body, title, artist)
+}
+
+#[cfg(test)]
+mod music_duration_tests {
+    use super::*;
+    #[test] fn exact_match_and_ambiguity() {
+        let song = br#"{"results":[{"kind":"song","trackName":"Song","artistName":"Band","trackTimeMillis":203000},{"kind":"song","trackName":"Song (Live)","artistName":"Band","trackTimeMillis":333000},{"kind":"song","trackName":"Song","artistName":"Other","trackTimeMillis":400000}]}"#;
+        assert_eq!(matched_music_duration(song, " song ", "BAND"), Some(203.0));
+        assert_eq!(matched_music_duration(song, "Song", ""), None);
+        let ambiguous = br#"{"results":[{"kind":"song","trackName":"Song","artistName":"Band","trackTimeMillis":203000},{"kind":"song","trackName":"Song","artistName":"Band","trackTimeMillis":233000}]}"#;
+        assert_eq!(matched_music_duration(ambiguous, "Song", "Band"), None);
+    }
+}
