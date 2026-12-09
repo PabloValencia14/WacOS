@@ -243,7 +243,7 @@ const BODY_H: f32 = 106.0;
 const NOTCH_W: f32 = 185.0;
 const BORING_OPEN_W: f32 = 640.0;
 const BORING_OPEN_H: f32 = 190.0;
-const TM_BORING_STATUS: usize = 147;
+const TM_BORING_STATUS: usize = 149; // distinct from monitor (147) and privacy (148)
 const WING_ACT: f32 = 12.0;
 const WING_HUD: f32 = 18.0;
 const CLIP_MAX: usize = 20;
@@ -405,6 +405,10 @@ enum HitId {
     FlowWing,
     FlowItem,
     FlowFocus,
+    BoringCalendarDay,
+    BoringCalendarList,
+    BoringShelfPreview,
+    BoringShelfRemove,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -1859,7 +1863,7 @@ fn size_of(m: Mode) -> Size {
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
     let t3w = 0.0f32;
     if m == Mode::Open && ia().grande {
-        if notch() && st.tab == TAB_HOME {
+        if notch() && matches!(st.tab, TAB_HOME | TAB_SHELF) {
             let body = expanded_layout().viewport_h;
             return sz(BORING_OPEN_W, st.bar_pt + body + 6.0, 19.0, 24.0);
         }
@@ -2110,6 +2114,10 @@ fn update() {
             st.prev = st.mode;
         }
         st.mode = m;
+        if m == Mode::Open {
+            BORING_DAY.store(0, Ordering::Relaxed);
+            BORING_AGENDA_SCROLL.store(0, Ordering::Relaxed);
+        }
         unsafe {
             let _ = KillTimer(st.wnd, TM_BORING_STATUS);
             if notch() && matches!(m, Mode::Open | Mode::Idle) && st.foto.is_none() {
@@ -3363,7 +3371,7 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
                 br.SetColor(&tinta(&hexcor(0x1b2024, 1.0)));
                 dc.FillRoundedRectangle(&comum::rr(r, 5.0, 5.0), br);
             }
-        } else if on && st.theme == Theme::Leopard {
+        } else if on && st.theme == Theme::Leopard && !notch() {
             // o segmento escolhido em gel azul Aqua
             br.SetColor(&tinta(&col(0.16, 0.42, 0.92, 1.0)));
             dc.FillRoundedRectangle(&comum::rr(r, 5.0, 5.0), br);
@@ -7151,6 +7159,7 @@ fn expanded_natural_content_h() -> f32 {
         TAB_FLOW => flow_panel_natural_h(&st.flow.recent, &st.flow.live.preview),
         TAB_TIMER => if st.t_run { 320.0 } else { 360.0 },
         TAB_CLIP => if st.clips.is_empty() { 180.0 } else { (84.0 + st.clips.len() as f32 * 56.0).max(180.0) },
+        TAB_SHELF if notch() => 48.0 + ((st.shelf.len().max(1) + 6) / 7) as f32 * 96.0,
         TAB_SHELF => 224.0,
         TAB_STATS => 232.0 + pc_info().discos.len() as f32 * 46.0,
         _ => PANEL_H0,
@@ -7221,6 +7230,123 @@ unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     }
 }
 
+static BORING_DAY: AtomicI32 = AtomicI32::new(0);
+static BORING_AGENDA_SCROLL: AtomicI32 = AtomicI32::new(0);
+static BORING_SEEK_PREVIEW: AtomicI32 = AtomicI32::new(-1);
+type BoringAgendaCache = Option<(i32, std::time::Instant, Vec<crate::assistente::NotchAgendaItem>)>;
+static BORING_AGENDA_CACHE: Mutex<BoringAgendaCache> = Mutex::new(None);
+
+fn boring_agenda(day: i32) -> Vec<crate::assistente::NotchAgendaItem> {
+    let mut cache = BORING_AGENDA_CACHE.lock().unwrap();
+    if let Some((cached_day, at, items)) = cache.as_ref() {
+        if *cached_day == day && at.elapsed().as_secs() < 2 { return items.clone(); }
+    }
+    let items = crate::assistente::notch_agenda(day);
+    *cache = Some((day, std::time::Instant::now(), items.clone()));
+    items
+}
+
+unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let f = fonts();
+    let day = BORING_DAY.load(Ordering::Relaxed);
+    let (year, month, _, _) = crate::assistente::notch_date(day);
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let week = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    text(dc, br, &tr(months[(month - 1).clamp(0, 11) as usize]), &f.title, rf(b.left, b.top + 4.0, b.left + 42.0, b.top + 22.0), WHITE);
+    text(dc, br, &year.to_string(), &f.sub, rf(b.left, b.top + 22.0, b.left + 42.0, b.top + 40.0), GRAY);
+    let ac = ui::accent();
+    let first = (day - 2).clamp(-7, 10);
+    for i in 0..5 {
+        let offset = first + i;
+        let (_, _, date, weekday) = crate::assistente::notch_date(offset);
+        let x = b.left + 43.0 + i as f32 * 33.0;
+        let r = rf(x, b.top, x + 31.0, b.top + 44.0);
+        if offset == day {
+            br.SetColor(&tinta(&col(ac.r, ac.g, ac.b, 0.28)));
+            dc.FillRoundedRectangle(&comum::rr(r, 8.0, 8.0), br);
+        }
+        text(dc, br, &tr(week[weekday]), &f.small_c, rf(x, b.top + 2.0, x + 31.0, b.top + 17.0), if day == offset { WHITE } else { GRAY });
+        if offset == 0 {
+            br.SetColor(&tinta(&ac));
+            dc.FillEllipse(&ell(pt(x + 15.5, b.top + 30.0), 10.0, 10.0), br);
+        }
+        text(dc, br, &date.to_string(), &f.small_c, rf(x, b.top + 20.0, x + 31.0, b.top + 40.0), if offset == day || offset == 0 { WHITE } else { GRAY });
+        add_hit(HitId::BoringCalendarDay, r, offset);
+    }
+    let items = boring_agenda(day);
+    let first = BORING_AGENDA_SCROLL.load(Ordering::Relaxed).max(0) as usize;
+    let first = first.min(items.len().saturating_sub(3));
+    let list = rf(b.left, b.top + 48.0, b.right, b.bottom);
+    add_hit(HitId::BoringCalendarList, list, 0);
+    if items.is_empty() {
+        sym(dc, br, "calendar.badge.checkmark", around((b.left + b.right) / 2.0, b.top + 75.0, 22.0, 22.0), GRAY);
+        text(dc, br, &tr("No events or reminders"), &f.small_c, rf(b.left, b.top + 88.0, b.right, b.top + 106.0), GRAY);
+    } else {
+        for (row, item) in items.iter().skip(first).take(3).enumerate() {
+            let y = b.top + 49.0 + row as f32 * 22.0;
+            br.SetColor(&tinta(&if item.reminder { ORANGE } else { ac }));
+            dc.FillRoundedRectangle(&comum::rr(rf(b.left + 2.0, y + 3.0, b.left + 5.0, y + 18.0), 1.5, 1.5), br);
+            text(dc, br, &item.title, &f.small, rf(b.left + 10.0, y, b.right - 52.0, y + 20.0), WHITE);
+            text(dc, br, &item.time, &f.small_r, rf(b.right - 54.0, y, b.right - 2.0, y + 20.0), GRAY);
+        }
+    }
+}
+
+unsafe fn draw_boring_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let f = fonts();
+    let layout = expanded_layout();
+    let viewport = rf(b.left, b.top, b.right, b.top + (b.bottom - b.top).min(layout.viewport_h).max(0.0));
+    let old_clip = *HIT_CLIP.get();
+    let hit = hit_space_rect(viewport);
+    *HIT_CLIP.get() = Some(old_clip.map(|old| clip_hit_rect(old, hit)).unwrap_or(hit));
+    dc.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let l = b.left + 12.0;
+    let r = b.right - 12.0;
+    let top = b.top + 8.0 - st.panel_scroll.clamp(0.0, layout.max_scroll);
+    let rows = (st.shelf.len().max(1) + 6) / 7;
+    let area = rf(l, top, r, top + rows as f32 * 96.0 + 8.0);
+    let style = ui::d2d().CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: D2D1_DASH_STYLE_CUSTOM, dashOffset: 0.0 }, Some(&[10.0, 10.0])).ok();
+    let ac = ui::accent();
+    br.SetColor(&tinta(&if st.drag_in { col(ac.r, ac.g, ac.b, 0.9) } else { col(1.0, 1.0, 1.0, 0.1) }));
+    dc.DrawRoundedRectangle(&comum::rr(area, 16.0, 16.0), br, 3.0, style.as_ref());
+    if st.shelf.is_empty() {
+        sym(dc, br, "tray.and.arrow.down.fill", around((l + r) / 2.0, top + 36.0, 28.0, 28.0), GRAY);
+        text(dc, br, &tr("Arraste arquivos para cá"), &f.small_c, rf(l, top + 56.0, r, top + 80.0), GRAY);
+    } else {
+        let rt: ID2D1RenderTarget = dc.cast().unwrap();
+        let width = (r - l - 16.0) / 7.0;
+        for i in 0..st.shelf.len() {
+            let x = l + 8.0 + (i % 7) as f32 * width;
+            let y = top + 8.0 + (i / 7) as f32 * 96.0;
+            let cell = rf(x + 2.0, y, x + width - 2.0, y + 84.0);
+            if cell.bottom < viewport.top || cell.top > viewport.bottom { continue; }
+            let path = st.shelf[i].clone();
+            let cx = (cell.left + cell.right) / 2.0;
+            if hover(HitId::Shelf, i as i32) {
+                br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08)));
+                dc.FillRoundedRectangle(&comum::rr(cell, 12.0, 12.0), br);
+            }
+            if let Some(bmp) = shelf_icon(&rt, &path) {
+                let dim = bmp.GetSize();
+                let k = (42.0 / dim.width.max(1.0)).min(42.0 / dim.height.max(1.0));
+                dc.DrawBitmap(&bmp, Some(&around(cx, y + 25.0, dim.width * k, dim.height * k)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            } else {
+                sym(dc, br, "doc.fill", around(cx, y + 25.0, 28.0, 36.0), GRAY);
+            }
+            text(dc, br, path.rsplit('\\').next().unwrap_or(&path), &f.small_c, rf(cell.left + 2.0, y + 47.0, cell.right - 2.0, y + 65.0), WHITE);
+            add_hit(HitId::Shelf, rf(cell.left, cell.top, cell.right, y + 65.0), i as i32);
+            for (id, icon, dx) in [(HitId::BoringShelfPreview, "eye", -13.0), (HitId::BoringShelfRemove, "xmark", 13.0)] {
+                let control = around(cx + dx, y + 74.0, 23.0, 18.0);
+                sym(dc, br, icon, around(cx + dx, y + 74.0, 11.0, 11.0), GRAY);
+                add_hit(id, control, i as i32);
+            }
+        }
+    }
+    dc.PopAxisAlignedClip();
+    *HIT_CLIP.get() = old_clip;
+}
+
 unsafe fn draw_boring_device_ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, pct: i32) {
     let rad = 12.0;
     br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.20)));
@@ -7257,7 +7383,9 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     *HIT_CLIP.get() = Some(old_clip.map(|old| clip_hit_rect(old, hit)).unwrap_or(hit));
     dc.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     let l = b.left + 12.0;
-    let r = b.right - 12.0;
+    let full_r = b.right - 12.0;
+    let calendar_left = full_r - 215.0;
+    let r = calendar_left - 15.0;
     let y = b.top + 12.0 - scroll;
     let art = rf(l + 5.0, y + 5.0, l + 95.0, y + 95.0);
     if st.m.has && st.m.playing {
@@ -7272,7 +7400,12 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     text(dc, br, &title, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(x, y + 5.0, r, y + 23.0), WHITE);
     text(dc, br, &st.m.artist, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, y + 23.0, r, y + 41.0), tint);
     let len = st.m.len.max(0.0);
-    let pos = (st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len);
+    let preview = BORING_SEEK_PREVIEW.load(Ordering::Relaxed);
+    let pos = if st.press_hit == HitId::Seek && preview >= 0 {
+        len * preview as f64 / 10000.0
+    } else {
+        (st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len)
+    };
     let ty = y + 48.0;
     let thick = if st.press_hit == HitId::Seek { 9.0 } else { 5.0 };
     let track = rf(x, ty - thick / 2.0, r, ty + thick / 2.0);
@@ -7302,9 +7435,10 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         sym(dc, br, icon, around(bx, cy, size, size), c);
         if enabled { add_hit(id, around(bx, cy, 30.0, 30.0), 0); }
     }
+    draw_boring_calendar(dc, br, rf(calendar_left, y, full_r, y + 120.0));
     let devices = central::bluetooth_batteries();
     let base_y = b.top + (BORING_OPEN_H - st.bar_pt - 6.0).max(140.0) - scroll;
-    let cell = (r - l) / 4.0;
+    let cell = (full_r - l) / 4.0;
     for (i, d) in devices.iter().enumerate() {
         let x = l + (i % 4) as f32 * cell + 18.0;
         let cy = base_y + (i / 4) as f32 * 46.0 + 17.0;
@@ -7407,6 +7541,10 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     let st = s();
     if notch() && st.tab == TAB_HOME {
         draw_boring_home(dc, br, b);
+        return;
+    }
+    if notch() && st.tab == TAB_SHELF {
+        draw_boring_shelf(dc, br, b);
         return;
     }
     if st.hub_style && st.tab == TAB_HOME {
@@ -7574,7 +7712,7 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
     if eh < 1.0 {
         layer_op(dc, eh, None, None, INF);
     }
-    draw_header_com(dc, br, b, notch() && st.tab == TAB_HOME);
+    draw_header_com(dc, br, b, notch() && matches!(st.tab, TAB_HOME | TAB_SHELF));
     if eh < 1.0 {
         dc.PopLayer();
     }
@@ -8230,6 +8368,25 @@ fn click_hit(h: Hit, p: Ponto) {
         HitId::ChatOuvir => px_ouvir(h.arg),
         HitId::TemaIlha => px_tema_escolhe(h.arg),
         HitId::Tab => set_tab(h.arg as usize),
+        HitId::BoringCalendarDay => {
+            BORING_DAY.store(h.arg.clamp(-7, 14), Ordering::Relaxed);
+            BORING_AGENDA_SCROLL.store(0, Ordering::Relaxed);
+        }
+        HitId::BoringCalendarList => {}
+        HitId::BoringShelfPreview => {
+            if let Some(path) = st.shelf.get(h.arg.max(0) as usize).cloned() {
+                close();
+                crate::quicklook::toggle(&path);
+            }
+        }
+        HitId::BoringShelfRemove => {
+            let i = h.arg.max(0) as usize;
+            if i < st.shelf.len() {
+                st.shelf.remove(i);
+                shelf_save();
+                update();
+            }
+        }
         HitId::Gear => {
             // no painel, a engrenagem abre os Ajustes da Ilha dentro dele; fora, os Ajustes do Sistema
             if ia().grande && st.mode == Mode::Open {
@@ -9202,6 +9359,28 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
         }
         WM_MOUSEWHEEL => {
+            if notch() && st.mode == Mode::Open && st.tab == TAB_HOME {
+                let mut q = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
+                let _ = comum::windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut q);
+                if let Some(hit) = hit_at(pt(q.x as f32 / sc(), q.y as f32 / sc())) {
+                    let step = ((wp.0 >> 16) as u16 as i16) as i32 / 120;
+                    if hit.id == HitId::BoringCalendarDay {
+                        let day = BORING_DAY.load(Ordering::Relaxed);
+                        BORING_DAY.store((day - step).clamp(-7, 14), Ordering::Relaxed);
+                        BORING_AGENDA_SCROLL.store(0, Ordering::Relaxed);
+                        paint();
+                        return LRESULT(0);
+                    }
+                    if hit.id == HitId::BoringCalendarList {
+                        let day = BORING_DAY.load(Ordering::Relaxed);
+                        let limit = boring_agenda(day).len().saturating_sub(3) as i32;
+                        let cur = BORING_AGENDA_SCROLL.load(Ordering::Relaxed);
+                        BORING_AGENDA_SCROLL.store((cur - step).clamp(0, limit), Ordering::Relaxed);
+                        paint();
+                        return LRESULT(0);
+                    }
+                }
+            }
             if px_roda(wp, l) {
                 return LRESULT(0);
             }
@@ -9282,6 +9461,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
                 return LRESULT(0);
             }
+            if notch() && st.mode == Mode::Open && st.tab == TAB_HOME && st.press_hit == HitId::Seek && wp.0 & 1 != 0 {
+                if let Some(hit) = st.hits.iter().find(|h| h.id == HitId::Seek).copied() {
+                    let frac = ((p.x - hit.r.left) / (hit.r.right - hit.r.left).max(1.0)).clamp(0.0, 1.0) as f64;
+                    BORING_SEEK_PREVIEW.store((frac * 10000.0).round() as i32, Ordering::Relaxed);
+                    paint();
+                }
+                return LRESULT(0);
+            }
             if st.press_hit == HitId::AppVol && wp.0 & 1 != 0 {
                 // arrastando o volume do app
                 app_vol_do_ponto(p);
@@ -9343,6 +9530,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             st.press_hit = ht.map(|x| x.id).unwrap_or(HitId::None);
             st.press_arg = ht.map(|x| x.arg).unwrap_or(-1);
             st.press_pt = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
+            if notch() && st.mode == Mode::Open && st.tab == TAB_HOME && st.press_hit == HitId::Seek {
+                if let Some(hit) = ht {
+                    let frac = ((lp(l).x - hit.r.left) / (hit.r.right - hit.r.left).max(1.0)).clamp(0.0, 1.0);
+                    BORING_SEEK_PREVIEW.store((frac * 10000.0).round() as i32, Ordering::Relaxed);
+                }
+            }
             if st.press_hit == HitId::AppVol {
                 app_vol_do_ponto(lp(l));
             }
@@ -9368,6 +9561,18 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             st.press_hit = HitId::None;
             if GetCapture() == h {
                 let _ = ReleaseCapture();
+            }
+            if notch() && st.mode == Mode::Open && st.tab == TAB_HOME && pressed == HitId::Seek {
+                let preview = BORING_SEEK_PREVIEW.swap(-1, Ordering::Relaxed);
+                if let Some(hit) = st.hits.iter().find(|h| h.id == HitId::Seek).copied() {
+                    click_hit(hit, p);
+                } else if preview >= 0 {
+                    st.m.pos = preview as f64 / 10000.0 * st.m.len;
+                    st.m.at = anim::now();
+                    media_cmd(5, st.m.pos);
+                }
+                paint();
+                return LRESULT(0);
             }
             if pressed == HitId::Roda && px_solta() {
                 start_frames();
