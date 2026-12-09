@@ -8217,7 +8217,7 @@ fn expanded_natural_content_h() -> f32 {
         TAB_HOME if notch() => {
             let devices = boring_battery_tiles().len();
             let rows = (devices + 3) / 4;
-            boring_home_base_h() + rows as f32 * 46.0 + if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery { 76.0 } else { 0.0 }
+            boring_home_base_h() + rows as f32 * 46.0 + if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery { BORING_BATTERY_CARD_H + 10.0 } else { 0.0 }
         }
         TAB_HOME => if st.m.has { PANEL_H0 } else { 300.0 },
         TAB_FLOW => flow_panel_natural_h(&st.flow.recent, &st.flow.live.preview),
@@ -8297,6 +8297,47 @@ unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
 }
 
 static BORING_BATTERY_DETAILS: AtomicBool = AtomicBool::new(false);
+const BORING_BATTERY_CARD_H: f32 = 96.0;
+
+#[derive(Clone, Copy, Default)]
+struct BoringPowerReport {
+    rate: Option<i32>,
+    full: Option<i32>,
+    design: Option<i32>,
+    remaining: Option<i32>,
+}
+static BORING_POWER_REPORT: Mutex<Option<(std::time::Instant, BoringPowerReport)>> = Mutex::new(None);
+static BORING_POWER_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn refresh_boring_power() {
+    if BORING_POWER_REPORT.lock().unwrap().as_ref().is_some_and(|(at, _)| at.elapsed().as_secs() < 15) {
+        return;
+    }
+    if BORING_POWER_BUSY.swap(true, Ordering::AcqRel) { return; }
+    std::thread::spawn(|| {
+        use comum::windows::Devices::Power::Battery;
+        use comum::windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+        let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
+        let report = if initialized {
+            Battery::AggregateBattery().and_then(|b| b.GetReport()).ok().map(|r| BoringPowerReport {
+                rate: r.ChargeRateInMilliwatts().and_then(|v| v.Value()).ok(),
+                full: r.FullChargeCapacityInMilliwattHours().and_then(|v| v.Value()).ok().filter(|v| *v > 0),
+                design: r.DesignCapacityInMilliwattHours().and_then(|v| v.Value()).ok().filter(|v| *v > 0),
+                remaining: r.RemainingCapacityInMilliwattHours().and_then(|v| v.Value()).ok().filter(|v| *v >= 0),
+            }).unwrap_or_default()
+        } else { BoringPowerReport::default() };
+        if initialized { unsafe { RoUninitialize(); } }
+        *BORING_POWER_REPORT.lock().unwrap() = Some((std::time::Instant::now(), report));
+        BORING_POWER_BUSY.store(false, Ordering::Release);
+    });
+}
+
+fn boring_power_report() -> BoringPowerReport {
+    BORING_POWER_REPORT.lock().unwrap().as_ref()
+        .filter(|(at, _)| at.elapsed().as_secs() < 45)
+        .map(|(_, r)| *r).unwrap_or_default()
+}
+
 static BORING_DAY: AtomicI32 = AtomicI32::new(0);
 static BORING_AGENDA_SCROLL: AtomicI32 = AtomicI32::new(0);
 static BORING_SEEK_PREVIEW: AtomicI32 = AtomicI32::new(-1);
@@ -8685,7 +8726,7 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let devices = boring_battery_tiles();
     let mut base_y = b.top + boring_home_base_h() - scroll;
     if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery {
-        let card = rf(l, base_y, full_r, base_y + 66.0);
+        let card = rf(l, base_y, full_r, base_y + BORING_BATTERY_CARD_H);
         hub_card(dc, br, card, false);
         let mut ps = SYSTEM_POWER_STATUS::default();
         if GetSystemPowerStatus(&mut ps).is_ok() && ps.BatteryFlag & 128 == 0 && ps.BatteryLifePercent <= 100 {
@@ -8698,14 +8739,34 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
                 let minutes = ps.BatteryLifeTime / 60;
                 description.push_str(&format!(" · {}h {:02}m", minutes / 60, minutes % 60));
             }
+            let report = if st.foto.is_none() { boring_power_report() } else { BoringPowerReport::default() };
+            let mut telemetry = Vec::new();
+            if let Some(rate) = report.rate {
+                telemetry.push(format!("{:+.1} W", rate as f64 / 1000.0));
+            }
+            if let (Some(full), Some(design)) = (report.full, report.design) {
+                telemetry.push(format!("{}: {:.0}%", tr("Battery health"), full as f64 * 100.0 / design as f64));
+            }
+            if charging {
+                if let (Some(full), Some(remaining), Some(rate)) = (report.full, report.remaining, report.rate) {
+                    if rate > 0 && full > remaining {
+                        let minutes = (60.0 * (full - remaining) as f64 / rate as f64).round() as i64;
+                        if (1..=1440).contains(&minutes) {
+                            telemetry.push(format!("~{}h {:02}m {}", minutes / 60, minutes % 60, tr("until full")));
+                        }
+                    }
+                }
+            }
+            let telemetry = if telemetry.is_empty() { tr("Battery details unavailable") } else { telemetry.join(" · ") };
+            text(dc, br, &telemetry, &f.small, rf(l + 12.0, base_y + 44.0, full_r - 12.0, base_y + 64.0), GRAY);
             text(dc, br, &tr("Bateria"), &fonte_painel(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l + 12.0, base_y + 6.0, full_r - 85.0, base_y + 24.0), WHITE);
             text(dc, br, &format!("{}%", ps.BatteryLifePercent), &f.small_r, rf(full_r - 80.0, base_y + 6.0, full_r - 12.0, base_y + 24.0), WHITE);
             text(dc, br, &description, &f.small, rf(l + 12.0, base_y + 25.0, full_r - 12.0, base_y + 43.0), GRAY);
         }
-        let settings = rf(l + 12.0, base_y + 44.0, full_r - 12.0, base_y + 62.0);
+        let settings = rf(l + 12.0, base_y + 68.0, full_r - 12.0, base_y + 90.0);
         text(dc, br, &tr("Battery settings"), &f.small, settings, WHITE);
         add_hit(HitId::BoringBatterySettings, settings, 0);
-        base_y += 76.0;
+        base_y += BORING_BATTERY_CARD_H + 10.0;
     }
     let cell = (full_r - l) / 4.0;
     for (i, d) in devices.iter().enumerate() {
@@ -9958,7 +10019,7 @@ fn click_hit(h: Hit, p: Ponto) {
             }
         }
         HitId::BoringBatteryDetails => {
-            BORING_BATTERY_DETAILS.fetch_xor(true, Ordering::Relaxed);
+            if !BORING_BATTERY_DETAILS.fetch_xor(true, Ordering::Relaxed) && st.foto.is_none() { refresh_boring_power(); }
             update();
         }
         HitId::BoringBatterySettings => {
@@ -10695,6 +10756,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 TM_BORING_STATUS => {
                     if notch() && st.mode == Mode::Open {
                         central::refresh_bluetooth_batteries();
+                        if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery { refresh_boring_power(); }
                         update();
                     }
                     if matches!(st.mode, Mode::Open | Mode::Idle) && !st.running {
