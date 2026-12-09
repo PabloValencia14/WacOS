@@ -1868,14 +1868,14 @@ fn size_of(m: Mode) -> Size {
         return panel;
     }
     if m == Mode::FlowLive {
-        let has_prev = !st.flow.live.preview.trim().is_empty();
-        let body_h = if has_prev { 86.0 } else { 52.0 };
+        let extra_w = if notch() && !liquid::leopard() { 24.0 } else { 0.0 };
+        let (width, body_h) = flow_live_size(&st.flow.live.preview, extra_w);
         return if !notch() {
-            sz(344.0, body_h, 24.0, 24.0)
+            sz(width, body_h, 24.0, 24.0)
         } else if liquid::leopard() {
-            sz(344.0, st.bar_pt + body_h, 0.0, 10.0)
+            sz(width, st.bar_pt + body_h, 0.0, 10.0)
         } else {
-            sz(344.0 + 24.0, st.bar_pt + body_h, 12.0, 22.0)
+            sz(width, st.bar_pt + body_h, 12.0, 22.0)
         };
     }
     if m == Mode::Ia {
@@ -3921,16 +3921,16 @@ unsafe fn draw_flow_live(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: 
     }
 
     let prev = live.preview.trim();
-    if !prev.is_empty() && b.bottom - (top + 48.0) >= 18.0 {
-        let shown = if prev.chars().count() > 110 {
-            let tail: String = prev.chars().rev().take(107).collect::<String>().chars().rev().collect();
-            format!("...{tail}")
-        } else {
-            prev.to_string()
-        };
-        let tf = fonte_painel(11.5, DWRITE_FONT_WEIGHT_NORMAL);
-        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-        text(dc, br, &shown, &tf, rf(l, top + 46.0, r, b.bottom - 8.0), ink);
+    let preview_h = b.bottom - 8.0 - (top + 46.0);
+    if !prev.is_empty() && preview_h >= 16.0 {
+        let tf = flow_live_text_format();
+        let shown = flow_live_visible_text(prev, &tf, (r - l).max(1.0), preview_h);
+        if !shown.is_empty() {
+            let rect = rf(l, top + 46.0, r, b.bottom - 8.0);
+            dc.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            text(dc, br, &shown, &tf, rect, ink);
+            dc.PopAxisAlignedClip();
+        }
     }
 }
 
@@ -7007,6 +7007,62 @@ fn hub_layout() -> ExpandedLayout {
         (content_h - viewport_h).max(0.0)
     };
     ExpandedLayout { viewport_h, max_scroll }
+}
+
+// Keep live text measurement and painting in the same font and DIP coordinate space.
+fn flow_live_text_format() -> IDWriteTextFormat {
+    let tf = fonte_painel(11.5, DWRITE_FONT_WEIGHT_NORMAL);
+    unsafe {
+        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    }
+    tf
+}
+
+fn flow_live_size(preview: &str, extra_w: f32) -> (f32, f32) {
+    let preview = preview.trim();
+    let min_w = 344.0 + extra_w;
+    let max_w = (420.0 + extra_w).min(WMAX0 - 20.0);
+    if preview.is_empty() {
+        return (min_w, 52.0);
+    }
+    let tf = flow_live_text_format();
+    let measured_w = unsafe {
+        ui::dw().CreateTextLayout(&w(preview), &tf, (max_w - 32.0).max(1.0), 16384.0)
+            .ok().and_then(|layout| {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                layout.GetMetrics(&mut metrics).ok().map(|_| metrics.width.ceil())
+            }).unwrap_or(min_w - 32.0)
+    };
+    let width = (measured_w + 32.0).clamp(min_w, max_w);
+    let text_h = flow_wrapped_text_h(preview, &tf, width - 32.0);
+    // Leave room for the header, bottom padding and the existing spring overshoot.
+    let max_body = (HMAX0 - top_off() - if notch() { s().bar_pt } else { 0.0 } - 16.0).max(70.0);
+    (width, (54.0 + text_h).clamp(70.0, max_body))
+}
+
+fn flow_live_visible_text(preview: &str, tf: &IDWriteTextFormat, width: f32, height: f32) -> String {
+    if flow_wrapped_text_h(preview, tf, width) <= height {
+        return preview.to_owned();
+    }
+    // A long dictation can outgrow the viewport. Keep its newest text visible;
+    // only shorten the rendered copy, never the Flow snapshot or history.
+    let mut offsets: Vec<usize> = preview.char_indices().map(|(i, _)| i).collect();
+    offsets.push(preview.len());
+    let mut lo = 0;
+    let mut hi = offsets.len() - 1;
+    let mut best = String::new();
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = format!("…{}", preview[offsets[mid]..].trim_start());
+        if flow_wrapped_text_h(&candidate, tf, width) <= height {
+            best = candidate;
+            if mid == 0 { break; }
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    best
 }
 
 fn flow_wrapped_text_h(text: &str, format: &IDWriteTextFormat, width: f32) -> f32 {
