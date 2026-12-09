@@ -4,7 +4,7 @@ name: Notch release and screenshots
 
 on:
   push:
-    branches: [feature/google-calendar]
+    branches: [feature/google-calendar, main]
   workflow_dispatch:
 
 permissions:
