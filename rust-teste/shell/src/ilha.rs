@@ -421,6 +421,7 @@ enum HitId {
     BoringCalendarList,
     BoringReminderComplete,
     BoringCalendarOpen,
+    BoringMeetingJoin,
     BoringShelfPreview,
     BoringShelfRemove,
     BoringShelfShare,
@@ -3340,7 +3341,7 @@ fn add_hit(id: HitId, r: RectF, arg: i32) {
 }
 fn hover(id: HitId, arg: i32) -> bool {
     let st = s();
-    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo | HitId::T3Thread | HitId::T3PromptOpt | HitId::T3PromptApprove | HitId::BoringCalendarDay | HitId::BoringShelfPreview | HitId::BoringShelfRemove | HitId::BoringMediaSkip))
+    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo | HitId::T3Thread | HitId::T3PromptOpt | HitId::T3PromptApprove | HitId::BoringCalendarDay | HitId::BoringMeetingJoin | HitId::BoringShelfPreview | HitId::BoringShelfRemove | HitId::BoringMediaSkip))
 }
 fn layer_op(dc: &ID2D1DeviceContext, op: f32, mask: Option<ID2D1Geometry>, opb: Option<ID2D1Brush>, bounds: RectF) {
     let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, geometricMask: std::mem::ManuallyDrop::new(mask), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: op, opacityBrush: std::mem::ManuallyDrop::new(opb), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
@@ -8303,18 +8304,19 @@ static BORING_SCROLL_GESTURE: Mutex<(u64, i32)> = Mutex::new((0, 0));
 fn boring_gestures() -> bool { shell::setting("ilha_gestos", "1") != "0" }
 fn boring_close_gesture() -> bool { shell::setting("ilha_gestos_fechar", "1") != "0" }
 fn boring_gesture_threshold() -> f32 { shell::setting("ilha_gestos_sensibilidade", "48").parse::<f32>().unwrap_or(48.0).clamp(16.0, 100.0) }
-type BoringAgendaCache = Option<(i32, std::time::Instant, Vec<crate::assistente::NotchAgendaItem>)>;
+type BoringAgendaCache = Option<(i32, std::time::Instant, Vec<crate::assistente::NotchAgendaItem>, HashMap<i32, String>)>;
 static BORING_AGENDA_CACHE: Mutex<BoringAgendaCache> = Mutex::new(None);
 
 fn boring_agenda(day: i32) -> Vec<crate::assistente::NotchAgendaItem> {
     let mut cache = BORING_AGENDA_CACHE.lock().unwrap();
-    if let Some((cached_day, at, items)) = cache.as_ref() {
+    if let Some((cached_day, at, items, _)) = cache.as_ref() {
         if *cached_day == day && at.elapsed().as_secs() < 2 { return items.clone(); }
     }
     let items = if crate::shell::foto() && crate::foto::exemplo() {
         vec![crate::assistente::NotchAgendaItem { title: "Example meeting".into(), time: "10:00–11:00".into(), reminder: false, id: 0, due: 0 }, crate::assistente::NotchAgendaItem { title: "Example reminder".into(), time: "12:30".into(), reminder: true, id: 0, due: 0 }]
     } else { crate::assistente::notch_agenda(day) };
-    *cache = Some((day, std::time::Instant::now(), items.clone()));
+    let links = crate::assistente::notch_meeting_links();
+    *cache = Some((day, std::time::Instant::now(), items.clone(), links));
     items
 }
 
@@ -8346,6 +8348,7 @@ unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrus
         add_hit(HitId::BoringCalendarDay, r, offset);
     }
     let items = boring_agenda(day);
+    let links = BORING_AGENDA_CACHE.lock().unwrap().as_ref().map(|(_, _, _, links)| links.clone()).unwrap_or_default();
     let first = BORING_AGENDA_SCROLL.load(Ordering::Relaxed).max(0) as usize;
     let first = first.min(items.len().saturating_sub(3));
     let list = rf(b.left, b.top + 48.0, b.right, b.bottom);
@@ -8368,8 +8371,17 @@ unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrus
                 add_hit(HitId::BoringCalendarOpen, row, item.id);
             }
             let time_width = if item.reminder { 40.0 } else { 77.0 };
-            text(dc, br, &item.title, &f.small, rf(name_x, y, b.right - time_width - 4.0, y + 20.0), WHITE);
-            text(dc, br, &item.time, &f.small_r, rf(b.right - time_width, y, b.right - 2.0, y + 20.0), GRAY);
+            let join = !item.reminder && links.contains_key(&item.id);
+            let right = b.right - if join { 32.0 } else { 0.0 };
+            text(dc, br, &item.title, &f.small, rf(name_x, y, right - time_width - 4.0, y + 20.0), WHITE);
+            text(dc, br, &item.time, &f.small_r, rf(right - time_width, y, right - 2.0, y + 20.0), GRAY);
+            if join {
+                let button = rf(right + 1.0, y + 2.0, b.right - 1.0, y + 20.0);
+                br.SetColor(&tinta(&col(ac.r, ac.g, ac.b, if hover(HitId::BoringMeetingJoin, item.id) { 0.55 } else { 0.25 })));
+                dc.FillRoundedRectangle(&comum::rr(button, 6.0, 6.0), br);
+                text(dc, br, &tr("Join"), &f.small_c, button, WHITE);
+                add_hit(HitId::BoringMeetingJoin, button, item.id);
+            }
         }
     }
 }
@@ -8642,10 +8654,11 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     }
     let utility_y = y + 116.0;
     for (id, icon, offset, enabled, arg) in [
-        (HitId::BoringMediaSkip, "gobackward.15", -1.5, len > 0.0 && st.m.has, -15),
-        (HitId::Shuf, "captions.bubble.fill", -0.5, st.m.has, 0),
-        (HitId::BoringMediaVolume, "speaker.wave.2.fill", 0.5, true, 0),
-        (HitId::BoringMediaSkip, "goforward.15", 1.5, len > 0.0 && st.m.has, 15),
+        (HitId::BoringMediaSkip, "gobackward.15", -2.0, len > 0.0 && st.m.has, -15),
+        (HitId::Shuf, "captions.bubble.fill", -1.0, st.m.has, 0),
+        (HitId::BoringMediaVolume, "speaker.wave.2.fill", 0.0, true, 0),
+        (HitId::Out, "airplay.audio", 1.0, true, 0),
+        (HitId::BoringMediaSkip, "goforward.15", 2.0, len > 0.0 && st.m.has, 15),
     ] {
         let bx = cx + offset * gap;
         let c = if !enabled { GRAY2 } else if id == HitId::Shuf && st.letra_on { tint } else if hover(id, arg) { WHITE } else { GRAY };
@@ -9897,10 +9910,18 @@ fn click_hit(h: Hit, p: Ponto) {
         HitId::BoringCalendarList => {}
         HitId::BoringReminderComplete => {
             if st.foto.is_none() {
-                let item = BORING_AGENDA_CACHE.lock().unwrap().as_ref().and_then(|(_, _, items)| items.iter().find(|i| i.reminder && i.id == h.arg).cloned());
+                let item = BORING_AGENDA_CACHE.lock().unwrap().as_ref().and_then(|(_, _, items, _)| items.iter().find(|i| i.reminder && i.id == h.arg).cloned());
                 if let Some(item) = item {
                     shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), comum::nomes::EXE_REMINDERS), &format!("--notch-complete {} --notch-due {}", item.id, item.due), "", SW_HIDE);
                     *BORING_AGENDA_CACHE.lock().unwrap() = None;
+                }
+            }
+        }
+        HitId::BoringMeetingJoin => {
+            if st.foto.is_none() {
+                if let Some(url) = crate::assistente::notch_meeting_links().remove(&h.arg) {
+                    close();
+                    shell::abrir(Some("open"), &url, "", "", SW_SHOWNORMAL);
                 }
             }
         }
@@ -11109,7 +11130,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         paint();
                         return LRESULT(0);
                     }
-                    if matches!(hit.id, HitId::BoringCalendarList | HitId::BoringReminderComplete | HitId::BoringCalendarOpen) {
+                    if matches!(hit.id, HitId::BoringCalendarList | HitId::BoringReminderComplete | HitId::BoringCalendarOpen | HitId::BoringMeetingJoin) {
                         let day = BORING_DAY.load(Ordering::Relaxed);
                         let limit = boring_agenda(day).len().saturating_sub(3) as i32;
                         let cur = BORING_AGENDA_SCROLL.load(Ordering::Relaxed);
