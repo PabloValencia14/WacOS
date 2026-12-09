@@ -574,6 +574,10 @@ pub fn ilha_dinamica() -> Page {
             2 => "notificacao",
             _ => "notch",
         })));
+        if setting("ilha_estilo", "notch") == "notch" {
+            ilha.push(toggle("Mostrar clima no notch", is1("ilha_idle_weather", "1"), flag_set_rb("ilha_idle_weather"), ""));
+            ilha.push(toggle("Mostrar bateria do computador no notch", is1("ilha_idle_pc_battery", "1"), flag_set_rb("ilha_idle_pc_battery"), ""));
+        } else {
         // o tamanho da ilha aberta (normal, médio com painel compacto, grande ou Hub)
         ilha.push(popup("Tamanho ao abrir", &["Normal", "Médio (painel compacto)", "Grande (painel com barra lateral)", "Hub (Bento)"], || match setting("ilha_tamanho", "normal").as_str() {
             "medio" => 1,
@@ -592,6 +596,7 @@ pub fn ilha_dinamica() -> Page {
             set_setting("ilha_painel_estilo", match i { 1 => "flow", 2 => "assistente", 3 => "hub", _ => "limpo" })
         }));
         ilha.push(toggle("Abrir ao passar o ponteiro", is1("ilha_passar", "1"), flag_set_rb("ilha_passar"), ""));
+        }
         // Discord (Grizzly, 04/12/2026): a ilha ficava escondida atrás da barra do monitor; desce a ilha (0 = no topo)
         ilha.push(slider("Distância do topo", 0.0, 120.0, || num("ilha_desvio_y", "0"), |v| set_setting("ilha_desvio_y", &format!("{}", v.round() as i32)), "No topo", "Mais abaixo"));
         // Discord (3mk, 05/12/2026): o tamanho da ilha (100 % = o de sempre), um fio claro em volta e em qual monitor
@@ -605,7 +610,9 @@ pub fn ilha_dinamica() -> Page {
             ilha.push(toggle("Mostrar com a barra de menus oculta", is1("ilha_no_topo", "0"), flag_set_rb("ilha_no_topo"), "Com a barra de menus oculta (em Central de Controle), leve o ponteiro ao topo da tela: a ilha aparece junto com a barra, e some quando ela some."));
         }
         // issue #468: o fundo de vidro (já existia no WacOS em C++)
-        ilha.push(toggle("Fundo de vidro", is1("ilha_vidro", "0"), flag_set_rb("ilha_vidro"), "O fundo da ilha fica translúcido, com o desfoque do que está atrás, em vez de preto."));
+        if setting("ilha_estilo", "notch") != "notch" {
+            ilha.push(toggle("Fundo de vidro", is1("ilha_vidro", "0"), flag_set_rb("ilha_vidro"), "O fundo da ilha fica translúcido, com o desfoque do que está atrás, em vez de preto."));
+        }
         ilha.push(toggle("Mostrar notificações na ilha", is1("ilha_notificacoes", "1"), flag_set_rb("ilha_notificacoes"), ""));
         ilha.push(toggle("Sons da Ilha", is1("ilha_sons", "1"), flag_set_rb("ilha_sons"), "Um tique ao girar as rodas do timer, um som quando o assistente responde e nas notificações da ilha."));
         ilha.push(toggle("Mostrar o volume na ilha", is1("ilha_volume", "1"), flag_set_rb("ilha_volume"), ""));
