@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
 Update only the three experimental notch executables in an existing WacOS installation.
-Run from a checkout of fix/flow-live-fancyzones-workarea. No changes to Explorer or registry.
+Run from a checkout of fix/flow-live-fancyzones-workarea or feature/boring-notch-completion. No changes to Explorer or registry.
 By default compile first. -Artifacts accepts a directory containing extracted CI binaries.
 -Restore accepts the backup directory printed by a previous run.
 #>
@@ -27,7 +27,7 @@ if ($Restore) {
     $source = (Resolve-Path -LiteralPath $Artifacts).Path
 } else {
     $branch = (git -C $root branch --show-current).Trim()
-    if ($LASTEXITCODE -ne 0 -or $branch -ne 'fix/flow-live-fancyzones-workarea') {
+    if ($LASTEXITCODE -ne 0 -or $branch -notin @('fix/flow-live-fancyzones-workarea', 'feature/boring-notch-completion')) {
         throw "Unexpected source branch: $branch"
     }
     # Do not silently discard or overwrite local source modifications.
