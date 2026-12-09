@@ -1350,8 +1350,11 @@ pub fn apply_work_area() {
         }
         log!("área de trabalho estava {},{}-{},{}; agora {},{}-{},{}", cur.left, cur.top, cur.right, cur.bottom, want.left, want.top, want.right, want.bottom);
         // sem SPIF_SENDCHANGE: o aviso geral fazia o Explorador recalcular e desfazer
-        let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut want as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-        *(l.0 as *mut bool) = true;
+        if SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut want as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok() {
+            *(l.0 as *mut bool) = true;
+        } else {
+            log!("área de trabalho: SPI_SETWORKAREA falhou");
+        }
         TRUE
     }
     unsafe {
@@ -1359,6 +1362,17 @@ pub fn apply_work_area() {
     }
     if !changed {
         return;
+    }
+    // FancyZones caches work areas and invalidates them on WM_SETTINGCHANGE / SPI_SETWORKAREA.
+    // Its SuperFancyZones tool window is hidden, so the visible/maximized window pass below
+    // never reaches it. Notify it once, after all monitors have been updated, without broadcasting
+    // to Explorer (which would recalculate and undo our reservations).
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("SuperFancyZones"), None) {
+            if PostMessageW(h, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0)).is_err() {
+                log!("área de trabalho: aviso ao FancyZones falhou");
+            }
+        }
     }
     // avisa só as janelas dos apps: o DefWindowProc reencaixa as maximizadas na área nova
     unsafe extern "system" fn cb2(h: HWND, _: LPARAM) -> BOOL {
