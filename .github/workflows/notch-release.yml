@@ -28,6 +28,9 @@ jobs:
       - name: Test meeting URL validation
         shell: pwsh
         run: cargo test --manifest-path rust-teste/Cargo.toml -p wacos-shell notch_meeting_tests
+      - name: Test realme battery protocol
+        shell: pwsh
+        run: cargo test --locked --manifest-path rust-teste/Cargo.toml -p wacos-shell realme_battery::tests
       - name: Build experimental executables (MSVC)
         shell: pwsh
         run: |
