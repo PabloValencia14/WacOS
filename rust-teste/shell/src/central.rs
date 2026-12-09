@@ -2189,8 +2189,14 @@ fn load_detail_agora(kind: Det) {
             read_windows_bt_batteries(&mut r);
             if !shell::foto() {
                 for device in r.iter_mut().filter(|d| d.connected) {
-                    if let Some(parts) = crate::realme_battery::read(&device.name, device.address) {
-                        device.parts = parts;
+                    if crate::realme_battery::supported(&device.name) {
+                        if let Some(parts) = crate::realme_battery::read(&device.name, device.address) {
+                            device.parts = parts;
+                            if device.parts.is_empty() { device.battery = -1; }
+                        } else {
+                            // A stale generic GATT component does not prove that the bud is connected.
+                            device.parts.clear();
+                        }
                     }
                 }
             }
