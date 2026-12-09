@@ -615,6 +615,64 @@ pub fn notch_date(offset: i32) -> (i64, i64, i64, usize) {
     let (year, month, day) = data_de(days);
     (year, month, day, (days + 4).rem_euclid(7) as usize)
 }
+/// Only explicit HTTPS meeting URLs from supported providers; never invoke arbitrary URI schemes.
+fn meeting_url(text: &str) -> Option<String> {
+    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | '[' | '{')) {
+        let url = token.trim_end_matches(|c: char| matches!(c, ')' | ']' | '}' | ',' | '.' | ';' | '!'));
+        let Some(rest) = url.strip_prefix("https://") else { continue };
+        if rest.contains('\\') || rest.chars().any(|c| c.is_control()) { continue; }
+        let Some((host, path)) = rest.split_once('/') else { continue };
+        if path.is_empty() || host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') { continue; }
+        let host = host.to_ascii_lowercase();
+        let allowed = matches!(host.as_str(), "meet.google.com" | "teams.microsoft.com" | "teams.live.com" | "zoom.us" | "zoomgov.com")
+            || host.ends_with(".zoom.us") || host.ends_with(".zoomgov.com");
+        if allowed { return Some(url.to_string()); }
+    }
+    None
+}
+
+/// Read meeting links from local calendar event titles or notes. No network request.
+pub fn notch_meeting_links() -> std::collections::HashMap<i32, String> {
+    if crate::shell::foto() { return Default::default(); }
+    le_tsv("calendario.txt").into_iter().filter_map(|c| {
+        if c.len() < 6 || c[0] != "E" { return None; }
+        let id = c[1].parse::<i32>().ok()?;
+        let url = c.get(7).and_then(|notes| meeting_url(notes)).or_else(|| meeting_url(&c[5]))?;
+        Some((id, url))
+    }).collect()
+}
+
+#[cfg(test)]
+mod notch_meeting_tests {
+    use super::meeting_url;
+
+    #[test]
+    fn supported_meetings() {
+        for url in [
+            "https://meet.google.com/abc-defg-hij",
+            "https://teams.microsoft.com/l/meetup-join/19%3ameeting",
+            "https://us02web.zoom.us/j/123?pwd=abc",
+        ] {
+            assert_eq!(meeting_url(&format!("Join ({url})")).as_deref(), Some(url));
+        }
+    }
+
+    #[test]
+    fn rejects_spoofed_hosts_and_schemes() {
+        for url in [
+            "http://meet.google.com/abc",
+            "https://meet.google.com.evil.example/abc",
+            "https://meet.google.com@evil.example/abc",
+            "https://evil.example/meet.google.com/abc",
+            "https://notzoom.us/j/123",
+            "https://meet.google.com\\@evil.example/abc",
+            "file:///C:/Windows",
+        ] {
+            assert_eq!(meeting_url(url), None, "{url}");
+        }
+    }
+}
+
 pub fn notch_agenda(offset: i32) -> Vec<NotchAgendaItem> {
     let de = meia_noite(offset as i64);
     let ate = meia_noite(offset as i64 + 1);
