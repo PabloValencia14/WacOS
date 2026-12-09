@@ -8213,7 +8213,7 @@ fn expanded_natural_content_h() -> f32 {
     }
     match st.tab {
         TAB_HOME if notch() => {
-            let devices = central::bluetooth_batteries().len();
+            let devices = boring_battery_tiles().len();
             let rows = (devices + 3) / 4;
             boring_home_base_h() + rows as f32 * 46.0 + if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery { 76.0 } else { 0.0 }
         }
@@ -8311,7 +8311,9 @@ fn boring_agenda(day: i32) -> Vec<crate::assistente::NotchAgendaItem> {
     if let Some((cached_day, at, items)) = cache.as_ref() {
         if *cached_day == day && at.elapsed().as_secs() < 2 { return items.clone(); }
     }
-    let items = crate::assistente::notch_agenda(day);
+    let items = if crate::shell::foto() && crate::foto::exemplo() {
+        vec![crate::assistente::NotchAgendaItem { title: "Example meeting".into(), time: "10:00–11:00".into(), reminder: false, id: 0, due: 0 }, crate::assistente::NotchAgendaItem { title: "Example reminder".into(), time: "12:30".into(), reminder: true, id: 0, due: 0 }]
+    } else { crate::assistente::notch_agenda(day) };
     *cache = Some((day, std::time::Instant::now(), items.clone()));
     items
 }
@@ -8478,6 +8480,48 @@ unsafe fn draw_boring_mirror(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     dc.PopLayer();
 }
 
+struct BoringBatteryTile {
+    name: String,
+    part: String,
+    level: i32,
+    icon: Option<&'static str>,
+}
+fn boring_battery_tiles() -> Vec<BoringBatteryTile> {
+    if crate::shell::foto() {
+        return if crate::foto::exemplo() {
+            vec![
+                BoringBatteryTile { name: "Example earbuds".into(), part: tr("Left"), level: 78, icon: Some("earbuds") },
+                BoringBatteryTile { name: "Example earbuds".into(), part: tr("Right"), level: 56, icon: Some("earbuds") },
+                BoringBatteryTile { name: "Example earbuds".into(), part: tr("Case"), level: 92, icon: Some("battery.100percent") },
+                BoringBatteryTile { name: "Example mouse".into(), part: String::new(), level: 17, icon: Some("computermouse.fill") },
+            ]
+        } else { Vec::new() };
+    }
+    let mut tiles = Vec::new();
+    for device in central::bluetooth_batteries() {
+        if device.parts.is_empty() {
+            if (0..=100).contains(&device.battery) {
+                tiles.push(BoringBatteryTile { name: device.name, part: String::new(), level: device.battery, icon: Some("battery.50percent") });
+            }
+            continue;
+        }
+        for (i, part) in device.parts.iter().enumerate() {
+            let lower = part.label.to_lowercase();
+            // The component identity must come from the characteristic description,
+            // never from the characteristic order or the model name.
+            let (label, icon) = match lower.as_str() {
+                "left" | "left earbud" | "left headphone" => (tr("Left"), Some("earbuds")),
+                "right" | "right earbud" | "right headphone" => (tr("Right"), Some("earbuds")),
+                "case" | "charging case" => (tr("Case"), Some("battery.100percent")),
+                "" => (format!("{} {}", tr("Bateria"), i + 1), Some("battery.50percent")),
+                _ => (part.label.clone(), Some("battery.50percent")),
+            };
+            tiles.push(BoringBatteryTile { name: device.name.clone(), part: label, level: part.level, icon });
+        }
+    }
+    tiles
+}
+
 unsafe fn draw_boring_device_ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, pct: i32) {
     let rad = 12.0;
     br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.20)));
@@ -8613,7 +8657,7 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     }
     draw_boring_calendar(dc, br, rf(calendar_left, y, calendar_right, y + 120.0));
     if mirror { draw_boring_mirror(dc, br, rf(calendar_right + 15.0, y, full_r, y + 120.0)); }
-    let devices = central::bluetooth_batteries();
+    let devices = boring_battery_tiles();
     let mut base_y = b.top + boring_home_base_h() - scroll;
     if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery {
         let card = rf(l, base_y, full_r, base_y + 66.0);
@@ -8643,9 +8687,13 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         let x = l + (i % 4) as f32 * cell + 18.0;
         let cy = base_y + (i / 4) as f32 * 46.0 + 17.0;
         if cy + 14.0 < viewport.top || cy - 14.0 > viewport.bottom { continue; }
-        draw_boring_device_ring(dc, br, pt(x, cy), d.battery);
+        draw_boring_device_ring(dc, br, pt(x, cy), d.level);
+        if let Some(icon) = d.icon {
+            sym(dc, br, icon, around(x, cy, 12.0, 12.0), WHITE);
+        }
         text(dc, br, &d.name, &f.small, rf(x + 19.0, cy - 13.0, x + cell - 22.0, cy + 1.0), WHITE);
-        text(dc, br, &format!("{}%", d.battery), &f.small, rf(x + 19.0, cy + 1.0, x + cell - 22.0, cy + 15.0), GRAY);
+        let value = if d.part.is_empty() { format!("{}%", d.level) } else { format!("{} · {}%", d.part, d.level) };
+        text(dc, br, &value, &f.small, rf(x + 19.0, cy + 1.0, x + cell - 22.0, cy + 15.0), GRAY);
     }
     dc.PopAxisAlignedClip();
     *HIT_CLIP.get() = old_clip;
@@ -8874,7 +8922,7 @@ unsafe fn draw_boring_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     st.panel_scroll = scroll;
     let content_bottom = if st.tab == TAB_CLIP { viewport.bottom } else { viewport.bottom + layout.max_scroll };
     let ca = rf(b.left + 12.0, top, b.right - 12.0, (content_bottom - 10.0).max(top + 1.0));
-    let opacity = if anim::reduce_motion() { 1.0 } else { ((anim::now() - st.tab_at).min(t) / 160.0).clamp(0.0, 1.0) as f32 };
+    let opacity = if anim::reduce_motion() || st.foto.is_some() { 1.0 } else { ((anim::now() - st.tab_at).min(t) / 160.0).clamp(0.0, 1.0) as f32 };
     if opacity < 1.0 { layer_op(dc, opacity, None, None, INF); }
     escalado(dc, 1.0, 0.0, -scroll, || match st.tab {
         TAB_TIMER => px_timer(dc, br, ca),
@@ -12079,9 +12127,56 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
         _ => Style::Notch,
     };
     st.bar_pt = menubar::bar_pt();
-    let musica = || Media { has: true, playing: true, can_shuffle: true, title: tr("Música de exemplo"), artist: tr("Artista"), tint: col(1.0, 0.55, 0.45, 1.0), pos: 74.0, len: 213.0, ..Default::default() };
+    if notch() {
+        ia().grande = true;
+        ia().panel_z = PANEL_Z_MEDIO;
+        st.hub_style = false;
+    }
+    if crate::foto::exemplo() {
+        st.has_battery = true;
+        st.bat_pct = 82;
+    }
+    let musica = || Media { has: true, playing: true, can_shuffle: true, can_repeat: true, title: tr("Música de exemplo"), artist: tr("Artista"), tint: col(1.0, 0.55, 0.45, 1.0), pos: 74.0, len: 213.0, at: anim::now(), ..Default::default() };
     match modo {
         "musica" => st.m = musica(),
+        "boring-shelf" => {
+            st.open_on = true;
+            st.tab = TAB_SHELF;
+        }
+        "boring-flow" | "boring-recording" => {
+            st.flow.available = true;
+            st.flow.running = true;
+            st.flow.total_dictations = 2;
+            st.flow.recent = vec![
+                flow::DictationItem { id: 1, text: "Example dictation with a longer sentence to verify wrapping in the notch.".into(), app_name: "Example editor".into(), duration_secs: 15, word_count: 12 },
+                flow::DictationItem { id: 2, text: "Second example dictation.".into(), app_name: "Example editor".into(), duration_secs: 4, word_count: 3 },
+            ];
+            if modo == "boring-recording" {
+                st.flow.recording = true;
+                st.flow.live = flow::LiveBubble { state: flow::LiveState::Recording, elapsed: "00:12".into(), preview: "This example transcript grows as words arrive. The native Flow visualizer remains unchanged.".into(), level_milli: 580, timestamp_ms: 0 };
+            } else {
+                st.open_on = true;
+                st.tab = TAB_FLOW;
+            }
+        }
+        "boring-t3" => {
+            st.open_on = true;
+            st.tab = TAB_T3;
+            st.t3.server_alive = true;
+            st.t3.active_runs = 1;
+        }
+        "boring-clip" => {
+            st.open_on = true;
+            st.tab = TAB_CLIP;
+            st.clips = vec!["Example clipboard entry".into(), "Another example clipboard entry".into()];
+        }
+        "boring-hud-open" => {
+            st.m = musica();
+            st.open_on = true;
+            st.vol = 0.6;
+            st.hud = Hud::Vol;
+            st.hud_on = true;
+        }
         "aberta" => {
             st.m = musica();
             st.open_on = true;
