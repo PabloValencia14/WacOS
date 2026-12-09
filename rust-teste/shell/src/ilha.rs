@@ -428,6 +428,7 @@ enum HitId {
     BoringHudVolume,
     BoringHudBrightness,
     BoringMediaSkip,
+    BoringMediaVolume,
     T3Wing,
     T3Thread,
     T3Focus,
@@ -3337,7 +3338,7 @@ fn add_hit(id: HitId, r: RectF, arg: i32) {
 }
 fn hover(id: HitId, arg: i32) -> bool {
     let st = s();
-    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo | HitId::T3Thread | HitId::T3PromptOpt | HitId::T3PromptApprove | HitId::BoringCalendarDay | HitId::BoringShelfPreview | HitId::BoringShelfRemove))
+    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo | HitId::T3Thread | HitId::T3PromptOpt | HitId::T3PromptApprove | HitId::BoringCalendarDay | HitId::BoringShelfPreview | HitId::BoringShelfRemove | HitId::BoringMediaSkip))
 }
 fn layer_op(dc: &ID2D1DeviceContext, op: f32, mask: Option<ID2D1Geometry>, opb: Option<ID2D1Brush>, bounds: RectF) {
     let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, geometricMask: std::mem::ManuallyDrop::new(mask), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: op, opacityBrush: std::mem::ManuallyDrop::new(opb), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
@@ -8210,7 +8211,7 @@ fn expanded_natural_content_h() -> f32 {
         TAB_HOME if notch() => {
             let devices = central::bluetooth_batteries().len();
             let rows = (devices + 3) / 4;
-            (BORING_OPEN_H - st.bar_pt - 6.0).max(140.0) + rows as f32 * 46.0 + if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery { 76.0 } else { 0.0 }
+            boring_home_base_h() + rows as f32 * 46.0 + if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery { 76.0 } else { 0.0 }
         }
         TAB_HOME => if st.m.has { PANEL_H0 } else { 300.0 },
         TAB_FLOW => flow_panel_natural_h(&st.flow.recent, &st.flow.live.preview),
@@ -8482,6 +8483,31 @@ unsafe fn draw_boring_device_ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorB
 
 // Boring Notch home: artwork beside song information, flat timeline and transport.
 // The device row is the requested Windows-only addition; no device data in the closed view.
+fn boring_home_base_h() -> f32 {
+    (BORING_OPEN_H - s().bar_pt - 6.0).max(148.0) + if letra_h() > 0.0 { 32.0 } else { 0.0 }
+}
+
+/// Marquee measured with DirectWrite, clipped to one line, holding at the start before each pass.
+unsafe fn boring_marquee(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, value: &str, format: &IDWriteTextFormat, r: RectF, color: Cor) {
+    let width = (r.right - r.left).max(1.0);
+    let full = largura_texto(value, format);
+    if full <= width || anim::reduce_motion() || !s().m.playing {
+        text(dc, br, value, format, r, color);
+        return;
+    }
+    let travel = full + 28.0;
+    let duration = 1800.0 + travel as f64 / 0.028;
+    let phase = (anim::now() % duration - 1800.0).max(0.0);
+    let offset = (phase * 0.028) as f32;
+    dc.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let left = r.left - offset;
+    text(dc, br, value, format, rf(left, r.top, left + full + 4.0, r.bottom), color);
+    if left + travel < r.right {
+        text(dc, br, value, format, rf(left + travel, r.top, left + travel + full + 4.0, r.bottom), color);
+    }
+    dc.PopAxisAlignedClip();
+}
+
 unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let st = s();
     let f = fonts();
@@ -8510,9 +8536,10 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let x = l + 110.0;
     let title = if st.m.has { st.m.title.clone() } else { tr("Nada tocando") };
     let tint = if st.m.has { clarear(cor_da_capa_suave(), 0.6) } else { GRAY };
-    text(dc, br, &title, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(x, y + 5.0, r, y + 23.0), WHITE);
-    text(dc, br, &st.m.artist, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, y + 23.0, r, y + 41.0), tint);
+    boring_marquee(dc, br, &title, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(x, y + 5.0, r, y + 23.0), WHITE);
+    boring_marquee(dc, br, &st.m.artist, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, y + 23.0, r, y + 41.0), tint);
     let len = st.m.len.max(0.0);
+    let lyrics = letra_h() > 0.0;
     let preview = BORING_SEEK_PREVIEW.load(Ordering::Relaxed);
     let pos = if st.press_hit == HitId::Seek && preview >= 0 {
         len * preview as f64 / 10000.0
@@ -8534,24 +8561,41 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     text(dc, br, &clock_floor(len), &f.small_r, rf(r - 72.0, y + 55.0, r, y + 71.0), tint);
     let cx = (x + r) / 2.0;
     let cy = y + 88.0;
-    for (id, icon, offset, enabled) in [
-        (HitId::Embaralha, "shuffle", -72.0, st.m.has && st.m.can_shuffle),
-        (HitId::Prev, "backward.fill", -36.0, st.m.has),
-        (HitId::Play, if st.m.playing { "pause.fill" } else { "play.fill" }, 0.0, st.m.has),
-        (HitId::Next, "forward.fill", 36.0, st.m.has),
-        (HitId::Repete, if st.m.repeat == 1 { "repeat.1" } else { "repeat" }, 72.0, st.m.has && st.m.can_repeat),
-    ] {
-        let bx = cx + offset;
+    let controls = [
+        (HitId::Embaralha, "shuffle", -2.0, st.m.has && st.m.can_shuffle, 0),
+        (HitId::Prev, "backward.fill", -1.0, st.m.has, 0),
+        (HitId::Play, if st.m.playing { "pause.fill" } else { "play.fill" }, 0.0, st.m.has, 0),
+        (HitId::Next, "forward.fill", 1.0, st.m.has, 0),
+        (HitId::Repete, if st.m.repeat == 1 { "repeat.1" } else { "repeat" }, 2.0, st.m.has && st.m.can_repeat, 0),
+    ];
+    let gap = ((r - x - 24.0) / 4.0).clamp(22.0, 36.0);
+    for (id, icon, offset, enabled, arg) in controls {
+        let bx = cx + offset * gap;
         let size = if id == HitId::Play { 22.0 } else { 16.0 };
         let active = (id == HitId::Embaralha && st.m.shuffle) || (id == HitId::Repete && st.m.repeat != 0);
-        let c = if !enabled { GRAY2 } else if active { RED } else if hover(id, 0) { tint } else { WHITE };
+        let c = if !enabled { GRAY2 } else if active { RED } else if hover(id, arg) { tint } else { WHITE };
         sym(dc, br, icon, around(bx, cy, size, size), c);
-        if enabled { add_hit(id, around(bx, cy, 30.0, 30.0), 0); }
+        if enabled { add_hit(id, around(bx, cy, gap.min(30.0), 28.0), arg); }
+    }
+    let utility_y = y + 116.0;
+    for (id, icon, offset, enabled, arg) in [
+        (HitId::BoringMediaSkip, "gobackward.15", -1.5, len > 0.0 && st.m.has, -15),
+        (HitId::Shuf, "captions.bubble.fill", -0.5, st.m.has, 0),
+        (HitId::BoringMediaVolume, "speaker.wave.2.fill", 0.5, true, 0),
+        (HitId::BoringMediaSkip, "goforward.15", 1.5, len > 0.0 && st.m.has, 15),
+    ] {
+        let bx = cx + offset * gap;
+        let c = if !enabled { GRAY2 } else if id == HitId::Shuf && st.letra_on { tint } else if hover(id, arg) { WHITE } else { GRAY };
+        sym(dc, br, icon, around(bx, utility_y, 14.0, 14.0), c);
+        if enabled { add_hit(id, around(bx, utility_y, gap.min(30.0), 24.0), arg); }
+    }
+    if lyrics && st.m.playing {
+        boring_marquee(dc, br, &crate::letra::texto(pos), &f.small, rf(l, y + 139.0, r, y + 157.0), tint);
     }
     draw_boring_calendar(dc, br, rf(calendar_left, y, calendar_right, y + 120.0));
     if mirror { draw_boring_mirror(dc, br, rf(calendar_right + 15.0, y, full_r, y + 120.0)); }
     let devices = central::bluetooth_batteries();
-    let mut base_y = b.top + (BORING_OPEN_H - st.bar_pt - 6.0).max(140.0) - scroll;
+    let mut base_y = b.top + boring_home_base_h() - scroll;
     if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery {
         let card = rf(l, base_y, full_r, base_y + 66.0);
         hub_card(dc, br, card, false);
@@ -9786,6 +9830,7 @@ fn click_hit(h: Hit, p: Ponto) {
             }
         }
         HitId::BoringHudVolume | HitId::BoringHudBrightness => boring_hud_set(h.id, p),
+        HitId::BoringMediaVolume => show_hud(Hud::Vol, 4000),
         HitId::BoringMediaSkip => {
             if st.m.len > 0.0 {
                 let pos = st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 };
