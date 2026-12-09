@@ -1,0 +1,63 @@
+# Experimental notch only: check actual MSVC linking and render the production Direct2D UI
+# without installing WacOS or changing Explorer on the CI machine.
+name: Notch release and screenshots
+
+on:
+  push:
+    branches: [fix/flow-live-fancyzones-workarea]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notch-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    runs-on: windows-2022
+    env:
+      WACOS_EDICAO_UNICA: "1"
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build experimental executables (MSVC)
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo build --manifest-path rust-teste/Cargo.toml --release --target x86_64-pc-windows-msvc -p wacos-shell -p wacos-ajustes -p wacos-lembretes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package test executables and provenance
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force notch-build | Out-Null
+          $src = 'rust-teste/target/x86_64-pc-windows-msvc/release'
+          foreach ($exe in 'WacOSShell.exe','WacOSSettings.exe','WacOSReminders.exe') {
+            Copy-Item "$src/$exe" notch-build
+          }
+          $env:GITHUB_SHA | Set-Content notch-build/commit.txt
+          Get-ChildItem notch-build/*.exe | Get-FileHash -Algorithm SHA256 | Format-Table Hash, Path -AutoSize | Out-String | Set-Content notch-build/sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notch-experimental-msvc
+          path: notch-build
+          if-no-files-found: error
+      - name: Render real Direct2D notch screenshots
+        shell: pwsh
+        run: |
+          $out = (New-Item -ItemType Directory -Force notch-screenshots).FullName
+          $exe = (Resolve-Path notch-build/WacOSShell.exe).Path
+          foreach ($mode in 'aberta','boring-shelf','boring-flow','boring-recording','boring-t3','boring-clip','timer','sistema','volume','boring-hud-open') {
+            $png = Join-Path $out "$mode.png"
+            $p = Start-Process $exe -ArgumentList @("--foto=$png","--painel=ilha:notch:$mode","--tamanho=1440x900","--escuro","--exemplo") -PassThru
+            if (!$p.WaitForExit(60000)) { $p.Kill(); throw "Render timed out: $mode" }
+            if ($p.ExitCode -ne 0 -or !(Test-Path $png)) { throw "Render failed: $mode (exit $($p.ExitCode))" }
+            if ((Get-Item $png).Length -lt 1000) { throw "Invalid PNG: $mode" }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: notch-native-screenshots
+          path: notch-screenshots
+          if-no-files-found: warn
