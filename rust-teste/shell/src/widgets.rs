@@ -506,7 +506,7 @@ fn tempo_exemplo() -> Weather {
             Hour { t, temp, code: if day && i % 7 == 3 { 1 } else { 0 }, day, chuva: 0 }
         })
         .collect();
-    Weather { ok: true, temp: 23.0, code: 0, day: true, hi: 26.0, lo: 14.0, sunrise: [dia0 + 6.6 * 3600.0, dia0 + 86400.0 + 6.6 * 3600.0], sunset: [dia0 + 19.4 * 3600.0, dia0 + 86400.0 + 19.4 * 3600.0], utc_offset: off, hours }
+    Weather { ok: true, temp: 23.0, gust_kmh: 0.0, code: 0, day: true, hi: 26.0, lo: 14.0, sunrise: [dia0 + 6.6 * 3600.0, dia0 + 86400.0 + 6.6 * 3600.0], sunset: [dia0 + 19.4 * 3600.0, dia0 + 86400.0 + 19.4 * 3600.0], utc_offset: off, hours }
 }
 fn load_cache() {
     if let Ok(b) = std::fs::read(cache_path()) {

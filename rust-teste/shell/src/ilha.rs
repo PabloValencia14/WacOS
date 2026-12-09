@@ -1919,7 +1919,7 @@ fn battery_in_notch() -> bool {
         && (idle_content("ilha_repouso_esquerda", "clima") == IdleContent::Battery
             || idle_content("ilha_repouso_direita", "bateria") == IdleContent::Battery)
 }
-unsafe fn draw_idle_indicator(dc: &Dc, br: &Br, left: bool, wing_l: f32, wing_r: f32, cy: f32, icon: &str, value: &str, color: Cor) {
+unsafe fn draw_idle_indicator(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, left: bool, wing_l: f32, wing_r: f32, cy: f32, icon: &str, value: &str, color: Cor) {
     let f = fonts();
     let cx = if left { wing_l + 9.0 } else { wing_r - 9.0 };
     if left {
@@ -1931,8 +1931,8 @@ unsafe fn draw_idle_indicator(dc: &Dc, br: &Br, left: bool, wing_l: f32, wing_r:
     }
 }
 unsafe fn draw_idle_content(
-    dc: &Dc,
-    br: &Br,
+    dc: &ID2D1DeviceContext,
+    br: &ID2D1SolidColorBrush,
     content: IdleContent,
     left: bool,
     wing_l: f32,
