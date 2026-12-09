@@ -305,6 +305,7 @@ struct Media {
     playing: bool,
     shuffle: bool,
     can_shuffle: bool,
+    can_seek: bool,
     /// o modo de repetir do GSMTC (MediaPlaybackAutoRepeatMode: 0 nenhum, 1 a faixa, 2 a lista) e se o app deixa trocar
     repeat: i32,
     can_repeat: bool,
@@ -975,14 +976,19 @@ fn capa_da_internet(titulo: &str, artista: &str) -> Option<(u32, u32, Vec<u8>)> 
 fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32, f64)>, last_key: &mut String, ret: &mut Retentar) -> Result<()> {
     let start_now = with_m(|m| m.md.start);
     for (c, v) in cmds {
-        let _ = match c {
+        let result = match c {
             1 => ses.TryTogglePlayPauseAsync().and_then(|a| a.get()),
             2 => ses.TrySkipNextAsync().and_then(|a| a.get()),
             3 => ses.TrySkipPreviousAsync().and_then(|a| a.get()),
             4 => ses.TryChangeShuffleActiveAsync(v != 0.0).and_then(|a| a.get()),
             6 => ses.TryChangeAutoRepeatModeAsync(comum::windows::Media::MediaPlaybackAutoRepeatMode(v as i32)).and_then(|a| a.get()),
-            _ => ses.TryChangePlaybackPositionAsync(((v + start_now) * 1e7) as i64).and_then(|a| a.get()),
+            5 => ses.TryChangePlaybackPositionAsync(((v + start_now) * 1e7) as i64).and_then(|a| a.get()),
+            _ => continue,
         };
+        if c == 5 {
+            if !matches!(result, Ok(true)) { log!("ilha: media session rejected seek"); }
+            else { std::thread::sleep(std::time::Duration::from_millis(120)); }
+        }
     }
     use GlobalSystemMediaTransportControlsSessionPlaybackStatus as PS;
     let pi = ses.GetPlaybackInfo()?;
@@ -990,6 +996,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     let mut out = Media { has: st == PS::Playing || st == PS::Paused, playing: st == PS::Playing, ..Default::default() };
     if let Ok(c) = pi.Controls() {
         out.can_shuffle = c.IsShuffleEnabled().unwrap_or(false);
+        out.can_seek = c.IsPlaybackPositionEnabled().unwrap_or(false);
         out.can_repeat = c.IsRepeatEnabled().unwrap_or(false);
     }
     if let Ok(rp) = pi.AutoRepeatMode() {
@@ -1008,7 +1015,8 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     let tl = ses.GetTimelineProperties()?;
     let (start, end, mut pos) = (tl.StartTime()?.Duration as f64 / 1e7, tl.EndTime()?.Duration as f64 / 1e7, tl.Position()?.Duration as f64 / 1e7);
     out.start = start;
-    out.len = (end - start).max(0.0);
+    let seek_end = tl.MaxSeekTime().map(|t| t.Duration as f64 / 1e7).unwrap_or(start);
+    out.len = if end > start { end - start } else if out.can_seek && seek_end > start { seek_end - start } else { 0.0 };
     pos -= start;
     if out.playing && out.len > 0.0 {
         // o app avisa a posição de vez em quando: soma o tempo desde o aviso
@@ -1020,7 +1028,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     let key = format!("{}\x1f{}\x1f{}", out.title, out.artist, out.aumid);
     let new_track = key != *last_key;
     let agora = anim::now();
-    if out.len <= 1.0 {
+    if out.len <= 1.0 && pos <= 0.0 {
         // #342: o KuGou manda o TimelineProperties zerado (nem duração, nem posição): o relógio da faixa passa a ser o
         // nosso, contando desde que ela começou e zerando ao trocar de faixa; apps que informam o tempo não entram aqui
         static EST: Global<(String, f64, f64, bool)> = Global::new((String::new(), 0.0, 0.0, false));
@@ -8222,6 +8230,7 @@ fn expanded_natural_content_h() -> f32 {
         }
     }
     match st.tab {
+        TAB_HOME if notch() && st.hub_music => if st.letra_on { 318.0 } else { 255.0 },
         TAB_HOME if notch() => {
             let devices = boring_battery_tiles().len();
             let rows = (devices + 3) / 4;
@@ -8679,7 +8688,7 @@ unsafe fn draw_boring_device_ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorB
 // Boring Notch home: artwork beside song information, flat timeline and transport.
 // The device row is the requested Windows-only addition; no device data in the closed view.
 fn boring_home_base_h() -> f32 {
-    (BORING_OPEN_H - s().bar_pt - 6.0).max(148.0) + if letra_h() > 0.0 { 32.0 } else { 0.0 }
+    (BORING_OPEN_H - s().bar_pt - 6.0).max(152.0)
 }
 
 /// Marquee measured with DirectWrite, clipped to one line, holding at the start before each pass.
@@ -8703,6 +8712,165 @@ unsafe fn boring_marquee(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, val
     dc.PopAxisAlignedClip();
 }
 
+// Keep the UI and the commands on the same timeline; do not pretend unsupported sessions can seek.
+fn boring_media_length() -> (f64, bool) {
+    let m = &s().m;
+    if !m.has { return (0.0, false); }
+    if m.len.is_finite() && m.len > 1.0 { (m.len, false) }
+    else { (crate::letra::duracao_faixa(&m.title, &m.artist).max(0.0), true) }
+}
+fn boring_media_pos() -> f64 {
+    let st = s();
+    let (len, _) = boring_media_length();
+    let preview = BORING_SEEK_PREVIEW.load(Ordering::Relaxed);
+    if st.press_hit == HitId::Seek && preview >= 0 && len > 0.0 {
+        return len * preview as f64 / 10000.0;
+    }
+    let elapsed = if st.m.playing && st.foto.is_none() { ((anim::now() - st.m.at) / 1000.0).max(0.0) } else { 0.0 };
+    let p = (st.m.pos + elapsed).max(0.0);
+    if len > 0.0 { p.min(len) } else { p }
+}
+fn boring_seekable() -> bool {
+    let st = s();
+    st.m.has && (st.m.can_seek || st.foto.is_some()) && boring_media_length().0 > 1.0
+}
+fn boring_seek_to(pos: f64) {
+    if !boring_seekable() { return; }
+    let st = s();
+    st.m.pos = pos.clamp(0.0, boring_media_length().0);
+    st.m.at = anim::now();
+    if st.foto.is_none() { media_cmd(5, st.m.pos); }
+}
+unsafe fn boring_timeline(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, x: f32, r: f32, y: f32, tint: Cor) {
+    if r - x < 12.0 { return; }
+    let st = s();
+    let f = fonts();
+    let (len, estimated) = boring_media_length();
+    let pos = boring_media_pos();
+    let active = boring_seekable();
+    let track = rf(x, y - 2.5, r, y + 2.5);
+    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.18)));
+    dc.FillRoundedRectangle(&comum::rr(track, 2.5, 2.5), br);
+    if st.m.has && len > 1.0 {
+        let k = x + (r - x) * (pos / len).clamp(0.0, 1.0) as f32;
+        br.SetColor(&tinta(&if active { WHITE } else { GRAY }));
+        if k > x { dc.FillRoundedRectangle(&comum::rr(rf(x, track.top, k, track.bottom), 2.5, 2.5), br); }
+        if active {
+            dc.FillEllipse(&ell(pt(k, y), if hover(HitId::Seek, 0) || st.press_hit == HitId::Seek { 5.5 } else { 4.5 }, if hover(HitId::Seek, 0) || st.press_hit == HitId::Seek { 5.5 } else { 4.5 }), br);
+            add_hit(HitId::Seek, rf(x, y - 12.0, r, y + 10.0), 0);
+        }
+    }
+    let current = if st.m.has { clock_floor(pos) } else { "--:--".into() };
+    let duration = if len > 1.0 { format!("{}{}", if estimated { "~" } else { "" }, clock_floor(len)) } else { "--:--".into() };
+    text(dc, br, &current, &f.small, rf(x, y + 9.0, x + 64.0, y + 23.0), tint);
+    text(dc, br, &duration, &f.small_r, rf(r - 64.0, y + 9.0, r, y + 23.0), tint);
+}
+unsafe fn boring_music_waves(dc: &ID2D1DeviceContext, b: RectF) {
+    if !s().m.has { return; }
+    let c = cor_da_capa_suave();
+    let w = (b.right - b.left).max(1.0);
+    let h = (b.bottom - b.top).max(1.0);
+    let t = if anim::reduce_motion() || s().foto.is_some() || !px_fundo_animado() { 0.0 } else { (anim::now() / 1000.0) as f32 };
+    dc.PushAxisAlignedClip(&b, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    for i in 0..3 {
+        let phase = i as f32 * 2.094 + t * (0.18 + i as f32 * 0.04);
+        let x = b.left + w * (0.5 + 0.34 * phase.sin());
+        let y = b.top + h * (0.5 + 0.26 * (phase * 0.7).cos());
+        let k = if i == 1 { 0.6 } else { 1.0 };
+        mancha(dc, pt(x, y), w * 0.58, h * 0.7, col(c.r * k, c.g * k, c.b * k, if i == 1 { 0.29 } else { 0.20 }));
+    }
+    dc.PopAxisAlignedClip();
+}
+unsafe fn boring_lyrics(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let pos = boring_media_pos();
+    let lines = crate::letra::janela(&st.m.title, &st.m.artist, pos);
+    if lines.is_empty() {
+        text(dc, br, &tr("No synchronized lyrics available"), &fonts().small_c, b, GRAY);
+        return;
+    }
+    mark_menu_status(STATUS_LYRICS);
+    let current_at = lines.iter().find(|(_, _, offset)| *offset == 0).map(|(t, _, _)| *t).unwrap_or(pos);
+    let phase = if anim::reduce_motion() || !st.m.playing { 1.0 } else { ((pos - current_at) / 0.45).clamp(0.0, 1.0) as f32 };
+    let phase = anim::ease_out(phase);
+    let row = 44.0;
+    let cy = b.top + (b.bottom - b.top) * 0.36;
+    let tf = fonte_painel(19.0, DWRITE_FONT_WEIGHT_BOLD);
+    dc.PushAxisAlignedClip(&b, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    for (_, line, offset) in lines {
+        let y = cy + offset as f32 * row + if offset == 0 || offset == -1 { (1.0 - phase) * row * 0.7 } else { 0.0 };
+        let rr = rf(b.left + 5.0, y - row / 2.0, b.right - 5.0, y + row / 2.0);
+        let alpha = match offset { 0 => 0.50 + 0.50 * phase, -1 => 0.94 - 0.70 * phase, 1 => 0.42, _ => 0.18 };
+        // Layer soft displaced glyphs for out-of-focus lines; the active line remains sharp.
+        if offset != 0 {
+            for dx in [-0.8, 0.8] {
+                text(dc, br, &line, &tf, rf(rr.left + dx, rr.top + 0.6, rr.right + dx, rr.bottom + 0.6), col(1.0, 1.0, 1.0, alpha * 0.15));
+            }
+        }
+        text(dc, br, &line, &tf, rr, col(1.0, 1.0, 1.0, alpha));
+    }
+    dc.PopAxisAlignedClip();
+}
+unsafe fn draw_boring_music(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let f = fonts();
+    let layout = expanded_layout();
+    let viewport = rf(b.left, b.top, b.right, b.top + (b.bottom - b.top).min(layout.viewport_h));
+    let scroll = st.panel_scroll.clamp(0.0, layout.max_scroll);
+    let old = *HIT_CLIP.get();
+    let hit = hit_space_rect(viewport);
+    *HIT_CLIP.get() = Some(old.map(|r| clip_hit_rect(r, hit)).unwrap_or(hit));
+    dc.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    boring_music_waves(dc, viewport);
+    let l = b.left + 20.0;
+    let r = b.right - 20.0;
+    let y = b.top + 12.0 - scroll;
+    let show_lyrics = st.letra_on && shell::setting("ilha_media_lyrics", "1") != "0";
+    let mid = if show_lyrics { l + (r - l) * 0.44 } else { r };
+    let art_side = if show_lyrics { 126.0 } else { 154.0 };
+    let art = if show_lyrics { rf(l, y, l + art_side, y + art_side) } else { rf(l, y + 8.0, l + art_side, y + 8.0 + art_side) };
+    draw_art(dc, br, art, 15.0);
+    let x = if show_lyrics { l } else { art.right + 20.0 };
+    let ty = if show_lyrics { art.bottom + 6.0 } else { y + 12.0 };
+    let tint = clarear(cor_da_capa_suave(), 0.72);
+    boring_marquee(dc, br, &st.m.title, &fonte_painel(18.0, DWRITE_FONT_WEIGHT_BOLD), rf(x, ty, mid, ty + 25.0), WHITE);
+    boring_marquee(dc, br, &st.m.artist, &f.sub, rf(x, ty + 25.0, mid, ty + 43.0), tint);
+    boring_timeline(dc, br, x + 4.0, mid - 5.0, ty + 55.0, tint);
+    let cx = (x + mid) / 2.0;
+    let cy = ty + 99.0;
+    let gap = ((mid - x - 24.0) / 4.0).clamp(24.0, 42.0);
+    for (id, icon, offset, enabled) in [
+        (HitId::Embaralha, "shuffle", -2.0, st.m.can_shuffle),
+        (HitId::Prev, "backward.fill", -1.0, st.m.has),
+        (HitId::Play, if st.m.playing { "pause.fill" } else { "play.fill" }, 0.0, st.m.has),
+        (HitId::Next, "forward.fill", 1.0, st.m.has),
+        (HitId::Repete, if st.m.repeat == 1 { "repeat.1" } else { "repeat" }, 2.0, st.m.can_repeat),
+    ] {
+        let bx = cx + offset * gap;
+        let size = if id == HitId::Play { 26.0 } else { 17.0 };
+        let selected = id == HitId::Embaralha && st.m.shuffle || id == HitId::Repete && st.m.repeat != 0;
+        sym(dc, br, icon, around(bx, cy, size, size), if !enabled { GRAY2 } else if selected || hover(id, 0) { tint } else { WHITE });
+        if enabled { add_hit(id, around(bx, cy, gap, 32.0), 0); }
+    }
+    let mut utility = Vec::new();
+    if shell::setting("ilha_media_skip", "1") != "0" && boring_seekable() { utility.push((HitId::BoringMediaSkip, "gobackward.15", -15)); }
+    if shell::setting("ilha_media_lyrics", "1") != "0" { utility.push((HitId::Shuf, "captions.bubble.fill", 0)); }
+    if shell::setting("ilha_media_volume", "1") != "0" { utility.push((HitId::BoringMediaVolume, "speaker.wave.2.fill", 0)); }
+    if shell::setting("ilha_media_output", "1") != "0" { utility.push((HitId::Out, "airplay.audio", 0)); }
+    if shell::setting("ilha_media_skip", "1") != "0" && boring_seekable() { utility.push((HitId::BoringMediaSkip, "goforward.15", 15)); }
+    let center = utility.len().saturating_sub(1) as f32 / 2.0;
+    for (i, (id, icon, arg)) in utility.into_iter().enumerate() {
+        let bx = cx + (i as f32 - center) * gap;
+        sym(dc, br, icon, around(bx, cy + 40.0, 16.0, 16.0), if (id == HitId::Shuf && show_lyrics) || hover(id, arg) { tint } else { WHITE });
+        add_hit(id, around(bx, cy + 40.0, gap, 28.0), arg);
+    }
+    if show_lyrics {
+        boring_lyrics(dc, br, rf(mid + 19.0, y + 2.0, r, y + 284.0));
+    }
+    dc.PopAxisAlignedClip();
+    *HIT_CLIP.get() = old;
+}
+
 unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let st = s();
     let f = fonts();
@@ -8722,10 +8890,7 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let r = calendar_left - 15.0;
     let y = b.top + 12.0 - scroll;
     let art = rf(l + 5.0, y + 5.0, l + 95.0, y + 95.0);
-    if st.m.has && st.m.playing {
-        let c = cor_da_capa_suave();
-        mancha(dc, pt(l + 50.0, y + 50.0), 59.0, 63.0, col(c.r, c.g, c.b, 0.5));
-    }
+    boring_music_waves(dc, rf(l, y, r, y + 133.0));
     if !boring_art_morph_active() { draw_art(dc, br, art, 13.0); }
     if st.m.has { add_hit(HitId::Art, art, 0); }
     let x = l + 110.0;
@@ -8733,27 +8898,7 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let tint = if st.m.has { clarear(cor_da_capa_suave(), 0.6) } else { GRAY };
     boring_marquee(dc, br, &title, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(x, y + 5.0, r, y + 23.0), WHITE);
     boring_marquee(dc, br, &st.m.artist, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, y + 23.0, r, y + 41.0), tint);
-    let len = st.m.len.max(0.0);
-    let lyrics = letra_h() > 0.0;
-    let preview = BORING_SEEK_PREVIEW.load(Ordering::Relaxed);
-    let pos = if st.press_hit == HitId::Seek && preview >= 0 {
-        len * preview as f64 / 10000.0
-    } else {
-        (st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len)
-    };
-    let ty = y + 48.0;
-    let thick = if st.press_hit == HitId::Seek { 9.0 } else { 5.0 };
-    let track = rf(x, ty - thick / 2.0, r, ty + thick / 2.0);
-    br.SetColor(&tinta(&col(0.5, 0.5, 0.5, 0.3)));
-    dc.FillRoundedRectangle(&comum::rr(track, thick / 2.0, thick / 2.0), br);
-    if st.m.has && len > 0.0 {
-        let k = x + (r - x) * (pos / len) as f32;
-        br.SetColor(&tinta(&WHITE));
-        if k > x { dc.FillRoundedRectangle(&comum::rr(rf(x, track.top, k, track.bottom), thick / 2.0, thick / 2.0), br); }
-        add_hit(HitId::Seek, rf(x, ty - 6.0, r, ty + 6.0), 0);
-    }
-    text(dc, br, &clock_floor(pos), &f.small, rf(x, y + 55.0, x + 72.0, y + 71.0), tint);
-    text(dc, br, &clock_floor(len), &f.small_r, rf(r - 72.0, y + 55.0, r, y + 71.0), tint);
+    boring_timeline(dc, br, x, r, y + 48.0, tint);
     let cx = (x + r) / 2.0;
     let cy = y + 88.0;
     let controls = [
@@ -8774,11 +8919,10 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     }
     let utility_y = y + 116.0;
     let utility: Vec<_> = [
-        (HitId::BoringMediaSkip, "gobackward.15", "ilha_media_skip", len > 0.0 && st.m.has, -15),
-        (HitId::Shuf, "captions.bubble.fill", "ilha_media_lyrics", st.m.has, 0),
+        (HitId::BoringMediaSkip, "gobackward.15", "ilha_media_skip", boring_seekable(), -15),
         (HitId::BoringMediaVolume, "speaker.wave.2.fill", "ilha_media_volume", true, 0),
         (HitId::Out, "airplay.audio", "ilha_media_output", true, 0),
-        (HitId::BoringMediaSkip, "goforward.15", "ilha_media_skip", len > 0.0 && st.m.has, 15),
+        (HitId::BoringMediaSkip, "goforward.15", "ilha_media_skip", boring_seekable(), 15),
     ].into_iter().filter(|(_, _, key, _, _)| shell::setting(key, "1") != "0").collect();
     let center = utility.len().saturating_sub(1) as f32 / 2.0;
     for (index, (id, icon, _, enabled, arg)) in utility.into_iter().enumerate() {
@@ -8786,13 +8930,6 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         let c = if !enabled { GRAY2 } else if id == HitId::Shuf && st.letra_on { tint } else if hover(id, arg) { WHITE } else { GRAY };
         sym(dc, br, icon, around(bx, utility_y, 14.0, 14.0), c);
         if enabled { add_hit(id, around(bx, utility_y, gap.min(30.0), 24.0), arg); }
-    }
-    if lyrics && st.m.playing {
-        let line = crate::letra::texto(pos);
-        if !line.is_empty() && y + 139.0 >= viewport.top && y + 157.0 <= viewport.bottom {
-            mark_menu_status(STATUS_LYRICS);
-        }
-        boring_marquee(dc, br, &line, &f.small, rf(l, y + 139.0, r, y + 157.0), tint);
     }
     draw_boring_calendar(dc, br, rf(calendar_left, y, calendar_right, y + 120.0));
     if mirror { draw_boring_mirror(dc, br, rf(calendar_right + 15.0, y, full_r, y + 120.0)); }
@@ -8991,6 +9128,17 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let f = fonts();
     let cy = b.top + boring_header_h() / 2.0;
     let mut x = b.left + 12.0;
+    if st.hub_music && st.tab == TAB_HOME {
+        let back = rf(x, cy - 13.0, x + 85.0, cy + 13.0);
+        sym(dc, br, "chevron.left", around(x + 10.0, cy, 12.0, 12.0), WHITE);
+        text(dc, br, &tr("Back"), &f.small, rf(x + 23.0, cy - 10.0, back.right, cy + 10.0), WHITE);
+        add_hit(HitId::Painel, back, HUB_BACK_ARG);
+        text(dc, br, &tr("Music"), &f.title, rf(back.right + 12.0, cy - 10.0, b.right - 45.0, cy + 10.0), WHITE);
+        let gx = b.right - 24.0;
+        sym(dc, br, "gearshape.fill", around(gx, cy, 14.0, 14.0), GRAY);
+        add_hit(HitId::Gear, around(gx, cy, 24.0, 24.0), 0);
+        return;
+    }
     let system_hud = st.hud_on && matches!(st.hud, Hud::Vol | Hud::Bri);
     let tabs = [
         (TAB_HOME, "Início", "house.fill"), (TAB_SHELF, "Estante", "tray.fill"),
@@ -9056,7 +9204,7 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
 
 unsafe fn draw_boring_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, t: f64) {
     let st = s();
-    if st.tab == TAB_HOME { draw_boring_home(dc, br, b); return; }
+    if st.tab == TAB_HOME { if st.hub_music { draw_boring_music(dc, br, b); } else { draw_boring_home(dc, br, b); } return; }
     if st.tab == TAB_SHELF { draw_boring_shelf(dc, br, b); return; }
     let layout = expanded_layout();
     let viewport = rf(b.left, b.top, b.right, b.top + (b.bottom - b.top).min(layout.viewport_h).max(0.0));
@@ -9345,6 +9493,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 }
                 let side = if notch() { (closed_h - 12.0).max(8.0) } else { 16.0 };
                 if !boring_art_morph_active() { draw_art(dc, br, rf(ax, cy - side / 2.0, ax + side, cy + side / 2.0), 4.0); }
+                if notch() && st.m.has { add_hit(HitId::Art, rf(ax - 3.0, cy - side / 2.0 - 4.0, ax + side + 3.0, cy + side / 2.0 + 4.0), 0); }
             } else {
                 // fechada: o anel do que falta em volta do ícone do timer (com o mascote ao lado, apontando)
                 let mut rx = wing_l;
@@ -9572,7 +9721,7 @@ fn outline(p: RectF, rb: f32) -> Option<ID2D1PathGeometry> {
 }
 fn boring_art_morph_active() -> bool {
     let st = s();
-    notch() && st.tab == TAB_HOME && st.m.has && !anim::reduce_motion()
+    notch() && st.tab == TAB_HOME && !st.hub_music && st.m.has && !anim::reduce_motion()
         && ((st.mode == Mode::Open && st.prev == Mode::Media) || (st.mode == Mode::Media && st.prev == Mode::Open))
         && anim::now() - st.mode_at < 450.0
 }
@@ -9943,6 +10092,7 @@ fn close() {
     escrita_fim();
     let st = s();
     st.open_on = false;
+    if notch() { st.hub_music = false; }
     DE_PASSAGEM.store(false, Ordering::Relaxed);
     unsafe {
         let _ = KillTimer(st.wnd, TM_LEAVE);
@@ -10091,6 +10241,7 @@ fn click_hit(h: Hit, p: Ponto) {
         HitId::BoringHudVolume | HitId::BoringHudBrightness => boring_hud_set(h.id, p),
         HitId::BoringMediaVolume => show_hud(Hud::Vol, 4000),
         HitId::BoringMediaSkip => {
+            if notch() { boring_seek_to(boring_media_pos() + h.arg as f64); return; }
             if st.m.len > 0.0 {
                 let pos = st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 };
                 st.m.pos = (pos + h.arg as f64).clamp(0.0, st.m.len);
@@ -10189,12 +10340,23 @@ fn click_hit(h: Hit, p: Ponto) {
             }
         }
         HitId::Seek => {
+            if notch() { let frac = ((p.x - h.r.left) / (h.r.right - h.r.left).max(1.0)).clamp(0.0, 1.0) as f64; boring_seek_to(frac * boring_media_length().0); return; }
             let f = ((p.x - h.r.left) / (h.r.right - h.r.left)).clamp(0.0, 1.0) as f64;
             st.m.pos = f * st.m.len;
             st.m.at = anim::now();
             media_cmd(5, st.m.pos);
         }
         HitId::Art => {
+            if notch() && st.m.has {
+                if st.tab != TAB_HOME { set_tab(TAB_HOME); }
+                if ilha_mirror::active() { stop_boring_mirror(); }
+                st.hub_music = true;
+                st.panel_scroll = 0.0;
+                st.open_on = true;
+                st.tab_at = anim::now();
+                update();
+                return;
+            }
             close();
             if st.m.has {
                 activate(&st.m.aumid.clone());
@@ -10877,6 +11039,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
                 TM_HOVER => {
                     let _ = KillTimer(h, TM_HOVER);
+                    if st.press_hit != HitId::None { return LRESULT(0); }
                     if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt) {
                         if st.mode == Mode::Timer {
                             st.tab = TAB_TIMER;
@@ -11463,7 +11626,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_LBUTTONDOWN => {
             DE_PASSAGEM.store(false, Ordering::Relaxed); // clicou dentro: agora fica aberta como aberta de propósito
-            let ht = if matches!(st.mode, Mode::Open | Mode::Ia | Mode::T3Prompt) || (notch() && st.mode == Mode::Hud) { hit_at(lp(l)) } else { None };
+            let ht = if matches!(st.mode, Mode::Open | Mode::Ia | Mode::T3Prompt) || (notch() && matches!(st.mode, Mode::Hud | Mode::Media)) { hit_at(lp(l)) } else { None };
             st.press_hit = ht.map(|x| x.id).unwrap_or(HitId::None);
             st.press_arg = ht.map(|x| x.arg).unwrap_or(-1);
             st.press_pt = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
@@ -11507,9 +11670,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 if let Some(hit) = st.hits.iter().find(|h| h.id == HitId::Seek).copied() {
                     click_hit(hit, p);
                 } else if preview >= 0 {
-                    st.m.pos = preview as f64 / 10000.0 * st.m.len;
-                    st.m.at = anim::now();
-                    media_cmd(5, st.m.pos);
+                    boring_seek_to(preview as f64 / 10000.0 * boring_media_length().0);
                 }
                 paint();
                 return LRESULT(0);
@@ -11926,7 +12087,7 @@ pub fn reload() {
         a.panel_z = if boring || tam == "medio" { PANEL_Z_MEDIO } else { PANEL_Z_GRANDE };
         st.painel_estilo = if boring { "limpo".into() } else { panel_design };
         st.expanded_content_override_h = 0.0;
-        if !st.hub_style {
+        if !st.hub_style && !boring {
             st.hub_music = false;
             st.panel_scroll = 0.0;
         }
@@ -12330,7 +12491,7 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
         st.has_battery = true;
         st.bat_pct = 82;
     }
-    let musica = || Media { has: true, playing: true, can_shuffle: true, can_repeat: true, title: tr("Música de exemplo"), artist: tr("Artista"), tint: col(1.0, 0.55, 0.45, 1.0), pos: 74.0, len: 213.0, at: anim::now(), ..Default::default() };
+    let musica = || Media { has: true, playing: true, can_seek: true, can_shuffle: true, can_repeat: true, title: tr("Música de exemplo"), artist: tr("Artista"), tint: col(1.0, 0.55, 0.45, 1.0), pos: 74.0, len: 213.0, at: anim::now(), ..Default::default() };
     match modo {
         "musica" => st.m = musica(),
         "boring-shelf" => {
