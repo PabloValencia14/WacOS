@@ -31,7 +31,8 @@ fn fill(request: &DataRequest, paths: &[String]) -> Result<()> {
     }
     let data = request.Data()?;
     data.Properties()?.SetTitle(&HSTRING::from("WacOS Shelf"))?;
-    data.SetStorageItemsReadOnly(IIterable::<IStorageItem>::try_from(items)?)?;
+    let iterable = IIterable::<IStorageItem>::try_from(items.into_iter().map(Some).collect::<Vec<_>>())?;
+    data.SetStorageItemsReadOnly(&iterable)?;
     Ok(())
 }
 
