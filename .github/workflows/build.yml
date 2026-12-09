@@ -24,6 +24,6 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - name: Check Rust shell and settings
+      - name: Check Rust shell, settings and reminders
         shell: pwsh
-        run: cargo check --manifest-path rust-teste/Cargo.toml -p wacos-shell -p wacos-ajustes
+        run: cargo check --manifest-path rust-teste/Cargo.toml -p wacos-shell -p wacos-ajustes -p wacos-lembretes
