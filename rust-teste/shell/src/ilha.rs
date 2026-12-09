@@ -213,7 +213,7 @@ fn panel_z() -> f32 {
     if ia().panel_z > 0.0 { ia().panel_z } else { PANEL_Z_GRANDE }
 }
 fn panel_h_scale() -> f32 {
-    if (panel_z() - PANEL_Z_MEDIO).abs() < 0.01 { 0.75 } else { 1.0 }
+    if notch() { 1.0 } else if (panel_z() - PANEL_Z_MEDIO).abs() < 0.01 { 0.75 } else { 1.0 }
 }
 fn panel_w() -> f32 {
     PANEL_W0 * panel_z()
@@ -240,7 +240,10 @@ fn hmax() -> f32 {
 const PILL_H: f32 = 22.0;
 const OPEN_W: f32 = 300.0;
 const BODY_H: f32 = 106.0;
-const NOTCH_W: f32 = 184.0;
+const NOTCH_W: f32 = 185.0;
+const BORING_OPEN_W: f32 = 640.0;
+const BORING_OPEN_H: f32 = 190.0;
+const TM_BORING_STATUS: usize = 147;
 const WING_ACT: f32 = 12.0;
 const WING_HUD: f32 = 18.0;
 const CLIP_MAX: usize = 20;
@@ -1856,6 +1859,10 @@ fn size_of(m: Mode) -> Size {
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
     let t3w = 0.0f32;
     if m == Mode::Open && ia().grande {
+        if notch() && st.tab == TAB_HOME {
+            let body = expanded_layout().viewport_h;
+            return sz(BORING_OPEN_W, st.bar_pt + body + 6.0, 19.0, 24.0);
+        }
         let (pw, ph) = (panel_w(), expanded_layout().viewport_h * panel_z() * panel_h_scale() + 6.0);
         let panel = if !notch() {
             let r = if liquid::golden() { 30.0 } else if liquid::leopard() { 12.0 } else { 24.0 };
@@ -1889,6 +1896,13 @@ fn size_of(m: Mode) -> Size {
     }
     if notch() {
         let h = st.bar_pt;
+        if m == Mode::Idle {
+            let wings = if idle_weather() { 54.0 } else { 0.0 } + if idle_pc_battery() { 63.0 } else { 0.0 };
+            return sz(NOTCH_W + wings + pv, h, 6.0, 14.0);
+        }
+        if m == Mode::Media {
+            return sz(NOTCH_W + 2.0 * (h - 12.0).max(0.0) + 20.0 + pv, h, 6.0, 14.0);
+        }
         if liquid::leopard() {
             // o HUD do 10.5 pendurado reto da barra, cantos de painel 6/10
             return match m {
@@ -2096,6 +2110,15 @@ fn update() {
             st.prev = st.mode;
         }
         st.mode = m;
+        unsafe {
+            let _ = KillTimer(st.wnd, TM_BORING_STATUS);
+            if notch() && matches!(m, Mode::Open | Mode::Idle) && st.foto.is_none() {
+                if m == Mode::Open {
+                    central::refresh_bluetooth_batteries();
+                }
+                SetTimer(st.wnd, TM_BORING_STATUS, if m == Mode::Open { 2000 } else { 15000 }, None);
+            }
+        }
         if m != Mode::Open {
             st.expanded_content_override_h = 0.0;
         }
@@ -3083,7 +3106,7 @@ fn fonts() -> Fonts {
     s().fonts.clone().unwrap()
 }
 fn painel_wacos_aberto() -> bool {
-    s().mode == Mode::Open && visual_ilha() == 0
+    !notch() && s().mode == Mode::Open && visual_ilha() == 0
 }
 fn acento_wacos() -> Cor {
     hexcor(0xb9e957, 1.0)
@@ -7119,6 +7142,11 @@ fn expanded_natural_content_h() -> f32 {
         }
     }
     match st.tab {
+        TAB_HOME if notch() => {
+            let devices = central::bluetooth_batteries().len();
+            let rows = devices.div_ceil(4);
+            (BORING_OPEN_H - st.bar_pt - 6.0).max(140.0) + rows as f32 * 46.0
+        }
         TAB_HOME => if st.m.has { PANEL_H0 } else { 300.0 },
         TAB_FLOW => flow_panel_natural_h(&st.flow.recent, &st.flow.live.preview),
         TAB_TIMER => if st.t_run { 320.0 } else { 360.0 },
@@ -7159,6 +7187,133 @@ pub fn set_expanded_content_height(height: f32) {
 /// The current expanded content viewport height in unscaled design points.
 pub fn expanded_content_viewport_h() -> f32 {
     expanded_layout().viewport_h
+}
+
+fn idle_weather() -> bool {
+    shell::setting("ilha_idle_weather", "1") != "0"
+}
+fn idle_pc_battery() -> bool {
+    shell::setting("ilha_idle_pc_battery", "1") != "0" && s().has_battery && (0..=100).contains(&s().bat_pct)
+}
+
+unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, cy: f32) {
+    let st = s();
+    let f = fonts();
+    if idle_weather() {
+        if let Some((temp, code, day, _, _, _)) = widgets::clima_agora() {
+            widgets::icone_clima_cor(dc, br, code, day, b.left + 18.0, cy, 12.0, WHITE);
+            text(dc, br, &format!("{temp:.0}°"), &f.small, rf(b.left + 29.0, cy - 8.0, b.left + 66.0, cy + 8.0), WHITE);
+        }
+    }
+    if idle_pc_battery() {
+        let right = b.right - if st.priv_ != 0 { 20.0 } else { 6.0 };
+        let color = if st.bat_ac { GREEN } else if st.bat_pct <= 20 { RED } else { WHITE };
+        let bat = rf(right - 58.0, cy - 5.0, right - 35.0, cy + 5.0);
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.55)));
+        dc.DrawRoundedRectangle(&comum::rr(bat, 2.5, 2.5), br, 1.0, None);
+        dc.FillRectangle(&rf(bat.right + 1.5, cy - 2.0, bat.right + 3.0, cy + 2.0), br);
+        let width = (bat.right - bat.left - 4.0) * st.bat_pct as f32 / 100.0;
+        br.SetColor(&tinta(&color));
+        if width > 0.0 {
+            dc.FillRoundedRectangle(&comum::rr(rf(bat.left + 2.0, bat.top + 2.0, bat.left + 2.0 + width, bat.bottom - 2.0), 1.0, 1.0), br);
+        }
+        text(dc, br, &format!("{}%", st.bat_pct), &f.small_r, rf(right - 30.0, cy - 8.0, right, cy + 8.0), color);
+    }
+}
+
+unsafe fn draw_boring_device_ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, pct: i32) {
+    let rad = 12.0;
+    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.20)));
+    dc.DrawEllipse(&ell(c, rad, rad), br, 2.5, None);
+    if pct <= 0 { return; }
+    br.SetColor(&tinta(&if pct <= 20 { RED } else { GREEN }));
+    if pct >= 100 {
+        dc.DrawEllipse(&ell(c, rad, rad), br, 2.5, None);
+        return;
+    }
+    if let Ok(g) = ui::d2d().CreatePathGeometry() {
+        if let Ok(sk) = g.Open() {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * pct as f32 / 100.0;
+            sk.BeginFigure(pt(c.x, c.y - rad), D2D1_FIGURE_BEGIN_HOLLOW);
+            sk.AddArc(&D2D1_ARC_SEGMENT { point: pt(c.x + rad * a.cos(), c.y + rad * a.sin()), size: D2D_SIZE_F { width: rad, height: rad }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: if pct > 50 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL } });
+            sk.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sk.Close();
+            dc.DrawGeometry(&g, br, 2.5, redondo().as_ref());
+        }
+    }
+}
+
+// Boring Notch home: artwork beside song information, flat timeline and transport.
+// The device row is the requested Windows-only addition; no device data in the closed view.
+unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let f = fonts();
+    let layout = expanded_layout();
+    let viewport = rf(b.left, b.top, b.right, b.top + (b.bottom - b.top).min(layout.viewport_h).max(0.0));
+    let scroll = st.panel_scroll.clamp(0.0, layout.max_scroll);
+    let old_clip = *HIT_CLIP.get();
+    let hit = hit_space_rect(viewport);
+    *HIT_CLIP.get() = Some(old_clip.map(|old| clip_hit_rect(old, hit)).unwrap_or(hit));
+    dc.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let l = b.left + 12.0;
+    let r = b.right - 12.0;
+    let y = b.top + 12.0 - scroll;
+    let art = rf(l + 5.0, y + 5.0, l + 95.0, y + 95.0);
+    if st.m.has && st.m.playing {
+        let c = cor_da_capa_suave();
+        mancha(dc, pt(l + 50.0, y + 50.0), 59.0, 63.0, col(c.r, c.g, c.b, 0.5));
+    }
+    draw_art(dc, br, art, 13.0);
+    if st.m.has { add_hit(HitId::Art, art, 0); }
+    let x = l + 110.0;
+    let title = if st.m.has { st.m.title.clone() } else { tr("Nada tocando") };
+    let tint = if st.m.has { clarear(cor_da_capa_suave(), 0.6) } else { GRAY };
+    text(dc, br, &title, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(x, y + 5.0, r, y + 23.0), WHITE);
+    text(dc, br, &st.m.artist, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, y + 23.0, r, y + 41.0), tint);
+    let len = st.m.len.max(0.0);
+    let pos = (st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len);
+    let ty = y + 48.0;
+    let thick = if st.press_hit == HitId::Seek { 9.0 } else { 5.0 };
+    let track = rf(x, ty - thick / 2.0, r, ty + thick / 2.0);
+    br.SetColor(&tinta(&col(0.5, 0.5, 0.5, 0.3)));
+    dc.FillRoundedRectangle(&comum::rr(track, thick / 2.0, thick / 2.0), br);
+    if st.m.has && len > 0.0 {
+        let k = x + (r - x) * (pos / len) as f32;
+        br.SetColor(&tinta(&WHITE));
+        if k > x { dc.FillRoundedRectangle(&comum::rr(rf(x, track.top, k, track.bottom), thick / 2.0, thick / 2.0), br); }
+        add_hit(HitId::Seek, rf(x, ty - 6.0, r, ty + 6.0), 0);
+    }
+    text(dc, br, &clock_floor(pos), &f.small, rf(x, y + 55.0, x + 72.0, y + 71.0), tint);
+    text(dc, br, &clock_floor(len), &f.small_r, rf(r - 72.0, y + 55.0, r, y + 71.0), tint);
+    let cx = (x + r) / 2.0;
+    let cy = y + 88.0;
+    for (id, icon, offset, enabled) in [
+        (HitId::Embaralha, "shuffle", -72.0, st.m.has && st.m.can_shuffle),
+        (HitId::Prev, "backward.fill", -36.0, st.m.has),
+        (HitId::Play, if st.m.playing { "pause.fill" } else { "play.fill" }, 0.0, st.m.has),
+        (HitId::Next, "forward.fill", 36.0, st.m.has),
+        (HitId::Repete, if st.m.repeat == 1 { "repeat.1" } else { "repeat" }, 72.0, st.m.has && st.m.can_repeat),
+    ] {
+        let bx = cx + offset;
+        let size = if id == HitId::Play { 22.0 } else { 16.0 };
+        let active = (id == HitId::Embaralha && st.m.shuffle) || (id == HitId::Repete && st.m.repeat != 0);
+        let c = if !enabled { GRAY2 } else if active { RED } else if hover(id, 0) { tint } else { WHITE };
+        sym(dc, br, icon, around(bx, cy, size, size), c);
+        if enabled { add_hit(id, around(bx, cy, 30.0, 30.0), 0); }
+    }
+    let devices = central::bluetooth_batteries();
+    let base_y = b.top + (BORING_OPEN_H - st.bar_pt - 6.0).max(140.0) - scroll;
+    let cell = (r - l) / 4.0;
+    for (i, d) in devices.iter().enumerate() {
+        let x = l + (i % 4) as f32 * cell + 18.0;
+        let cy = base_y + (i / 4) as f32 * 46.0 + 17.0;
+        if cy + 14.0 < viewport.top || cy - 14.0 > viewport.bottom { continue; }
+        draw_boring_device_ring(dc, br, pt(x, cy), d.battery);
+        text(dc, br, &d.name, &f.small, rf(x + 19.0, cy - 13.0, x + cell - 22.0, cy + 1.0), WHITE);
+        text(dc, br, &format!("{}%", d.battery), &f.small, rf(x + 19.0, cy + 1.0, x + cell - 22.0, cy + 15.0), GRAY);
+    }
+    dc.PopAxisAlignedClip();
+    *HIT_CLIP.get() = old_clip;
 }
 
 unsafe fn hub_card(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, hot: bool) {
@@ -7249,6 +7404,10 @@ unsafe fn draw_hub(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF,
 /// o corpo do painel em 660 x 400 pt (sem escala): a barra lateral e a seção escolhida
 unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, t: f64) {
     let st = s();
+    if notch() && st.tab == TAB_HOME {
+        draw_boring_home(dc, br, b);
+        return;
+    }
     if st.hub_style && st.tab == TAB_HOME {
         draw_hub(dc, br, b, t);
         return;
@@ -7414,7 +7573,7 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
     if eh < 1.0 {
         layer_op(dc, eh, None, None, INF);
     }
-    draw_header_com(dc, br, b, false);
+    draw_header_com(dc, br, b, notch());
     if eh < 1.0 {
         dc.PopLayer();
     }
@@ -7441,7 +7600,9 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
     let closed_box = rf(b.left, b.top, b.right - if notch() { 2.0 } else { 0.0 }, b.top + closed_h);
     match m {
         Mode::Idle => {
-            if ia().mascote {
+            if notch() {
+                draw_boring_idle(dc, br, b, cy);
+            } else if ia().mascote {
                 // o mascote no canto esquerdo (cenas: TM_PISCA); depois de 10 min sem mexer no PC, dorme
                 let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
                 let dorme = GetLastInputInfo(&mut li).as_bool() && GetTickCount().wrapping_sub(li.dwTime) > 10 * 60 * 1000;
@@ -7462,7 +7623,8 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                     draw_mascote(dc, br, pt(wing_l + 9.0, cy), 17.0f32.min(closed_h - 6.0), Humor::Parado, 0.0, if st.m.playing { Adereco::Musica } else { Adereco::Nada }, -1.0);
                     ax = wing_l + 21.0;
                 }
-                draw_art(dc, br, rf(ax, cy - 8.0, ax + 16.0, cy + 8.0), if st.theme == Theme::Leopard { 2.5 } else { 4.0 });
+                let side = if notch() { (closed_h - 12.0).max(8.0) } else { 16.0 };
+                draw_art(dc, br, rf(ax, cy - side / 2.0, ax + side, cy + side / 2.0), 4.0);
             } else {
                 // fechada: o anel do que falta em volta do ícone do timer (com o mascote ao lado, apontando)
                 let mut rx = wing_l;
@@ -7753,7 +7915,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     let rad = st.rb.x.max(0.0).min((p.bottom - p.top) / 2.0).min((p.right - p.left) / 2.0);
     let pill = !notch();
     let wacos_open = painel_wacos_aberto();
-    let leo_notch = notch() && st.theme == Theme::Leopard;
+    let leo_notch = notch() && st.theme == Theme::Leopard && st.mode == Mode::FlowLive;
     if leo_notch && alpha > 0.01 && !wacos_open {
         if let Some(g) = &geo {
             // sombra do Leopard embaixo do painel (larga e macia)
@@ -7810,7 +7972,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
         fill = hexcor(0x111417, 1.0);
     }
     // o tema Claro: daqui para baixo, com o painel grande aberto, as cores passam pela tinta clara
-    LUZ.store(visual_ilha() == 4 && st.mode == Mode::Open && ia().grande, std::sync::atomic::Ordering::Relaxed);
+    LUZ.store(!notch() && visual_ilha() == 4 && st.mode == Mode::Open && ia().grande, std::sync::atomic::Ordering::Relaxed);
     br.SetColor(&tinta(&fill));
     let grad = |a: Ponto, b: Ponto, stops: &[(f32, Cor)]| -> Option<ID2D1LinearGradientBrush> {
         let s_: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: *c }).collect();
@@ -8704,6 +8866,15 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_TIMER => {
             match wp.0 {
+                TM_BORING_STATUS => {
+                    if notch() && st.mode == Mode::Open {
+                        central::refresh_bluetooth_batteries();
+                        update();
+                    }
+                    if matches!(st.mode, Mode::Open | Mode::Idle) && !st.running {
+                        paint();
+                    }
+                }
                 TM_FULL => {
                     let _ = KillTimer(h, TM_FULL);
                     st.full_pendente = false;
@@ -9359,7 +9530,7 @@ fn vidro() -> &'static mut Vidro {
 }
 fn usa_vidro() -> bool {
     let v = vidro();
-    v.on && v.ok && s().theme != Theme::Leopard && s().foto.is_none()
+    !notch() && v.on && v.ok && s().theme != Theme::Leopard && s().foto.is_none()
 }
 /// expandida (painel aberto, a barra do assistente): vidro; fechada, música, avisos e volume: preto
 fn vidro_alvo() -> f32 {
@@ -9592,10 +9763,12 @@ pub fn reload() {
         // Preserve the selectable expanded-panel design, including medium size and Flow style.
         let tam = shell::setting("ilha_tamanho", "normal");
         let panel_design = shell::setting("ilha_painel_estilo", "limpo");
-        st.hub_style = tam == "hub" || panel_design == "hub";
-        a.grande = tam == "grande" || tam == "medio" || st.hub_style;
-        a.panel_z = if tam == "medio" { PANEL_Z_MEDIO } else { PANEL_Z_GRANDE };
-        st.painel_estilo = panel_design;
+        // One visual system for the notch; the other legacy modes retain their settings.
+        let boring = shell::setting("ilha_estilo", "notch") == "notch";
+        st.hub_style = !boring && (tam == "hub" || panel_design == "hub");
+        a.grande = boring || tam == "grande" || tam == "medio" || st.hub_style;
+        a.panel_z = if boring || tam == "medio" { PANEL_Z_MEDIO } else { PANEL_Z_GRANDE };
+        st.painel_estilo = if boring { "limpo".into() } else { panel_design };
         st.expanded_content_override_h = 0.0;
         if !st.hub_style {
             st.hub_music = false;
