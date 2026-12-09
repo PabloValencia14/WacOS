@@ -4253,7 +4253,7 @@ unsafe fn draw_flow_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c
         text(dc, br, &tr_pick("Nenhum ditado recente no Flow", "No recent dictations in Flow"), &f.sub_c, box_, GRAY);
         return;
     }
-    let title_font = fonte_painel(16.0, DWRITE_FONT_WEIGHT_BOLD);
+    let title_font = fonte_painel(if notch() { 13.0 } else { 16.0 }, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     let _ = title_font.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
     for (i, d) in st.flow.recent.iter().enumerate() {
         let row_h = flow_recent_row_h(d, &title_font, (r - l - 130.0).max(1.0));
@@ -8178,7 +8178,7 @@ fn flow_recent_row_h(item: &flow::DictationItem, title_format: &IDWriteTextForma
 }
 
 fn flow_panel_natural_h(recent: &[flow::DictationItem], preview: &str) -> f32 {
-    let title_format = fonte_painel(16.0, DWRITE_FONT_WEIGHT_BOLD);
+    let title_format = fonte_painel(if notch() { 13.0 } else { 16.0 }, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     unsafe {
         let _ = title_format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
     }
@@ -8299,6 +8299,10 @@ static BORING_DAY: AtomicI32 = AtomicI32::new(0);
 static BORING_AGENDA_SCROLL: AtomicI32 = AtomicI32::new(0);
 static BORING_SEEK_PREVIEW: AtomicI32 = AtomicI32::new(-1);
 static BORING_GESTURE_Y: AtomicI32 = AtomicI32::new(i32::MIN);
+static BORING_SCROLL_GESTURE: Mutex<(u64, i32)> = Mutex::new((0, 0));
+fn boring_gestures() -> bool { shell::setting("ilha_gestos", "1") != "0" }
+fn boring_close_gesture() -> bool { shell::setting("ilha_gestos_fechar", "1") != "0" }
+fn boring_gesture_threshold() -> f32 { shell::setting("ilha_gestos_sensibilidade", "48").parse::<f32>().unwrap_or(48.0).clamp(16.0, 100.0) }
 type BoringAgendaCache = Option<(i32, std::time::Instant, Vec<crate::assistente::NotchAgendaItem>)>;
 static BORING_AGENDA_CACHE: Mutex<BoringAgendaCache> = Mutex::new(None);
 
@@ -8820,6 +8824,11 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         hub_card(dc, br, r, false);
         draw_boring_hud(dc, br, r, cy, false);
         return;
+    }
+    if st.tab == TAB_IA && ia().on {
+        let mx = gx - 28.0;
+        sym(dc, br, "microphone.fill", around(mx, cy, 14.0, 14.0), if hover(HitId::IaMic, 0) { WHITE } else { GRAY });
+        add_hit(HitId::IaMic, around(mx, cy, 24.0, 24.0), 0);
     }
     if st.tab == TAB_HOME {
         let mx = gx - 28.0;
@@ -10972,14 +10981,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
             }
         }
-        WM_GESTURENOTIFY if notch() => {
+        WM_GESTURENOTIFY if notch() && boring_gestures() => {
             use comum::windows::Win32::UI::Input::Touch::*;
             // Single-finger vertical pan, without inertia; native Windows gesture messages.
             let cfg = GESTURECONFIG { dwID: GID_PAN, dwWant: 0x01 | 0x02, dwBlock: 0x04 | 0x10 };
             let _ = SetGestureConfig(h, 0, &[cfg], std::mem::size_of::<GESTURECONFIG>() as u32);
             return LRESULT(0);
         }
-        WM_GESTURE if notch() => {
+        WM_GESTURE if notch() && boring_gestures() => {
             use comum::windows::Win32::UI::Input::Touch::*;
             let handle = HGESTUREINFO(l.0 as *mut std::ffi::c_void);
             let mut info = GESTUREINFO { cbSize: std::mem::size_of::<GESTUREINFO>() as u32, ..Default::default() };
@@ -10997,13 +11006,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 let start = BORING_GESTURE_Y.load(Ordering::Relaxed);
                 if start != i32::MIN {
                     let delta = (y - start) as f32 / sc().max(0.5);
-                    if delta >= 48.0 && st.mode != Mode::Open {
+                    if delta >= boring_gesture_threshold() && st.mode != Mode::Open {
                         let _ = KillTimer(h, TM_HOVER);
                         st.open_on = true;
                         DE_PASSAGEM.store(false, Ordering::Relaxed);
                         BORING_GESTURE_Y.store(i32::MIN, Ordering::Relaxed);
                         update();
-                    } else if delta <= -48.0 && st.mode == Mode::Open && !ia().digitando && !px().liga && !st.drag_in {
+                    } else if delta <= -boring_gesture_threshold() && boring_close_gesture() && st.mode == Mode::Open && !ia().digitando && !px().liga && !st.drag_in {
                         BORING_GESTURE_Y.store(i32::MIN, Ordering::Relaxed);
                         close();
                     }
@@ -11014,6 +11023,32 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
         }
         WM_MOUSEWHEEL => {
+            if notch() && boring_gestures() && matches!(st.mode, Mode::Idle | Mode::Media | Mode::Timer | Mode::Open) {
+                let mut q = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
+                let _ = comum::windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut q);
+                let p = pt(q.x as f32 / sc(), q.y as f32 / sc());
+                let header_h = if st.mode == Mode::Open { boring_header_h() } else { head_h() };
+                if p.y <= top_off() + header_h {
+                    let delta = ((wp.0 >> 16) as u16 as i16) as i32;
+                    let now = GetTickCount64();
+                    let mut acc = BORING_SCROLL_GESTURE.lock().unwrap();
+                    if now.saturating_sub(acc.0) > 300 || (acc.1 != 0 && acc.1.signum() != delta.signum()) { acc.1 = 0; }
+                    acc.0 = now;
+                    acc.1 = acc.1.saturating_add(delta);
+                    let threshold = (boring_gesture_threshold() * 2.5) as i32;
+                    let open = acc.1 <= -threshold && st.mode != Mode::Open;
+                    let close_it = acc.1 >= threshold && st.mode == Mode::Open && boring_close_gesture() && !ia().digitando && !px().liga && !st.drag_in;
+                    if open || close_it { acc.1 = 0; }
+                    drop(acc);
+                    if open {
+                        let _ = KillTimer(h, TM_HOVER);
+                        st.open_on = true;
+                        DE_PASSAGEM.store(false, Ordering::Relaxed);
+                        update();
+                    } else if close_it { close(); }
+                    return LRESULT(0);
+                }
+            }
             if notch() && st.mode == Mode::Open && st.tab == TAB_HOME {
                 let mut q = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
                 let _ = comum::windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut q);
