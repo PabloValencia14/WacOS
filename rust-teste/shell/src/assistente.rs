@@ -606,6 +606,8 @@ pub struct NotchAgendaItem {
     pub title: String,
     pub time: String,
     pub reminder: bool,
+    pub id: i32,
+    pub due: i64,
 }
 pub fn notch_date(offset: i32) -> (i64, i64, i64, usize) {
     let st = unsafe { GetLocalTime() };
@@ -624,14 +626,15 @@ pub fn notch_agenda(offset: i32) -> Vec<NotchAgendaItem> {
         let end = c[3].parse::<i64>().unwrap_or(start + 1).max(start + 1);
         if start >= ate || end <= de { continue; }
         items.push((start.max(de), NotchAgendaItem {
-            title: c[5].clone(), time: if c[4] == "1" { tr("o dia todo") } else { hm(start) }, reminder: false,
+            title: c[5].clone(), time: if c[4] == "1" { tr("o dia todo") } else { format!("{}–{}", hm(start), hm(end)) }, reminder: false,
+            id: c[1].parse().unwrap_or(0), due: start,
         }));
     }
     for c in le_tsv("lembretes.txt") {
         if c.len() < 6 || c[0] != "R" || c[3] == "1" { continue; }
         let due = c[4].parse::<i64>().unwrap_or(0);
         if due == 0 || due >= ate || (due < de && offset != 0) { continue; }
-        items.push((due, NotchAgendaItem { title: c[5].clone(), time: hm(due), reminder: true }));
+        items.push((due, NotchAgendaItem { title: c[5].clone(), time: hm(due), reminder: true, id: c[1].parse().unwrap_or(0), due }));
     }
     items.sort_by_key(|(time, _)| *time);
     items.into_iter().map(|(_, item)| item).collect()
