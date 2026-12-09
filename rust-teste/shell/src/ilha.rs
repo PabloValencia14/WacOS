@@ -7941,6 +7941,15 @@ fn frame() {
         resp = if st.spring_kind == 1 { 0.36 } else { 0.32 };
         damp = 1.0;
     }
+    // Match Boring Notch's documented interaction timings for the shell panel.
+    // FlowLive retains the existing animation parameters and signal renderer.
+    if st.mode != Mode::FlowLive && st.prev != Mode::FlowLive {
+        (resp, damp) = match st.spring_kind {
+            1 => (0.42, 0.8),
+            2 => (0.45, 1.0),
+            _ => (0.38, 0.8),
+        };
+    }
     if anim::reduce_motion() {
         resp = 0.2;
         damp = 1.0;
@@ -9069,7 +9078,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut t);
                 if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia | Mode::FlowLive) {
-                    SetTimer(h, TM_HOVER, 200, None); // passar o ponteiro abre
+                    SetTimer(h, TM_HOVER, 300, None); // Boring Notch default hover duration
                 }
             }
             let _ = KillTimer(h, TM_LEAVE);
@@ -9148,7 +9157,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
             }
             if st.open_on {
-                SetTimer(h, TM_LEAVE, 250, None);
+                SetTimer(h, TM_LEAVE, 100, None); // Boring Notch hover-exit delay
             }
             if st.peek_on {
                 SetTimer(h, TM_PEEK, 1500, None);
