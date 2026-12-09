@@ -5,7 +5,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, fix/flow-live-fancyzones-workarea]
   workflow_dispatch:
 
 jobs:
