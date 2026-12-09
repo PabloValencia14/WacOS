@@ -600,6 +600,43 @@ pub fn resumo() -> ResumoDia {
     }
     r
 }
+/// Native calendar snapshot for the notch: local day, overlapping events and due reminders.
+#[derive(Clone, Debug)]
+pub struct NotchAgendaItem {
+    pub title: String,
+    pub time: String,
+    pub reminder: bool,
+}
+pub fn notch_date(offset: i32) -> (i64, i64, i64, usize) {
+    let st = unsafe { GetLocalTime() };
+    let days = dias_de(st.wYear as i64, st.wMonth as i64, st.wDay as i64) + offset as i64;
+    let (year, month, day) = data_de(days);
+    (year, month, day, (days + 4).rem_euclid(7) as usize)
+}
+pub fn notch_agenda(offset: i32) -> Vec<NotchAgendaItem> {
+    let de = meia_noite(offset as i64);
+    let ate = meia_noite(offset as i64 + 1);
+    let mut items: Vec<(i64, NotchAgendaItem)> = Vec::new();
+    if crate::shell::foto() { return Vec::new(); }
+    for c in le_tsv("calendario.txt") {
+        if c.len() < 6 || c[0] != "E" { continue; }
+        let Ok(start) = c[2].parse::<i64>() else { continue };
+        let end = c[3].parse::<i64>().unwrap_or(start + 1).max(start + 1);
+        if start >= ate || end <= de { continue; }
+        items.push((start.max(de), NotchAgendaItem {
+            title: c[5].clone(), time: if c[4] == "1" { tr("o dia todo") } else { hm(start) }, reminder: false,
+        }));
+    }
+    for c in le_tsv("lembretes.txt") {
+        if c.len() < 6 || c[0] != "R" || c[3] == "1" { continue; }
+        let due = c[4].parse::<i64>().unwrap_or(0);
+        if due == 0 || due >= ate || (due < de && offset != 0) { continue; }
+        items.push((due, NotchAgendaItem { title: c[5].clone(), time: hm(due), reminder: true }));
+    }
+    items.sort_by_key(|(time, _)| *time);
+    items.into_iter().map(|(_, item)| item).collect()
+}
+
 /// a agenda de hoje e de amanhã (Calendário do WacOS) e os lembretes do app Lembretes que vencem hoje (para as instruções)
 pub fn agenda() -> String {
     let mut s = String::new();
