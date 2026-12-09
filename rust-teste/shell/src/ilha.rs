@@ -306,6 +306,10 @@ struct Media {
     shuffle: bool,
     can_shuffle: bool,
     can_seek: bool,
+    range_only: bool,
+    position_estimated: bool,
+    seek_min: f64,
+    seek_max: f64,
     /// o modo de repetir do GSMTC (MediaPlaybackAutoRepeatMode: 0 nenhum, 1 a faixa, 2 a lista) e se o app deixa trocar
     repeat: i32,
     can_repeat: bool,
@@ -973,9 +977,56 @@ fn capa_da_internet(titulo: &str, artista: &str) -> Option<(u32, u32, Vec<u8>)> 
     let url = j[a..z].replace("100x100bb", "600x600bb");
     decode_bytes(&http_get(&url)?)
 }
+#[derive(Default)]
+struct DurationLookup {
+    pending: Option<(String, String)>,
+    active: Option<(String, String)>,
+    completed: Option<(String, String, Option<f64>)>,
+    running: bool,
+}
+static MEDIA_DURATION_LOOKUP: Mutex<Option<DurationLookup>> = Mutex::new(None);
+fn request_media_duration(title: &str, artist: &str) {
+    // Reuse the existing opt-in for internet artwork/track metadata.
+    if !CAPA_BUSCA.load(Ordering::Relaxed) || title.is_empty() || artist.is_empty() { return; }
+    let key = (title.to_string(), artist.to_string());
+    let mut lock = MEDIA_DURATION_LOOKUP.lock().unwrap();
+    let state = lock.get_or_insert_with(DurationLookup::default);
+    if state.pending.as_ref() == Some(&key) || state.active.as_ref() == Some(&key)
+        || state.completed.as_ref().is_some_and(|(t, a, _)| t == title && a == artist) { return; }
+    state.pending = Some(key);
+    if state.running { return; }
+    state.running = true;
+    drop(lock);
+    std::thread::spawn(|| loop {
+        let (title, artist) = {
+            let mut lock = MEDIA_DURATION_LOOKUP.lock().unwrap();
+            let state = lock.as_mut().unwrap();
+            let Some(key) = state.pending.take() else { state.active = None; state.running = false; return; };
+            state.active = Some(key.clone());
+            key
+        };
+        let duration = if CAPA_BUSCA.load(Ordering::Relaxed) { comum::rede::music_duration(&title, &artist) } else { None };
+        {
+            let mut lock = MEDIA_DURATION_LOOKUP.lock().unwrap();
+            let state = lock.as_mut().unwrap();
+            state.active = None;
+            state.completed = Some((title, artist, duration));
+        }
+        post(WM_IL_MEDIA, 0, 0);
+    });
+}
+fn metadata_media_duration(title: &str, artist: &str) -> f64 {
+    if !CAPA_BUSCA.load(Ordering::Relaxed) { return 0.0; }
+    MEDIA_DURATION_LOOKUP.lock().unwrap().as_ref().and_then(|state| state.completed.as_ref())
+        .filter(|(t, a, _)| t == title && a == artist).and_then(|(_, _, duration)| *duration).unwrap_or(0.0)
+}
 fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32, f64)>, last_key: &mut String, ret: &mut Retentar) -> Result<()> {
-    let start_now = with_m(|m| m.md.start);
+    let (old_app, old_start) = with_m(|m| (m.md.aumid.clone(), m.md.start));
+    let same_app = ses.SourceAppUserModelId().map(|id| id.to_string() == old_app).unwrap_or(false);
+    let start_now = ses.GetTimelineProperties().and_then(|tl| tl.StartTime()).map(|t| t.Duration as f64 / 1e7).unwrap_or(old_start);
+    let mut accepted_seek = None;
     for (c, v) in cmds {
+        if c == 5 && (!same_app || !v.is_finite() || v < 0.0) { continue; }
         let result = match c {
             1 => ses.TryTogglePlayPauseAsync().and_then(|a| a.get()),
             2 => ses.TrySkipNextAsync().and_then(|a| a.get()),
@@ -987,7 +1038,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
         };
         if c == 5 {
             if !matches!(result, Ok(true)) { log!("ilha: media session rejected seek"); }
-            else { std::thread::sleep(std::time::Duration::from_millis(120)); }
+            else { accepted_seek = Some(v); std::thread::sleep(std::time::Duration::from_millis(120)); }
         }
     }
     use GlobalSystemMediaTransportControlsSessionPlaybackStatus as PS;
@@ -1016,9 +1067,15 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     let (start, end, mut pos) = (tl.StartTime()?.Duration as f64 / 1e7, tl.EndTime()?.Duration as f64 / 1e7, tl.Position()?.Duration as f64 / 1e7);
     out.start = start;
     let seek_end = tl.MaxSeekTime().map(|t| t.Duration as f64 / 1e7).unwrap_or(start);
-    out.len = if end > start { end - start } else if out.can_seek && seek_end > start { seek_end - start } else { 0.0 };
+    let seek_start = tl.MinSeekTime().map(|t| t.Duration as f64 / 1e7).unwrap_or(start);
+    out.seek_min = (seek_start - start).max(0.0);
+    out.seek_max = (seek_end - start).max(0.0);
+    out.range_only = end <= start && out.seek_max > 1.0;
+    out.len = if end > start { end - start } else if out.range_only { out.seek_max } else { 0.0 };
     pos -= start;
-    if out.playing && out.len > 0.0 {
+    out.position_estimated = out.len <= 1.0 && pos <= 0.0;
+    if out.has && (out.len <= 1.0 || out.range_only) { request_media_duration(&out.title, &out.artist); }
+    if out.playing && !out.position_estimated {
         // o app avisa a posição de vez em quando: soma o tempo desde o aviso
         let age = (ticks_now() - tl.LastUpdatedTime()?.UniversalTime) as f64 / 1e7;
         if age > 0.0 && age < 6.0 * 3600.0 {
@@ -1028,24 +1085,21 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     let key = format!("{}\x1f{}\x1f{}", out.title, out.artist, out.aumid);
     let new_track = key != *last_key;
     let agora = anim::now();
-    if out.len <= 1.0 && pos <= 0.0 {
-        // #342: o KuGou manda o TimelineProperties zerado (nem duração, nem posição): o relógio da faixa passa a ser o
-        // nosso, contando desde que ela começou e zerando ao trocar de faixa; apps que informam o tempo não entram aqui
-        static EST: Global<(String, f64, f64, bool)> = Global::new((String::new(), 0.0, 0.0, false));
-        let e = EST.get();
-        if key != e.0 {
-            *e = (key.clone(), 0.0, agora, false);
-        }
-        if e.3 && out.playing {
+    // Keep an explicitly estimated clock only when Windows has no timeline.
+    // Rebase it on a successful seek, and on any real position received later.
+    static EST: Global<(String, f64, f64, bool)> = Global::new((String::new(), 0.0, 0.0, false));
+    let e = EST.get();
+    if key != e.0 { *e = (key.clone(), 0.0, agora, false); }
+    if out.position_estimated {
+        if let Some(v) = accepted_seek.filter(|_| !new_track) { e.1 = v; }
+        else if e.3 {
             let d = (agora - e.2) / 1000.0;
-            if d > 0.0 && d < 6.0 * 3600.0 {
-                e.1 += d;
-            }
+            if d > 0.0 && d < 6.0 * 3600.0 { e.1 += d; }
         }
-        e.2 = agora;
-        e.3 = out.playing;
         pos = e.1;
-    }
+    } else { e.1 = pos.max(0.0); }
+    e.2 = agora;
+    e.3 = out.playing;
     out.pos = if pos < 0.0 { 0.0 } else if out.len > 1.0 { pos.min(out.len) } else { pos };
     out.at = agora;
     let (art_empty, cur_hash) = with_m(|m| (m.md.art.is_empty(), m.art_hash));
@@ -1131,7 +1185,7 @@ fn media_thread() {
                 ret.logo = false;
                 g = MCV.wait_timeout_while(g, std::time::Duration::from_millis(700), |m| !m.as_ref().is_some_and(|m| m.wake)).unwrap().0;
             } else if playing {
-                g = MCV.wait_while(g, |m| !m.as_ref().is_some_and(|m| m.wake)).unwrap();
+                g = MCV.wait_timeout_while(g, std::time::Duration::from_secs(2), |m| !m.as_ref().is_some_and(|m| m.wake)).unwrap().0;
             } else {
                 // nada tocando: olha de novo a cada 2 s (outro app pode ter começado sem virar a sessão "atual")
                 let (g2, to) = MCV.wait_timeout_while(g, std::time::Duration::from_secs(2), |m| !m.as_ref().is_some_and(|m| m.wake)).unwrap();
@@ -8764,8 +8818,11 @@ unsafe fn boring_marquee(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, val
 fn boring_media_length() -> (f64, bool) {
     let m = &s().m;
     if !m.has { return (0.0, false); }
-    if m.len.is_finite() && m.len > 1.0 { (m.len, false) }
-    else { (crate::letra::duracao_faixa(&m.title, &m.artist).max(0.0), true) }
+    if m.len.is_finite() && m.len > 1.0 && !m.range_only { return (m.len, false); }
+    let catalog = metadata_media_duration(&m.title, &m.artist);
+    if catalog > 1.0 { return (catalog, true); }
+    let lyrics = crate::letra::duracao_faixa(&m.title, &m.artist);
+    if lyrics > 1.0 { (lyrics, true) } else { (m.len.max(0.0), true) }
 }
 fn boring_media_pos() -> f64 {
     let st = s();
@@ -8785,7 +8842,11 @@ fn boring_seekable() -> bool {
 fn boring_seek_to(pos: f64) {
     if !boring_seekable() { return; }
     let st = s();
-    st.m.pos = pos.clamp(0.0, boring_media_length().0);
+    let len = boring_media_length().0;
+    let (lo, hi) = if st.m.seek_max > st.m.seek_min && st.m.seek_min < len {
+        (st.m.seek_min, st.m.seek_max.min(len))
+    } else { (0.0, len) };
+    st.m.pos = pos.clamp(lo, hi);
     st.m.at = anim::now();
     if st.foto.is_none() { media_cmd(5, st.m.pos); }
 }
@@ -8808,7 +8869,7 @@ unsafe fn boring_timeline(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, x:
             add_hit(HitId::Seek, rf(x, y - 12.0, r, y + 10.0), 0);
         }
     }
-    let current = if st.m.has { clock_floor(pos) } else { "--:--".into() };
+    let current = if st.m.has { format!("{}{}", if st.m.position_estimated { "~" } else { "" }, clock_floor(pos)) } else { "--:--".into() };
     let duration = if len > 1.0 { format!("{}{}", if estimated { "~" } else { "" }, clock_floor(len)) } else { "--:--".into() };
     text(dc, br, &current, &f.small, rf(x, y + 9.0, x + 64.0, y + 23.0), tint);
     text(dc, br, &duration, &f.small_r, rf(r - 64.0, y + 9.0, r, y + 23.0), tint);
@@ -8843,10 +8904,15 @@ unsafe fn boring_lyrics(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: R
     let phase = anim::ease_out(phase);
     let row = 44.0;
     let cy = b.top + (b.bottom - b.top) * 0.36;
-    let tf = fonte_painel(19.0, DWRITE_FONT_WEIGHT_BOLD);
+    static LYRIC_FORMAT: Global<Option<IDWriteTextFormat>> = Global::new(None);
+    let tf = LYRIC_FORMAT.get().get_or_insert_with(|| {
+        let tf = fmt(19.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+        let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_WRAP);
+        tf
+    }).clone();
     dc.PushAxisAlignedClip(&b, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     for (_, line, offset) in lines {
-        let y = cy + offset as f32 * row + if offset == 0 || offset == -1 { (1.0 - phase) * row * 0.7 } else { 0.0 };
+        let y = cy + offset as f32 * row + (1.0 - phase) * row;
         let rr = rf(b.left + 5.0, y - row / 2.0, b.right - 5.0, y + row / 2.0);
         let alpha = match offset { 0 => 0.50 + 0.50 * phase, -1 => 0.94 - 0.70 * phase, 1 => 0.42, _ => 0.18 };
         // Layer soft displaced glyphs for out-of-focus lines; the active line remains sharp.
@@ -9188,10 +9254,16 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         sym(dc, br, "chevron.left", around(x + 10.0, cy, 12.0, 12.0), WHITE);
         text(dc, br, &tr("Back"), &f.small, rf(x + 23.0, cy - 10.0, back.right, cy + 10.0), WHITE);
         add_hit(HitId::Painel, back, HUB_BACK_ARG);
-        text(dc, br, &tr("Music"), &f.title, rf(back.right + 12.0, cy - 10.0, b.right - 45.0, cy + 10.0), WHITE);
+        let system_hud = st.hud_on && matches!(st.hud, Hud::Vol | Hud::Bri);
         let gx = b.right - 24.0;
+        text(dc, br, &tr("Music"), &f.title, rf(back.right + 12.0, cy - 10.0, b.right - if system_hud { 220.0 } else { 45.0 }, cy + 10.0), WHITE);
         sym(dc, br, "gearshape.fill", around(gx, cy, 14.0, 14.0), GRAY);
         add_hit(HitId::Gear, around(gx, cy, 24.0, 24.0), 0);
+        if system_hud {
+            let r = rf(gx - 182.0, cy - 13.0, gx - 16.0, cy + 13.0);
+            hub_card(dc, br, r, false);
+            draw_boring_hud(dc, br, r, cy, false);
+        }
         return;
     }
     let system_hud = st.hud_on && matches!(st.hud, Hud::Vol | Hud::Bri);
@@ -12495,6 +12567,8 @@ pub fn letra_toggle() {
 /// a linha da letra agora (vazio: sem faixa, sem letra ou desligada)
 pub fn letra_texto() -> String {
     let st = s();
+    // In notch mode lyrics belong to the dedicated music view, not the top bar.
+    if notch() && st.on { return String::new(); }
     if !st.m.has || !st.letra_on || !crate::letra::tem() {
         return String::new();
     }
