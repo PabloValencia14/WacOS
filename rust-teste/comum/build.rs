@@ -102,7 +102,13 @@ fn main() {
     for l in LINGUAS {
         let p = raiz.join(format!("idioma_{l}.inc"));
         println!("cargo:rerun-if-changed={}", p.display());
-        let t = std::fs::read_to_string(&p).unwrap();
+        // Arabic was added to the Rust dictionaries only; preserve all supplemental translations.
+        let t = match std::fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) if l == "ar" && e.kind() == std::io::ErrorKind::NotFound
+                && PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("idioma").join("idioma_ar.inc").is_file() => String::new(),
+            Err(e) => panic!("{}: {e}", p.display()),
+        };
         let t = t.trim_start_matches('\u{feff}');
         let mut v = pares(t);
         // complemento: traduções que entraram no main do C++ depois do ponto do porte (rust-teste/comum/idioma)
