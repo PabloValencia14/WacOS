@@ -574,13 +574,14 @@ pub fn ilha_dinamica() -> Page {
             2 => "notificacao",
             _ => "notch",
         })));
-        // o tamanho da ilha aberta (normal, médio com painel compacto, ou grande)
-        ilha.push(popup("Tamanho ao abrir", &["Normal", "Médio (painel compacto)", "Grande (painel com barra lateral)"], || match setting("ilha_tamanho", "normal").as_str() {
+        // o tamanho da ilha aberta (normal, médio com painel compacto, grande ou Hub)
+        ilha.push(popup("Tamanho ao abrir", &["Normal", "Médio (painel compacto)", "Grande (painel com barra lateral)", "Hub (Bento)"], || match setting("ilha_tamanho", "normal").as_str() {
             "medio" => 1,
             "grande" => 2,
+            "hub" => 3,
             _ => 0,
         }, |i| {
-            set_setting("ilha_tamanho", match i { 1 => "medio", 2 => "grande", _ => "normal" })
+            set_setting("ilha_tamanho", match i { 1 => "medio", 2 => "grande", 3 => "hub", _ => "normal" })
         }));
         ilha.push(popup("Design do painel", &["Limpo (utilitários)", "Estilo Flow (burbuja)", "Assistente (com mascote e IA)", "Hub (Bento)"], || match setting("ilha_painel_estilo", "limpo").as_str() {
             "flow" => 1,

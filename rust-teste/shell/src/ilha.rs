@@ -9527,7 +9527,7 @@ pub fn reload() {
         // Preserve the selectable expanded-panel design, including medium size and Flow style.
         let tam = shell::setting("ilha_tamanho", "normal");
         let panel_design = shell::setting("ilha_painel_estilo", "limpo");
-        st.hub_style = panel_design == "hub";
+        st.hub_style = tam == "hub" || panel_design == "hub";
         a.grande = tam == "grande" || tam == "medio" || st.hub_style;
         a.panel_z = if tam == "medio" { PANEL_Z_MEDIO } else { PANEL_Z_GRANDE };
         st.painel_estilo = panel_design;
