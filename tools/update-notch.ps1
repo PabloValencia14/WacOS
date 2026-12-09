@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
 Update the experimental notch executables and, when included, WacOS Calendar.
-Run from a checkout of fix/flow-live-fancyzones-workarea, feature/boring-notch-completion or feature/google-calendar. No changes to Explorer or registry.
+Run from main or one of the historical experimental branches. No changes to Explorer or registry.
 By default compile first. -Artifacts accepts a directory containing extracted CI binaries.
 -Restore accepts the backup directory printed by a previous run.
 #>
@@ -21,7 +21,7 @@ if ($Restore) {
     $source = (Resolve-Path -LiteralPath $Artifacts).Path
 } else {
     $branch = (git -C $root branch --show-current).Trim()
-    if ($LASTEXITCODE -ne 0 -or $branch -notin @('fix/flow-live-fancyzones-workarea', 'feature/boring-notch-completion', 'feature/google-calendar')) {
+    if ($LASTEXITCODE -ne 0 -or $branch -notin @('fix/flow-live-fancyzones-workarea', 'feature/boring-notch-completion', 'feature/google-calendar', 'main')) {
         throw "Unexpected source branch: $branch"
     }
     # Do not silently discard or overwrite local source modifications.
@@ -29,7 +29,7 @@ if ($Restore) {
     $env:RUSTFLAGS = '-C target-feature=+crt-static'
     $env:CARGO_TARGET_DIR = Join-Path $root 'rust-teste\target'
     $packages = @('-p','wacos-shell','-p','wacos-ajustes','-p','wacos-lembretes')
-    if ($branch -eq 'feature/google-calendar') {
+    if ($branch -in @('feature/google-calendar','main')) {
         $names += 'WacOSCalendar.exe'
         $packages += @('-p','wacos-calendario')
     }
