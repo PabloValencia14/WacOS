@@ -577,6 +577,11 @@ pub fn ilha_dinamica() -> Page {
         if setting("ilha_estilo", "notch") == "notch" {
             ilha.push(toggle("Mostrar clima no notch", is1("ilha_idle_weather", "1"), flag_set_rb("ilha_idle_weather"), ""));
             ilha.push(toggle("Mostrar bateria do computador no notch", is1("ilha_idle_pc_battery", "1"), flag_set_rb("ilha_idle_pc_battery"), ""));
+            ilha.push(toggle("Gestos do notch", is1("ilha_gestos", "1"), flag_set_rb("ilha_gestos"), ""));
+            if setting("ilha_gestos", "1") != "0" {
+                ilha.push(toggle("Fechar o notch com gesto para cima", is1("ilha_gestos_fechar", "1"), flag_set_rb("ilha_gestos_fechar"), ""));
+                ilha.push(slider("Distância do gesto", 16.0, 100.0, || num("ilha_gestos_sensibilidade", "48"), |v| set_setting("ilha_gestos_sensibilidade", &format!("{}", v.round() as i32)), "Menor", "Maior"));
+            }
         } else {
         // o tamanho da ilha aberta (normal, médio com painel compacto, grande ou Hub)
         ilha.push(popup("Tamanho ao abrir", &["Normal", "Médio (painel compacto)", "Grande (painel com barra lateral)", "Hub (Bento)"], || match setting("ilha_tamanho", "normal").as_str() {
