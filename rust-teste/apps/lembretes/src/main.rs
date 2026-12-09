@@ -23,6 +23,7 @@ const ROW: f32 = 40.0;
 const ROW2: f32 = 54.0;
 const PADX: f32 = 22.0;
 const WM_FIELDLOST: u32 = WM_APP + 77;
+const WM_NOTCH_COMPLETE: u32 = WM_APP + 78;
 const S_TODAY: i32 = -1;
 const S_SCHED: i32 = -2;
 const S_ALL: i32 = -3;
@@ -750,6 +751,15 @@ mod repeat_tests {
     }
 }
 
+/// Idempotent for a snapshot: never toggle a completed reminder back or advance a recurring
+/// reminder twice if the notch still displays the old due date.
+fn complete_from_notch(id: i32, due: i64) -> bool {
+    if !a().rems.iter().any(|r| r.id == id && r.due == due && !r.done) { return false; }
+    complete(id);
+    a().last_write = std::fs::metadata(&a().file).and_then(|m| m.modified()).ok();
+    true
+}
+
 fn complete(id: i32) {
     let r = find_rem(id).unwrap();
     if !r.done && r.repeat != 0 && r.due != 0 {
@@ -1047,6 +1057,16 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 return LRESULT(0);
             }
+            WM_NOTCH_COMPLETE => {
+                // The normal application owns the reminder state and its recurrence logic.
+                if a().file != data_path("lembretes.txt") { return LRESULT(0); }
+                if !app2d::s().field.h.0.is_null() { field_close(); }
+                let mt = std::fs::metadata(&a().file).and_then(|m| m.modified()).ok();
+                if mt.is_some() && mt != a().last_write { load(); a().last_write = mt; }
+                let ok = complete_from_notch(w_.0 as i32, l.0 as i64);
+                invalidate();
+                return LRESULT(ok as isize);
+            }
             x if x == WM_APP + 10 => {
                 new_reminder(w_.0 as i32);
                 return LRESULT(0);
@@ -1192,7 +1212,22 @@ fn main() {
     if let Some(p) = arg_valor("--dados") {
         a().file = p.into();
     }
+    if let Some(id) = arg_valor("--notch-complete") {
+        let request = id.parse::<i32>().ok().zip(arg_valor("--notch-due").and_then(|d| d.parse::<i64>().ok()));
+        let Some((id, due)) = request else { std::process::exit(2); };
+        if id <= 0 || due <= 0 || a().file != data_path("lembretes.txt") { std::process::exit(2); }
+        // Delegate to the open instance instead of writing underneath an editor.
+        if let Ok(hwnd) = unsafe { FindWindowW(w!("LembretesJanela"), None) } {
+            if !hwnd.0.is_null() {
+                let sent = unsafe { PostMessageW(hwnd, WM_NOTCH_COMPLETE, WPARAM(id as usize), LPARAM(due as isize)) }.is_ok();
+                std::process::exit(if sent { 0 } else { 1 });
+            }
+        }
+        load();
+        std::process::exit(if complete_from_notch(id, due) { 0 } else { 1 });
+    }
     load();
+    a().last_write = std::fs::metadata(&a().file).and_then(|m| m.modified()).ok();
     a().sel = a().lists[0].id;
     if a().rems.iter().any(|r| !r.done && is_today(r)) {
         a().sel = S_TODAY;
