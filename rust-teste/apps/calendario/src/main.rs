@@ -201,7 +201,7 @@ fn load() {
 }
 
 static GOOGLE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static GOOGLE_RESULT: std::sync::Mutex<Option<Result<String, String>>> = std::sync::Mutex::new(None);
+static GOOGLE_RESULT: std::sync::Mutex<Option<std::result::Result<String, String>>> = std::sync::Mutex::new(None);
 
 fn google_allowed() -> bool { !modo_foto() && arg_valor("--dados").is_none() }
 fn google_reload(force: bool) {
@@ -224,7 +224,7 @@ fn google_reload(force: bool) {
     }
 }
 
-fn google_action(job: impl FnOnce() -> Result<String, String> + Send + 'static) {
+fn google_action(job: impl FnOnce() -> std::result::Result<String, String> + Send + 'static) {
     use std::sync::atomic::Ordering;
     if GOOGLE_BUSY.swap(true, Ordering::AcqRel) { return; }
     let window = wnd().0 as usize;
