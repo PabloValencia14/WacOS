@@ -1100,7 +1100,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     } else { e.1 = pos.max(0.0); }
     e.2 = agora;
     e.3 = out.playing;
-    out.pos = if pos < 0.0 { 0.0 } else if out.len > 1.0 { pos.min(out.len) } else { pos };
+    out.pos = if pos < 0.0 { 0.0 } else if out.len > 1.0 && !out.range_only { pos.min(out.len) } else { pos };
     out.at = agora;
     let (art_empty, cur_hash) = with_m(|m| (m.md.art.is_empty(), m.art_hash));
     let need_art = new_track || art_empty;
@@ -8516,7 +8516,7 @@ unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrus
     let list = rf(b.left, b.top + 48.0, b.right, b.bottom);
     add_hit(HitId::BoringCalendarList, list, 0);
     let account = rf(b.left, b.bottom + 3.0, b.right, b.bottom + 22.0);
-    let label = if comum::google_calendar::connected() { tr("Google Calendar · Settings") } else { tr("Google Calendar · Connect") };
+    let label = if !shell::foto() && comum::google_calendar::connected() { tr("Google Calendar · Settings") } else { tr("Google Calendar · Connect") };
     text(dc, br, &label, &f.small_c, account, if hover(HitId::BoringCalendarOpen, -2) { WHITE } else { GRAY });
     add_hit(HitId::BoringCalendarOpen, account, -2);
     if items.is_empty() {
@@ -8790,7 +8790,7 @@ unsafe fn draw_boring_device_ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorB
 // Boring Notch home: artwork beside song information, flat timeline and transport.
 // The device row is the requested Windows-only addition; no device data in the closed view.
 fn boring_home_base_h() -> f32 {
-    (BORING_OPEN_H - s().bar_pt - 6.0).max(152.0)
+    (BORING_OPEN_H - s().bar_pt - 6.0).max(160.0)
 }
 
 /// Marquee measured with DirectWrite, clipped to one line, holding at the start before each pass.
@@ -8870,7 +8870,8 @@ unsafe fn boring_timeline(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, x:
         }
     }
     let current = if st.m.has { format!("{}{}", if st.m.position_estimated { "~" } else { "" }, clock_floor(pos)) } else { "--:--".into() };
-    let duration = if len > 1.0 { format!("{}{}", if estimated { "~" } else { "" }, clock_floor(len)) } else { "--:--".into() };
+    let range_only = st.m.range_only && metadata_media_duration(&st.m.title, &st.m.artist) <= 1.0 && crate::letra::duracao_faixa(&st.m.title, &st.m.artist) <= 1.0;
+    let duration = if len > 1.0 { format!("{}{}", if range_only { "≥" } else if estimated { "~" } else { "" }, clock_floor(len)) } else { "--:--".into() };
     text(dc, br, &current, &f.small, rf(x, y + 9.0, x + 64.0, y + 23.0), tint);
     text(dc, br, &duration, &f.small_r, rf(r - 64.0, y + 9.0, r, y + 23.0), tint);
 }
@@ -8893,7 +8894,9 @@ unsafe fn boring_music_waves(dc: &ID2D1DeviceContext, b: RectF) {
 unsafe fn boring_lyrics(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let st = s();
     let pos = boring_media_pos();
-    let lines = crate::letra::janela(&st.m.title, &st.m.artist, pos);
+    let lines = if st.foto.is_some() {
+        vec![(66.0, "Example line fading away".into(), -1), (73.0, "The current line stays clear".into(), 0), (79.0, "The next line drifts into view".into(), 1), (86.0, "A final example line".into(), 2)]
+    } else { crate::letra::janela(&st.m.title, &st.m.artist, pos) };
     if lines.is_empty() {
         text(dc, br, &tr("No synchronized lyrics available"), &fonts().small_c, b, GRAY);
         return;
@@ -8912,6 +8915,7 @@ unsafe fn boring_lyrics(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: R
     }).clone();
     dc.PushAxisAlignedClip(&b, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     for (_, line, offset) in lines {
+        if line.is_empty() { continue; }
         let y = cy + offset as f32 * row + (1.0 - phase) * row;
         let rr = rf(b.left + 5.0, y - row / 2.0, b.right - 5.0, y + row / 2.0);
         let alpha = match offset { 0 => 0.50 + 0.50 * phase, -1 => 0.94 - 0.70 * phase, 1 => 0.42, _ => 0.18 };
@@ -12623,6 +12627,13 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
     let musica = || Media { has: true, playing: true, can_seek: true, can_shuffle: true, can_repeat: true, title: tr("Música de exemplo"), artist: tr("Artista"), tint: col(1.0, 0.55, 0.45, 1.0), pos: 74.0, len: 213.0, at: anim::now(), ..Default::default() };
     match modo {
         "musica" => st.m = musica(),
+        "boring-music" | "boring-music-lyrics" => {
+            st.m = musica();
+            st.open_on = true;
+            st.tab = TAB_HOME;
+            st.hub_music = true;
+            st.letra_on = modo == "boring-music-lyrics";
+        }
         "boring-shelf" => {
             st.open_on = true;
             st.tab = TAB_SHELF;
