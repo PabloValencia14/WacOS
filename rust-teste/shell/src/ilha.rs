@@ -423,6 +423,7 @@ enum HitId {
     BoringCalendarOpen,
     BoringMeetingJoin,
     BoringShelfPreview,
+    BoringShelfSelect,
     BoringShelfRemove,
     BoringShelfShare,
     BoringMirror,
@@ -1491,7 +1492,10 @@ fn rate(bps: f64) -> String {
 fn shelf_file() -> String {
     menubar::known_folder(&FOLDERID_RoamingAppData) + "\\Shell\\estante.txt"
 }
+// Selection is keyed by path, not by a shifting grid index.
+static BORING_SHELF_SELECTION: Mutex<Vec<String>> = Mutex::new(Vec::new());
 fn shelf_save() {
+    BORING_SHELF_SELECTION.lock().unwrap().retain(|p| s().shelf.contains(p));
     if shell::foto() {
         return;
     }
@@ -1504,6 +1508,7 @@ fn shelf_save() {
     }
 }
 fn shelf_load() {
+    BORING_SHELF_SELECTION.lock().unwrap().clear();
     let st = s();
     st.shelf.clear();
     let Ok(b) = std::fs::read(shelf_file()) else { return };
@@ -3342,7 +3347,7 @@ fn add_hit(id: HitId, r: RectF, arg: i32) {
 }
 fn hover(id: HitId, arg: i32) -> bool {
     let st = s();
-    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo | HitId::T3Thread | HitId::T3PromptOpt | HitId::T3PromptApprove | HitId::BoringCalendarDay | HitId::BoringMeetingJoin | HitId::BoringShelfPreview | HitId::BoringShelfRemove | HitId::BoringMediaSkip))
+    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo | HitId::T3Thread | HitId::T3PromptOpt | HitId::T3PromptApprove | HitId::BoringCalendarDay | HitId::BoringMeetingJoin | HitId::BoringShelfPreview | HitId::BoringShelfSelect | HitId::BoringShelfRemove | HitId::BoringMediaSkip))
 }
 fn layer_op(dc: &ID2D1DeviceContext, op: f32, mask: Option<ID2D1Geometry>, opb: Option<ID2D1Brush>, bounds: RectF) {
     let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, geometricMask: std::mem::ManuallyDrop::new(mask), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: op, opacityBrush: std::mem::ManuallyDrop::new(opb), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
@@ -8452,7 +8457,10 @@ unsafe fn draw_boring_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.09)));
     dc.FillEllipse(&ell(pt(l + 53.0, top + 36.0), 27.5, 27.5), br);
     sym(dc, br, "square.and.arrow.up", around(l + 53.0, top + 36.0, 32.0, 32.0), WHITE);
-    text(dc, br, &tr("Compartilhar"), &f.small_c, rf(l, top + 70.0, l + 106.0, top + 90.0), GRAY);
+    let selection = BORING_SHELF_SELECTION.lock().unwrap().clone();
+    let selected_count = st.shelf.iter().filter(|p| selection.contains(p)).count();
+    let share_label = if selected_count > 0 { format!("{} ({})", tr("Compartilhar"), selected_count) } else { tr("Compartilhar") };
+    text(dc, br, &share_label, &f.small_c, rf(l, top + 70.0, l + 106.0, top + 90.0), GRAY);
     add_hit(HitId::BoringShelfShare, share, 0);
     let l = area.left;
     if st.shelf.is_empty() {
@@ -8467,9 +8475,10 @@ unsafe fn draw_boring_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
             let cell = rf(x + 2.0, y, x + width - 2.0, y + 84.0);
             if cell.bottom < viewport.top || cell.top > viewport.bottom { continue; }
             let path = st.shelf[i].clone();
+            let selected = selection.contains(&path);
             let cx = (cell.left + cell.right) / 2.0;
-            if hover(HitId::Shelf, i as i32) {
-                br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08)));
+            if selected || hover(HitId::Shelf, i as i32) {
+                br.SetColor(&tinta(&if selected { col(ac.r, ac.g, ac.b, 0.18) } else { col(1.0, 1.0, 1.0, 0.08) }));
                 dc.FillRoundedRectangle(&comum::rr(cell, 12.0, 12.0), br);
             }
             if let Some(bmp) = shelf_icon(&rt, &path) {
@@ -8481,6 +8490,12 @@ unsafe fn draw_boring_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
             }
             text(dc, br, path.rsplit('\\').next().unwrap_or(&path), &f.small_c, rf(cell.left + 2.0, y + 47.0, cell.right - 2.0, y + 65.0), WHITE);
             add_hit(HitId::Shelf, rf(cell.left, cell.top, cell.right, y + 65.0), i as i32);
+            let select_center = pt(cell.right - 9.0, cell.top + 9.0);
+            br.SetColor(&tinta(&if selected { ac } else { GRAY }));
+            if selected { dc.FillEllipse(&ell(select_center, 7.0, 7.0), br); }
+            else { dc.DrawEllipse(&ell(select_center, 7.0, 7.0), br, 1.3, None); }
+            if selected { sym(dc, br, "checkmark", around(select_center.x, select_center.y, 9.0, 9.0), WHITE); }
+            add_hit(HitId::BoringShelfSelect, around(select_center.x, select_center.y, 20.0, 20.0), i as i32);
             for (id, icon, dx) in [(HitId::BoringShelfPreview, "eye", -13.0), (HitId::BoringShelfRemove, "xmark", 13.0)] {
                 let control = around(cx + dx, y + 74.0, 23.0, 18.0);
                 sym(dc, br, icon, around(cx + dx, y + 74.0, 11.0, 11.0), GRAY);
@@ -10043,9 +10058,21 @@ fn click_hit(h: Hit, p: Ponto) {
                 update();
             }
         }
+        HitId::BoringShelfSelect => {
+            if let Some(path) = st.shelf.get(h.arg.max(0) as usize).cloned() {
+                let mut selected = BORING_SHELF_SELECTION.lock().unwrap();
+                if let Some(i) = selected.iter().position(|p| *p == path) { selected.remove(i); }
+                else { selected.push(path); }
+                drop(selected);
+                update();
+            }
+        }
         HitId::BoringShelfShare => {
             if !st.shelf.is_empty() && st.foto.is_none() {
-                if let Err(e) = ilha_share::show(st.wnd, st.shelf.clone()) {
+                let selected = BORING_SHELF_SELECTION.lock().unwrap().clone();
+                let paths: Vec<String> = st.shelf.iter().filter(|p| selected.is_empty() || selected.contains(p)).cloned().collect();
+                if paths.is_empty() { return; }
+                if let Err(e) = ilha_share::show(st.wnd, paths) {
                     log!("ilha: compartilhamento indisponível: {e}");
                 }
             }
