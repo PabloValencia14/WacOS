@@ -1050,3 +1050,7 @@
 
 { L"Mostrar clima no notch", L"Show weather in the notch" },
 { L"Mostrar bateria do computador no notch", L"Show computer battery in the notch" },
+
+{ L"Gestos do notch", L"Notch gestures" },
+{ L"Fechar o notch com gesto para cima", L"Close the notch with an upward gesture" },
+{ L"Distância do gesto", L"Gesture distance" },
