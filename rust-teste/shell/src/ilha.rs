@@ -12164,11 +12164,20 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
             st.tab = TAB_T3;
             st.t3.server_alive = true;
             st.t3.active_runs = 1;
+            st.t3.threads = vec![t3code::ActiveThread {
+                thread_id: "example".into(), title: "Review notch layout".into(), project_name: "Example project".into(),
+                provider: "openai".into(), model: "GPT".into(), run_status: "running".into(), started_hhmm: "12:00".into(),
+                elapsed: "2m".into(), branch: "example-branch".into(), activity: "Reviewing".into(),
+                last_action: "Read example file".into(), activity_feed: vec![t3code::ActivityEntry { kind: "fileChange".into(), verb: "Review".into(), detail: "example.rs".into(), running: true }],
+                plan_done: 1, plan_total: 2, current_step: "Validate layout".into(),
+                plan_steps: vec![t3code::PlanStep { status: "completed".into(), text: "Inspect layout".into() }, t3code::PlanStep { status: "in_progress".into(), text: "Validate layout".into() }],
+                subagent_count: 0, pending_requests: 0, pending_kind: String::new(), is_delegated: false, is_recent: false,
+            }];
         }
         "boring-clip" => {
             st.open_on = true;
             st.tab = TAB_CLIP;
-            st.clips = vec!["Example clipboard entry".into(), "Another example clipboard entry".into()];
+            st.clips = VecDeque::from(["Example clipboard entry".into(), "Another example clipboard entry".into()]);
         }
         "boring-hud-open" => {
             st.m = musica();
