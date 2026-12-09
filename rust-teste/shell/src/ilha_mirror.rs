@@ -1,5 +1,6 @@
 //! Opt-in webcam mirror. Frames are local, ephemeral, and never written to disk.
 use comum::windows::core::*;
+use comum::windows::Devices::Enumeration::{DeviceClass, DeviceInformation};
 use comum::windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, BitmapSize, SoftwareBitmap};
 use comum::windows::Media::Capture::{MediaCapture, MediaCaptureInitializationSettings, MediaCaptureMemoryPreference, MediaCaptureSharingMode, StreamingCaptureMode};
 use comum::windows::Media::Capture::Frames::{MediaFrameReaderStartStatus, MediaFrameSourceKind};
@@ -22,6 +23,29 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 static STATUS: AtomicU8 = AtomicU8::new(0); // off, starting, running, unavailable
 static FRAME: Mutex<Option<Arc<Frame>>> = Mutex::new(None);
 static CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+// Plain strings can cross threads; WinRT capture objects stay on the worker.
+static CAMERAS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static SELECTED: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn camera_choice() -> Option<(String, usize)> {
+    let cameras = CAMERAS.lock().unwrap();
+    let selected = SELECTED.lock().unwrap();
+    let name = cameras.iter().find(|(id, _)| Some(id) == selected.as_ref())?.1.clone();
+    Some((name, cameras.len()))
+}
+
+pub fn next_camera() {
+    if !active() { return; }
+    {
+        let cameras = CAMERAS.lock().unwrap();
+        if cameras.len() < 2 { return; }
+        let mut selected = SELECTED.lock().unwrap();
+        let index = cameras.iter().position(|(id, _)| Some(id) == selected.as_ref()).unwrap_or(0);
+        *selected = Some(cameras[(index + 1) % cameras.len()].0.clone());
+    }
+    stop();
+    start();
+}
 
 pub fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 pub fn status() -> u8 { STATUS.load(Ordering::Acquire) }
@@ -59,6 +83,25 @@ fn capture(generation: u64) -> Result<()> {
     let capture = MediaCapture::new()?;
     let result = (|| -> Result<()> {
         let settings = MediaCaptureInitializationSettings::new()?;
+        // Enumerate only after the user explicitly enables the mirror.
+        if let Ok(devices) = DeviceInformation::FindAllAsyncDeviceClass(DeviceClass::VideoCapture).and_then(|op| op.get()) {
+            let cameras: Vec<(String, String)> = devices.into_iter().filter_map(|d| {
+                if !d.IsEnabled().ok()? { return None; }
+                Some((d.Id().ok()?.to_string(), d.Name().ok()?.to_string()))
+            }).collect();
+            if !current(generation) { return Ok(()); }
+            let mut list = CAMERAS.lock().unwrap();
+            let mut selected = SELECTED.lock().unwrap();
+            if !cameras.iter().any(|(id, _)| Some(id) == selected.as_ref()) {
+                *selected = cameras.first().map(|(id, _)| id.clone());
+            }
+            *list = cameras;
+            if let Some(id) = selected.as_ref() {
+                settings.SetVideoDeviceId(&HSTRING::from(id.as_str()))?;
+            }
+        } else {
+            CAMERAS.lock().unwrap().clear();
+        }
         settings.SetStreamingCaptureMode(StreamingCaptureMode::Video)?;
         settings.SetMemoryPreference(MediaCaptureMemoryPreference::Cpu)?;
         settings.SetSharingMode(MediaCaptureSharingMode::SharedReadOnly)?;
