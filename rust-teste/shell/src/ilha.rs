@@ -8721,14 +8721,16 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         if enabled { add_hit(id, around(bx, cy, gap.min(30.0), 28.0), arg); }
     }
     let utility_y = y + 116.0;
-    for (id, icon, offset, enabled, arg) in [
-        (HitId::BoringMediaSkip, "gobackward.15", -2.0, len > 0.0 && st.m.has, -15),
-        (HitId::Shuf, "captions.bubble.fill", -1.0, st.m.has, 0),
-        (HitId::BoringMediaVolume, "speaker.wave.2.fill", 0.0, true, 0),
-        (HitId::Out, "airplay.audio", 1.0, true, 0),
-        (HitId::BoringMediaSkip, "goforward.15", 2.0, len > 0.0 && st.m.has, 15),
-    ] {
-        let bx = cx + offset * gap;
+    let utility: Vec<_> = [
+        (HitId::BoringMediaSkip, "gobackward.15", "ilha_media_skip", len > 0.0 && st.m.has, -15),
+        (HitId::Shuf, "captions.bubble.fill", "ilha_media_lyrics", st.m.has, 0),
+        (HitId::BoringMediaVolume, "speaker.wave.2.fill", "ilha_media_volume", true, 0),
+        (HitId::Out, "airplay.audio", "ilha_media_output", true, 0),
+        (HitId::BoringMediaSkip, "goforward.15", "ilha_media_skip", len > 0.0 && st.m.has, 15),
+    ].into_iter().filter(|(_, _, key, _, _)| shell::setting(key, "1") != "0").collect();
+    let center = utility.len().saturating_sub(1) as f32 / 2.0;
+    for (index, (id, icon, _, enabled, arg)) in utility.into_iter().enumerate() {
+        let bx = cx + (index as f32 - center) * gap;
         let c = if !enabled { GRAY2 } else if id == HitId::Shuf && st.letra_on { tint } else if hover(id, arg) { WHITE } else { GRAY };
         sym(dc, br, icon, around(bx, utility_y, 14.0, 14.0), c);
         if enabled { add_hit(id, around(bx, utility_y, gap.min(30.0), 24.0), arg); }
