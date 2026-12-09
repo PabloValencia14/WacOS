@@ -589,6 +589,22 @@ pub fn tem() -> bool {
 pub fn duracao() -> f64 {
     MX.lock().unwrap().as_ref().map(|e| e.linhas.last().map(|l| e.dur.max(l.t + 1.0)).unwrap_or(e.dur)).unwrap_or(0.0)
 }
+/// Small time-aligned window for the dedicated music view. Never use another song's lyrics.
+pub fn janela(titulo: &str, artista: &str, pos: f64) -> Vec<(f64, String, i32)> {
+    let g = MX.lock().unwrap();
+    let Some(e) = g.as_ref() else { return Vec::new() };
+    if e.carga_t != titulo || e.carga_a != artista { return Vec::new(); }
+    let at = e.linhas.partition_point(|l| l.t <= pos) as i32 - 1;
+    let first = (at - 2).max(0) as usize;
+    e.linhas.iter().enumerate().skip(first).take(7)
+        .filter(|(_, l)| !l.s.is_empty())
+        .map(|(i, l)| (l.t, l.s.clone(), i as i32 - at)).collect()
+}
+pub fn duracao_faixa(titulo: &str, artista: &str) -> f64 {
+    let g = MX.lock().unwrap();
+    g.as_ref().filter(|e| e.carga_t == titulo && e.carga_a == artista)
+        .map(|e| e.dur).unwrap_or(0.0)
+}
 /// a linha da letra na posição pos (na introdução, a primeira frase)
 pub fn texto(pos: f64) -> String {
     let g = MX.lock().unwrap();
