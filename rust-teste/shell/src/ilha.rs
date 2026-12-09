@@ -419,6 +419,8 @@ enum HitId {
     FlowFocus,
     BoringCalendarDay,
     BoringCalendarList,
+    BoringReminderComplete,
+    BoringCalendarOpen,
     BoringShelfPreview,
     BoringShelfRemove,
     BoringShelfShare,
@@ -4927,9 +4929,11 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
         let cw = ((r - l) - gap * (cols as f32 - 1.0)) / cols as f32;
         let ch = 64.0;
         let sel = st.t3_sel.min(st.t3.threads.len() - 1);
-        for (i, th) in st.t3.threads.iter().take(cols).enumerate() {
-            let x0 = l + i as f32 * (cw + gap);
-            let card = rf(x0, y, x0 + cw, y + ch);
+        let count = if notch() { st.t3.threads.len() } else { cols };
+        for (i, th) in st.t3.threads.iter().take(count).enumerate() {
+            let x0 = l + (i % cols) as f32 * (cw + gap);
+            let y0 = y + (i / cols) as f32 * (ch + gap);
+            let card = rf(x0, y0, x0 + cw, y0 + ch);
             let is_sel = i == sel;
             let q = hover(HitId::T3Thread, 100 + i as i32);
             let (badge, bc) = t3_status_label(th);
@@ -4952,7 +4956,7 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
             text(dc, br, &foot, &fonte_painel(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(card.left + 19.0, card.bottom - 18.0, card.right - 8.0, card.bottom - 4.0), bc);
             add_hit(HitId::T3Thread, card, 100 + i as i32);
         }
-        y += ch + 8.0;
+        y += ((count + cols - 1) / cols) as f32 * (ch + 8.0);
         br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08)));
         dc.FillRectangle(&rf(l, y, r, y + 1.0), br);
         y += 8.0;
@@ -8215,6 +8219,7 @@ fn expanded_natural_content_h() -> f32 {
         }
         TAB_HOME => if st.m.has { PANEL_H0 } else { 300.0 },
         TAB_FLOW => flow_panel_natural_h(&st.flow.recent, &st.flow.live.preview),
+        TAB_T3 if notch() => 332.0 + ((st.t3.threads.len().saturating_add(2) / 3).saturating_sub(1)) as f32 * 72.0,
         TAB_T3 => 400.0,
         TAB_TIMER => if st.t_run { 320.0 } else { 360.0 },
         TAB_CLIP => if st.clips.is_empty() { 180.0 } else { (84.0 + st.clips.len() as f32 * 56.0).max(180.0) },
@@ -8345,10 +8350,20 @@ unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrus
     } else {
         for (row, item) in items.iter().skip(first).take(3).enumerate() {
             let y = b.top + 49.0 + row as f32 * 22.0;
-            br.SetColor(&tinta(&if item.reminder { ORANGE } else { ac }));
-            dc.FillRoundedRectangle(&comum::rr(rf(b.left + 2.0, y + 3.0, b.left + 5.0, y + 18.0), 1.5, 1.5), br);
-            text(dc, br, &item.title, &f.small, rf(b.left + 10.0, y, b.right - 52.0, y + 20.0), WHITE);
-            text(dc, br, &item.time, &f.small_r, rf(b.right - 54.0, y, b.right - 2.0, y + 20.0), GRAY);
+            let row = rf(b.left, y, b.right, y + 22.0);
+            let name_x = if item.reminder { b.left + 21.0 } else { b.left + 10.0 };
+            if item.reminder {
+                br.SetColor(&tinta(&ORANGE));
+                dc.DrawEllipse(&ell(pt(b.left + 8.0, y + 11.0), 6.0, 6.0), br, 1.7, None);
+                if item.id > 0 { add_hit(HitId::BoringReminderComplete, rf(b.left, y, b.left + 18.0, y + 22.0), item.id); }
+            } else {
+                br.SetColor(&tinta(&ac));
+                dc.FillRoundedRectangle(&comum::rr(rf(b.left + 2.0, y + 3.0, b.left + 5.0, y + 18.0), 1.5, 1.5), br);
+                add_hit(HitId::BoringCalendarOpen, row, item.id);
+            }
+            let time_width = if item.reminder { 40.0 } else { 77.0 };
+            text(dc, br, &item.title, &f.small, rf(name_x, y, b.right - time_width - 4.0, y + 20.0), WHITE);
+            text(dc, br, &item.time, &f.small_r, rf(b.right - time_width, y, b.right - 2.0, y + 20.0), GRAY);
         }
     }
 }
@@ -9823,6 +9838,19 @@ fn click_hit(h: Hit, p: Ponto) {
             BORING_AGENDA_SCROLL.store(0, Ordering::Relaxed);
         }
         HitId::BoringCalendarList => {}
+        HitId::BoringReminderComplete => {
+            if st.foto.is_none() {
+                let item = BORING_AGENDA_CACHE.lock().unwrap().as_ref().and_then(|(_, _, items)| items.iter().find(|i| i.reminder && i.id == h.arg).cloned());
+                if let Some(item) = item {
+                    shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), comum::nomes::EXE_REMINDERS), &format!("--notch-complete {} --notch-due {}", item.id, item.due), "", SW_HIDE);
+                    *BORING_AGENDA_CACHE.lock().unwrap() = None;
+                }
+            }
+        }
+        HitId::BoringCalendarOpen => {
+            close();
+            shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), comum::nomes::EXE_CALENDAR), "", "", SW_SHOWNORMAL);
+        }
         HitId::BoringShelfPreview => {
             if let Some(path) = st.shelf.get(h.arg.max(0) as usize).cloned() {
                 close();
@@ -10998,7 +11026,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         paint();
                         return LRESULT(0);
                     }
-                    if hit.id == HitId::BoringCalendarList {
+                    if matches!(hit.id, HitId::BoringCalendarList | HitId::BoringReminderComplete | HitId::BoringCalendarOpen) {
                         let day = BORING_DAY.load(Ordering::Relaxed);
                         let limit = boring_agenda(day).len().saturating_sub(3) as i32;
                         let cur = BORING_AGENDA_SCROLL.load(Ordering::Relaxed);
