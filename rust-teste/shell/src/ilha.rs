@@ -43,7 +43,7 @@ use comum::*;
 use crate::bloqueio;
 use crate::som;
 use crate::mesa;
-use crate::{anim, apps, central, liquid, log, menubar, shell, tray, ui};
+use crate::{anim, apps, central, liquid, log, menubar, shell, tray, ui, widgets};
 
 #[path = "flow.rs"]
 mod flow;
@@ -7006,12 +7006,12 @@ fn expanded_max_viewport_h() -> f32 {
         return HUB_DETAIL_TOTAL_H;
     }
     unsafe {
-        let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        let mon = mon_ilha();
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(mon, &mut mi).as_bool() {
             return HUB_DETAIL_TOTAL_H;
         }
-        let scale = ui::scale(st.wnd).max(0.5);
+        let scale = sc().max(0.5);
         let start_y = mi.rcMonitor.top + (DESVIO_Y.load(Ordering::Relaxed) as f32 * scale).round() as i32;
         let available = (mi.rcWork.bottom - start_y) as f32 / scale;
         let chrome = top_off() + head_h() + if notch() { 4.0 } else { 6.0 };
@@ -7144,7 +7144,7 @@ fn expanded_natural_content_h() -> f32 {
     match st.tab {
         TAB_HOME if notch() => {
             let devices = central::bluetooth_batteries().len();
-            let rows = devices.div_ceil(4);
+            let rows = (devices + 3) / 4;
             (BORING_OPEN_H - st.bar_pt - 6.0).max(140.0) + rows as f32 * 46.0
         }
         TAB_HOME => if st.m.has { PANEL_H0 } else { 300.0 },
@@ -7251,6 +7251,7 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let layout = expanded_layout();
     let viewport = rf(b.left, b.top, b.right, b.top + (b.bottom - b.top).min(layout.viewport_h).max(0.0));
     let scroll = st.panel_scroll.clamp(0.0, layout.max_scroll);
+    st.panel_scroll = scroll;
     let old_clip = *HIT_CLIP.get();
     let hit = hit_space_rect(viewport);
     *HIT_CLIP.get() = Some(old_clip.map(|old| clip_hit_rect(old, hit)).unwrap_or(hit));
@@ -7573,7 +7574,7 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
     if eh < 1.0 {
         layer_op(dc, eh, None, None, INF);
     }
-    draw_header_com(dc, br, b, notch());
+    draw_header_com(dc, br, b, notch() && st.tab == TAB_HOME);
     if eh < 1.0 {
         dc.PopLayer();
     }
@@ -8857,9 +8858,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     if ac != st.bat_ac || low {
                         st.bat_ac = ac;
                         st.bat_pct = pct;
-                        show_hud(Hud::Bat, 2500);
+                        if !notch() || idle_pc_battery() { show_hud(Hud::Bat, 2500); }
                     }
                     st.bat_pct = pct;
+                    if notch() && st.mode == Mode::Idle && !st.running { paint(); }
                 }
             }
             return LRESULT(1);
@@ -9809,7 +9811,7 @@ pub fn reload() {
     st.notes_on = shell::setting("ilha_notificacoes", "1") != "0";
     st.vol_on = shell::setting("ilha_volume", "1") != "0";
     st.copy_on = shell::setting("ilha_copiado", "1") != "0";
-    st.hover_open = shell::setting("ilha_passar", "1") != "0";
+    st.hover_open = ns == Style::Notch || shell::setting("ilha_passar", "1") != "0";
     // a posição e o "aparecer com a barra oculta" (Discord, 04/12/2026); ver DESVIO_Y e NO_TOPO
     NO_TOPO.store(shell::setting("ilha_no_topo", "0") == "1" && shell::setting("barra_ocultar", "0") == "1", Ordering::Relaxed);
     let dy = shell::setting("ilha_desvio_y", "0").trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 200.0).round() as i32;
