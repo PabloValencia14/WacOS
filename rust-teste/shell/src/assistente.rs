@@ -550,11 +550,12 @@ fn fuso_min() -> i64 {
 /// minutos desde 1970 (UTC) da meia-noite local de hoje + dias
 fn meia_noite(dias_depois: i64) -> i64 {
     let st = unsafe { GetLocalTime() };
-    (dias_de(st.wYear as i64, st.wMonth as i64, st.wDay as i64) + dias_depois) * 1440 - fuso_min()
+    let (year, month, day) = data_de(dias_de(st.wYear as i64, st.wMonth as i64, st.wDay as i64) + dias_depois);
+    comum::app2d::to_min(&comum::windows::Win32::Foundation::SYSTEMTIME { wYear: year as u16, wMonth: month as u16, wDay: day as u16, ..Default::default() })
 }
 fn hm(minutos: i64) -> String {
-    let m = (minutos + fuso_min()).rem_euclid(1440);
-    format!("{:02}:{:02}", m / 60, m % 60)
+    let t = comum::app2d::from_min(minutos);
+    format!("{:02}:{:02}", t.wHour, t.wMinute)
 }
 struct Ev {
     ini: i64,
@@ -634,12 +635,19 @@ fn meeting_url(text: &str) -> Option<String> {
 /// Read meeting links from local calendar event titles or notes. No network request.
 pub fn notch_meeting_links() -> std::collections::HashMap<i32, String> {
     if crate::shell::foto() { return Default::default(); }
-    le_tsv("calendario.txt").into_iter().filter_map(|c| {
+    let mut links: std::collections::HashMap<i32, String> = le_tsv("calendario.txt").into_iter().filter_map(|c| {
         if c.len() < 6 || c[0] != "E" { return None; }
         let id = c[1].parse::<i32>().ok()?;
         let url = c.get(7).and_then(|notes| meeting_url(notes)).or_else(|| meeting_url(&c[5]))?;
         Some((id, url))
-    }).collect()
+    }).collect();
+    let google = comum::google_calendar::snapshot();
+    let hidden = comum::google_calendar::hidden_calendars();
+    links.extend(google.events.iter().filter(|e| !hidden.contains(&e.calendar)).filter_map(|e| {
+        let url = meeting_url(&e.notes).or_else(|| meeting_url(&e.title))?;
+        Some((e.id, url))
+    }));
+    links
 }
 
 #[cfg(test)]
@@ -686,6 +694,16 @@ pub fn notch_agenda(offset: i32) -> Vec<NotchAgendaItem> {
         items.push((start.max(de), NotchAgendaItem {
             title: c[5].clone(), time: if c[4] == "1" { tr("o dia todo") } else { format!("{}–{}", hm(start), hm(end)) }, reminder: false,
             id: c[1].parse().unwrap_or(0), due: start,
+        }));
+    }
+    // Keep Google events in the native agenda only; never inject them into AI prompts.
+    let google = comum::google_calendar::snapshot();
+    let hidden = comum::google_calendar::hidden_calendars();
+    for e in google.events.iter().filter(|e| !hidden.contains(&e.calendar) && e.start < ate && e.end > de) {
+        items.push((e.start.max(de), NotchAgendaItem {
+            title: e.title.clone(),
+            time: if e.all_day { tr("o dia todo") } else { format!("{}–{}", hm(e.start), hm(e.end)) },
+            reminder: false, id: e.id, due: e.start,
         }));
     }
     for c in le_tsv("lembretes.txt") {
