@@ -58,24 +58,71 @@ fn query(address: u64, uuid: [u8;16]) -> Option<Vec<BtBatteryPart>> {
         let mut err = 0i32; let mut len = 4;
         if unsafe { bt_getopt(s.0, 0xffff, 0x1007, &mut err, &mut len) } != 0 || err != 0 { return None }
     }
+    let battery = request(s.0, 6, 1)?;
+    let wearing = request(s.0, 9, 2).and_then(|p| parse_wearing(&p));
+    let mut parts = parse_payload(&battery)?;
+    // Charging is not evidence that a bud is available for listening. The wear
+    // query distinguishes out-of-ear from inside-case/disconnected.
+    parts.retain(|p| match p.label.as_str() {
+        "Left" | "Right" => {
+            let index = if p.label == "Left" { 0 } else { 1 };
+            match wearing.as_ref().and_then(|w| w[index]) {
+                Some(1 | 3 | 5 | 7) => true,
+                Some(0 | 4) => false,
+                _ => battery_raw(&battery, index + 1).is_some_and(|v| v & 0x80 == 0),
+            }
+        }
+        _ => true,
+    });
+    Some(parts)
+}
+
+fn request(s: usize, cmd: u8, seq: u8) -> Option<Vec<u8>> {
     let deadline = Instant::now()+Duration::from_secs(2);
-    let packet = [0xaa, 7, 0, 0, 6, 1, 1, 0, 0];
+    let packet = [0xaa, 7, 0, 0, cmd, 1, seq, 0, 0];
     let mut sent = 0;
     while sent < packet.len() {
-        if !ready(s.0, true, deadline) { return None }
-        let n = unsafe { bt_send(s.0, packet[sent..].as_ptr(), (packet.len()-sent) as i32, 0) };
+        if !ready(s, true, deadline) { return None }
+        let n = unsafe { bt_send(s, packet[sent..].as_ptr(), (packet.len()-sent) as i32, 0) };
         if n <= 0 { return None } sent += n as usize;
     }
     let mut bytes = Vec::new(); let mut chunk = [0u8; 512];
-    while bytes.len() < 8192 && ready(s.0, false, deadline) {
-        let n = unsafe { bt_recv(s.0, chunk.as_mut_ptr(), chunk.len() as i32, 0) };
+    while bytes.len() < 8192 && ready(s, false, deadline) {
+        let n = unsafe { bt_recv(s, chunk.as_mut_ptr(), chunk.len() as i32, 0) };
         if n <= 0 { break }
         bytes.extend_from_slice(&chunk[..n as usize]);
-        if let Some(parts) = parse_frames(&bytes) { return Some(parts) }
+        if let Some(payload) = frame_payload(&bytes, cmd, seq) { return Some(payload) }
     }
     None
 }
 
+fn component_pairs(payload: &[u8]) -> Option<&[u8]> {
+    for skip in [0, 1] {
+        let p = payload.get(skip..)?;
+        let Some(&count) = p.first() else { continue; };
+        if skip == 1 && payload.first() != Some(&0) { continue; }
+        if !(1..=3).contains(&count) || p.len() != 1 + 2 * count as usize { continue; }
+        let mut seen = [false; 3];
+        if p[1..].chunks_exact(2).all(|pair| {
+            if !(1..=3).contains(&pair[0]) { return false; }
+            let i = (pair[0] - 1) as usize;
+            if seen[i] { return false; }
+            seen[i] = true;
+            true
+        }) { return Some(&p[1..]); }
+    }
+    None
+}
+fn battery_raw(payload: &[u8], index: usize) -> Option<u8> {
+    component_pairs(payload)?.chunks_exact(2).find(|p| p[0] as usize == index).map(|p| p[1])
+}
+fn parse_wearing(payload: &[u8]) -> Option<[Option<u8>; 3]> {
+    let mut out = [None; 3];
+    for p in component_pairs(payload)?.chunks_exact(2) {
+        if matches!(p[1], 0 | 1 | 3 | 4 | 5 | 7) { out[(p[0] - 1) as usize] = Some(p[1]); }
+    }
+    Some(out)
+}
 fn parse_payload(payload: &[u8]) -> Option<Vec<BtBatteryPart>> {
     let p = if payload.first() == Some(&0) && payload.len() >= 2 { &payload[1..] } else { payload };
     let count = *p.first()? as usize;
@@ -88,11 +135,11 @@ fn parse_payload(payload: &[u8]) -> Option<Vec<BtBatteryPart>> {
         let level = pair[1] & 0x7f;
         if level > 100 { return None }
         // Zero with no charging flag can mean unknown (closed case).
-        if pair[1] != 0 { levels[i] = Some(level); }
+        if level != 0 { levels[i] = Some(level); }
     }
     Some(levels.iter().zip(["Left", "Right", "Case"]).filter_map(|(level, label)| level.map(|v| BtBatteryPart { label: label.to_string(), level: v as i32 })).collect())
 }
-fn parse_frames(bytes: &[u8]) -> Option<Vec<BtBatteryPart>> {
+fn frame_payload(bytes: &[u8], cmd: u8, seq: u8) -> Option<Vec<u8>> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != 0xaa { i+=1; continue }
@@ -103,8 +150,8 @@ fn parse_frames(bytes: &[u8]) -> Option<Vec<BtBatteryPart>> {
         }
         if !done || !(7..=4096).contains(&len) { i+=1; continue }
         let f=bytes.get(pos..pos+len)?;
-        if f[..2]==[0,0] && f[2..4]==[6,0x81] && f[4]==1 && u16::from_le_bytes([f[5],f[6]]) as usize==len-7 {
-            if let Some(p)=parse_payload(&f[7..]) { return Some(p) }
+        if f[..2]==[0,0] && f[2..4]==[cmd,0x81] && f[4]==seq && u16::from_le_bytes([f[5],f[6]]) as usize==len-7 {
+            return Some(f[7..].to_vec())
         }
         i=pos+len;
     }
@@ -112,12 +159,15 @@ fn parse_frames(bytes: &[u8]) -> Option<Vec<BtBatteryPart>> {
 }
 type Cache = HashMap<u64,(Instant,Option<Vec<BtBatteryPart>>)>;
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-pub fn read(name: &str, address: u64) -> Option<Vec<BtBatteryPart>> {
+pub fn supported(name: &str) -> bool {
     let model: String = name.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    if !matches!(model.as_str(), "realmebudsair7pro" | "realmeair7pro") { return None }
+    matches!(model.as_str(), "realmebudsair7pro" | "realmeair7pro")
+}
+pub fn read(name: &str, address: u64) -> Option<Vec<BtBatteryPart>> {
+    if !supported(name) { return None }
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some((at, parts))=cache.lock().unwrap().get(&address) {
-        if at.elapsed() < Duration::from_secs(if parts.is_some() {60} else {120}) { return parts.clone() }
+        if at.elapsed() < Duration::from_secs(if parts.is_some() {8} else {20}) { return parts.clone() }
     }
     // GUIDs 0000079A-D102-11E1-9B23-00025B00A5A5, 00001107-D102-11E1-9B23-00025B00A5A5.
     let ids=[
@@ -125,7 +175,7 @@ pub fn read(name: &str, address: u64) -> Option<Vec<BtBatteryPart>> {
         [0x07,0x11,0,0,0x02,0xd1,0xe1,0x11,0x9b,0x23,0,2,0x5b,0,0xa5,0xa5],
         [0x01,0x11,0,0,0,0,0,0x10,0x80,0,0,0x80,0x5f,0x9b,0x34,0xfb],
     ];
-    let parts=ids.into_iter().find_map(|uuid| query(address,uuid)).filter(|p| !p.is_empty());
+    let parts=ids.into_iter().find_map(|uuid| query(address,uuid));
     let mut c=cache.lock().unwrap(); c.retain(|_,(t,_)| t.elapsed()<Duration::from_secs(600));
     c.insert(address,(Instant::now(),parts.clone())); parts
 }
@@ -140,7 +190,10 @@ mod tests {
     }
     #[test] fn frame_and_status_variant() {
         let packet=[0xaa,11,0,0,6,0x81,1,4,0,0,1,2,91];
-        assert!(parse_frames(&packet[..8]).is_none());
-        assert_eq!(parse_frames(&packet).unwrap()[0].level,91);
+        assert!(frame_payload(&packet[..8], 6, 1).is_none());
+        assert_eq!(parse_payload(&frame_payload(&packet, 6, 1).unwrap()).unwrap()[0].level,91);
+        assert_eq!(parse_wearing(&[0,3,1,3,2,4,3,4]), Some([Some(3), Some(4), Some(4)]));
+        assert_eq!(parse_wearing(&[1,1,5]), Some([Some(5), None, None]));
+        assert!(parse_payload(&[1,3,0x80]).unwrap().is_empty());
     }
 }
