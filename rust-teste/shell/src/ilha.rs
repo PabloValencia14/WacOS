@@ -8461,6 +8461,10 @@ unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrus
     let first = first.min(items.len().saturating_sub(3));
     let list = rf(b.left, b.top + 48.0, b.right, b.bottom);
     add_hit(HitId::BoringCalendarList, list, 0);
+    let account = rf(b.left, b.bottom + 3.0, b.right, b.bottom + 22.0);
+    let label = if comum::google_calendar::connected() { tr("Google Calendar · Settings") } else { tr("Google Calendar · Connect") };
+    text(dc, br, &label, &f.small_c, account, if hover(HitId::BoringCalendarOpen, -2) { WHITE } else { GRAY });
+    add_hit(HitId::BoringCalendarOpen, account, -2);
     if items.is_empty() {
         sym(dc, br, "calendar.badge.checkmark", around((b.left + b.right) / 2.0, b.top + 75.0, 22.0, 22.0), GRAY);
         text(dc, br, &tr("No events or reminders"), &f.small_c, rf(b.left, b.top + 88.0, b.right, b.top + 106.0), GRAY);
@@ -8626,41 +8630,85 @@ struct BoringBatteryTile {
     part: String,
     level: i32,
     icon: Option<&'static str>,
+    right_level: Option<i32>,
+    ear: u8, // 0 generic, 1 left, 2 right, 3 both, 4 case
 }
 fn boring_battery_tiles() -> Vec<BoringBatteryTile> {
-    if crate::shell::foto() {
-        return if crate::foto::exemplo() {
-            vec![
-                BoringBatteryTile { name: "Example earbuds".into(), part: tr("Left"), level: 78, icon: Some("earbuds") },
-                BoringBatteryTile { name: "Example earbuds".into(), part: tr("Right"), level: 56, icon: Some("earbuds") },
-                BoringBatteryTile { name: "Example earbuds".into(), part: tr("Case"), level: 92, icon: Some("battery.100percent") },
-                BoringBatteryTile { name: "Example mouse".into(), part: String::new(), level: 17, icon: Some("computermouse.fill") },
-            ]
-        } else { Vec::new() };
-    }
     let mut tiles = Vec::new();
+    if crate::shell::foto() {
+        if crate::foto::exemplo() {
+            tiles.push(BoringBatteryTile { name: "Example earbuds".into(), part: String::new(), level: 78, icon: None, right_level: Some(56), ear: 3 });
+            tiles.push(BoringBatteryTile { name: "Example earbuds".into(), part: tr("Case"), level: 92, icon: None, right_level: None, ear: 4 });
+            tiles.push(BoringBatteryTile { name: "Example mouse".into(), part: String::new(), level: 17, icon: Some("computermouse.fill"), right_level: None, ear: 0 });
+        }
+        return tiles;
+    }
     for device in central::bluetooth_batteries() {
         if device.parts.is_empty() {
             if (0..=100).contains(&device.battery) {
-                tiles.push(BoringBatteryTile { name: device.name, part: String::new(), level: device.battery, icon: Some("battery.50percent") });
+                tiles.push(BoringBatteryTile { name: device.name, part: String::new(), level: device.battery, icon: Some("battery.50percent"), right_level: None, ear: 0 });
             }
             continue;
         }
+        let mut left = None;
+        let mut right = None;
+        let mut case = None;
         for (i, part) in device.parts.iter().enumerate() {
+            if !(0..=100).contains(&part.level) { continue; }
             let lower = part.label.to_lowercase();
-            // The component identity must come from the characteristic description,
-            // never from the characteristic order or the model name.
-            let (label, icon) = match lower.as_str() {
-                "left" | "left earbud" | "left headphone" => (tr("Left"), Some("earbuds")),
-                "right" | "right earbud" | "right headphone" => (tr("Right"), Some("earbuds")),
-                "case" | "charging case" => (tr("Case"), Some("battery.100percent")),
-                "" => (format!("{} {}", tr("Bateria"), i + 1), Some("battery.50percent")),
-                _ => (part.label.clone(), Some("battery.50percent")),
-            };
-            tiles.push(BoringBatteryTile { name: device.name.clone(), part: label, level: part.level, icon });
+            match lower.as_str() {
+                "left" | "left earbud" | "left headphone" => left = Some(part.level),
+                "right" | "right earbud" | "right headphone" => right = Some(part.level),
+                "case" | "charging case" => case = Some(part.level),
+                _ => tiles.push(BoringBatteryTile { name: device.name.clone(), part: if lower.is_empty() { format!("{} {}", tr("Bateria"), i + 1) } else { part.label.clone() }, level: part.level, icon: Some("battery.50percent"), right_level: None, ear: 0 }),
+            }
+        }
+        match (left, right) {
+            (Some(l), Some(r)) => tiles.push(BoringBatteryTile { name: device.name.clone(), part: String::new(), level: l, icon: None, right_level: Some(r), ear: 3 }),
+            (Some(l), None) => tiles.push(BoringBatteryTile { name: device.name.clone(), part: tr("Left"), level: l, icon: None, right_level: None, ear: 1 }),
+            (None, Some(r)) => tiles.push(BoringBatteryTile { name: device.name.clone(), part: tr("Right"), level: r, icon: None, right_level: None, ear: 2 }),
+            _ => {}
+        }
+        if let Some(level) = case {
+            tiles.push(BoringBatteryTile { name: device.name.clone(), part: tr("Case"), level, icon: None, right_level: None, ear: 4 });
         }
     }
     tiles
+}
+
+unsafe fn boring_ear_icon(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, ear: u8) {
+    br.SetColor(&tinta(&WHITE));
+    if ear == 4 {
+        let r = rf(c.x - 6.0, c.y - 4.5, c.x + 6.0, c.y + 4.5);
+        dc.DrawRoundedRectangle(&comum::rr(r, 2.4, 2.4), br, 1.15, None);
+        dc.DrawLine(pt(r.left, c.y - 1.0), pt(r.right, c.y - 1.0), br, 0.9, None);
+        return;
+    }
+    for side in [1u8, 2] {
+        if ear != 3 && ear != side { continue; }
+        let sign = if side == 1 { -1.0 } else { 1.0 };
+        let x = c.x + if ear == 3 { sign * 3.2 } else { 0.0 };
+        dc.FillEllipse(&ell(pt(x, c.y - 2.0), 2.7, 2.3), br);
+        let stem_x = x + sign * 1.1;
+        dc.DrawLine(pt(stem_x, c.y - 0.7), pt(stem_x, c.y + 4.0), br, 2.3, redondo().as_ref());
+    }
+}
+
+unsafe fn boring_half_ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, start: f32, fraction: f32, color: Cor) {
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction <= 0.0 { return; }
+    let rad = 12.0;
+    let end = start + (std::f32::consts::PI - 0.18) * fraction;
+    if let Ok(g) = ui::d2d().CreatePathGeometry() {
+        if let Ok(sk) = g.Open() {
+            sk.BeginFigure(pt(c.x + rad * start.cos(), c.y + rad * start.sin()), D2D1_FIGURE_BEGIN_HOLLOW);
+            sk.AddArc(&D2D1_ARC_SEGMENT { point: pt(c.x + rad * end.cos(), c.y + rad * end.sin()), size: D2D_SIZE_F { width: rad, height: rad }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: D2D1_ARC_SIZE_SMALL });
+            sk.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sk.Close();
+            br.SetColor(&tinta(&color));
+            dc.DrawGeometry(&g, br, 2.5, redondo().as_ref());
+        }
+    }
 }
 
 unsafe fn draw_boring_device_ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, pct: i32) {
@@ -8983,12 +9031,19 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         let x = l + (i % 4) as f32 * cell + 18.0;
         let cy = base_y + (i / 4) as f32 * 46.0 + 17.0;
         if cy + 14.0 < viewport.top || cy - 14.0 > viewport.bottom { continue; }
-        draw_boring_device_ring(dc, br, pt(x, cy), d.level);
-        if let Some(icon) = d.icon {
-            sym(dc, br, icon, around(x, cy, 12.0, 12.0), WHITE);
-        }
+        let center = pt(x, cy);
+        if let Some(right) = d.right_level {
+            let left_angle = std::f32::consts::FRAC_PI_2 + 0.09;
+            let right_angle = -std::f32::consts::FRAC_PI_2 + 0.09;
+            for (angle, level) in [(left_angle, d.level), (right_angle, right)] {
+                boring_half_ring(dc, br, center, angle, 1.0, col(1.0, 1.0, 1.0, 0.20));
+                boring_half_ring(dc, br, center, angle, level as f32 / 100.0, if level <= 20 { RED } else { GREEN });
+            }
+        } else { draw_boring_device_ring(dc, br, center, d.level); }
+        if d.ear != 0 { boring_ear_icon(dc, br, center, d.ear); }
+        else if let Some(icon) = d.icon { sym(dc, br, icon, around(x, cy, 12.0, 12.0), WHITE); }
         text(dc, br, &d.name, &f.small, rf(x + 19.0, cy - 13.0, x + cell - 22.0, cy + 1.0), WHITE);
-        let value = if d.part.is_empty() { format!("{}%", d.level) } else { format!("{} · {}%", d.part, d.level) };
+        let value = if let Some(right) = d.right_level { format!("L {}% · R {}%", d.level, right) } else if d.part.is_empty() { format!("{}%", d.level) } else { format!("{} · {}%", d.part, d.level) };
         text(dc, br, &value, &f.small, rf(x + 19.0, cy + 1.0, x + cell - 22.0, cy + 15.0), GRAY);
     }
     dc.PopAxisAlignedClip();
@@ -10230,7 +10285,7 @@ fn click_hit(h: Hit, p: Ponto) {
         }
         HitId::BoringCalendarOpen => {
             close();
-            shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), comum::nomes::EXE_CALENDAR), "", "", SW_SHOWNORMAL);
+            shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), comum::nomes::EXE_CALENDAR), if h.arg == -2 { "--google-calendar" } else { "" }, "", SW_SHOWNORMAL);
         }
         HitId::BoringShelfPreview => {
             if let Some(path) = st.shelf.get(h.arg.max(0) as usize).cloned() {
