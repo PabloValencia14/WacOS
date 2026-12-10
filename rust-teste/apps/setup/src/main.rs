@@ -810,6 +810,21 @@ fn close_everything() -> bool {
             }
         }
     }
+    // Captura de Tela mantém uma janela de mensagem oculta; WM_CLOSE pode destruí-la sem encerrar o loop.
+    // Use o protocolo de saída do próprio app para que o processo residente termine corretamente.
+    if running("WacOSScreenshot.exe") {
+        let captura = format!("{}\\bin\\WacOSScreenshot.exe", p().dest);
+        if exists(&captura) {
+            run_wait(&captura, "/sair", 10000, true);
+        }
+        if !wait_gone("WacOSScreenshot.exe", 10000) {
+            fail(&t("Feche a Captura de Tela do WacOS e tente novamente.", "Close WacOS Screenshot and try again."));
+            if !running("WacOSShell.exe") {
+                ensure_explorer();
+            }
+            return false;
+        }
+    }
     let app_pids: Vec<u32> = OUR_PROCS.iter().flat_map(|exe| pids(exe)).collect();
     request_close_pids(&app_pids);
     if !wait_our_apps_gone(20000) {
