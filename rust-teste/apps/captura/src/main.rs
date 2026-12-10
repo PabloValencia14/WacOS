@@ -1730,11 +1730,14 @@ fn start_recording(rect: RECT) -> bool {
     let size = format!("{}x{}", width & !1, height & !1);
     let offset_x = rect.left.to_string();
     let offset_y = rect.top.to_string();
+    // Shared launch anchor for video and WASAPI. gdigrab's first captured
+    // frame can arrive later, so this aligns audio approximately to launch.
+    let capture_epoch = Instant::now();
     let child = Command::new(exe)
         .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "gdigrab", "-framerate", "30", "-draw_mouse", "1", "-offset_x", &offset_x, "-offset_y", &offset_y, "-video_size", &size, "-i", "desktop", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &video_path])
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let Ok(mut child) = child else { notify_record(5, 0); return false; };
-    let audio = match record_audio::AudioRecording::start(a().rec_mic, a().rec_system, &audio_dir) {
+    let audio = match record_audio::AudioRecording::start(a().rec_mic, a().rec_system, &audio_dir, capture_epoch) {
         Ok(audio) => audio,
         Err(_) => {
             let _ = child.kill();
@@ -1754,7 +1757,7 @@ fn start_recording(rect: RECT) -> bool {
         notify_record(5, 0);
         return false;
     }
-    a().recording = Some(Record { child, path, video_path, audio_dir, audio, started: Instant::now(), paused_total: Duration::ZERO, paused_since: None, paused: false });
+    a().recording = Some(Record { child, path, video_path, audio_dir, audio, started: capture_epoch, paused_total: Duration::ZERO, paused_since: None, paused: false });
     unsafe { SetTimer(a().msg, T_RECORD, 1000, None); }
     notify_record(1, 0);
     true
