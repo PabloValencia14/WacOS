@@ -8,7 +8,7 @@ const SUB_TEMAS: usize = 11;
 /// a descrição curta de cada tema
 fn tema_desc(i: usize) -> String {
     tr(match i {
-        0 => "Fundo fosco, contornos precisos e acento lima; sem brilho",
+        0 => "Liso, cinza e discreto, como os apps da Apple",
         1 => "Manchas de cor, degradês e o brilho da Siri",
         2 => "Preto puro, só contornos e ícones vazados",
         3 => "Azul-marinho, ícones redondos e destaque cheio",
