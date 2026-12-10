@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use comum::windows::core::GUID;
 use comum::windows::Win32::Media::Audio::*;
@@ -34,7 +34,7 @@ pub struct AudioRecording {
 
 impl AudioRecording {
     /// Starts the requested sources and waits for each WASAPI endpoint to become active.
-    pub fn start(mic: bool, system: bool, folder: &Path) -> Result<Self, String> {
+    pub fn start(mic: bool, system: bool, folder: &Path, capture_epoch: Instant) -> Result<Self, String> {
         if !mic && !system {
             return Ok(Self { sources: Vec::new() });
         }
@@ -57,7 +57,7 @@ impl AudioRecording {
             let (ready_tx, ready_rx) = mpsc::sync_channel(1);
             let worker = thread::Builder::new()
                 .name(format!("wacos-audio-{}", kind.label()))
-                .spawn(move || capture_source(kind, flow, path, worker_stop, worker_paused, ready_tx));
+                .spawn(move || capture_source(kind, flow, path, worker_stop, worker_paused, capture_epoch, ready_tx));
             let worker = match worker {
                 Ok(worker) => worker,
                 Err(error) => {
@@ -141,6 +141,7 @@ fn capture_source(
     path: PathBuf,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    capture_epoch: Instant,
     ready: mpsc::SyncSender<Result<(), String>>,
 ) -> Result<PathBuf, String> {
     let com_result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() };
@@ -149,7 +150,7 @@ fn capture_source(
         let _ = ready.send(Err(message.clone()));
         return Err(message);
     }
-    let outcome = unsafe { capture_wasapi(kind, flow, &path, &stop, &paused, ready) };
+    let outcome = unsafe { capture_wasapi(kind, flow, &path, &stop, &paused, capture_epoch, ready) };
     unsafe { CoUninitialize() };
     outcome.map(|()| path)
 }
@@ -160,6 +161,7 @@ unsafe fn capture_wasapi(
     path: &Path,
     stop: &AtomicBool,
     paused: &AtomicBool,
+    capture_epoch: Instant,
     ready: mpsc::SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
     let result = (|| -> Result<(), String> {
@@ -213,8 +215,23 @@ unsafe fn capture_wasapi(
             CoTaskMemFree(Some(mix_format as *const _));
             return Err(format!("No se pudo activar {}: {error}", kind.label()));
         }
+        // WAV has no capture timestamp. Prefix silence from the shared FFmpeg
+        // launch epoch to this endpoint's start so its samples keep that offset.
+        let preroll_frames = (capture_epoch.elapsed().as_nanos() * fmt.nSamplesPerSec as u128) / 1_000_000_000;
+        let preroll_bytes = preroll_frames.saturating_mul(block_align as u128);
+        if preroll_bytes > MAX_RIFF_DATA as u128 {
+            let _ = client.Stop();
+            CoTaskMemFree(Some(mix_format as *const _));
+            return Err("La inicialización de audio superó el límite de tamaño WAV (4 GB).".to_owned());
+        }
+        let preroll_bytes = preroll_bytes as u64;
+        if let Err(error) = write_silence(&mut file, preroll_bytes) {
+            let _ = client.Stop();
+            CoTaskMemFree(Some(mix_format as *const _));
+            return Err(format!("No se pudo alinear el inicio del WAV de {}: {error}", kind.label()));
+        }
         let _ = ready.send(Ok(()));
-        let mut bytes_written = 0u64;
+        let mut bytes_written = preroll_bytes;
         let mut buffer_error = None;
         while !stop.load(Ordering::Acquire) {
             match capture.GetNextPacketSize() {
@@ -278,6 +295,16 @@ unsafe fn capture_wasapi(
     })();
     if let Err(error) = &result { let _ = ready.send(Err(error.clone())); }
     result
+}
+
+fn write_silence(file: &mut File, mut byte_count: u64) -> std::io::Result<()> {
+    const ZERO_CHUNK: [u8; 64 * 1024] = [0; 64 * 1024];
+    while byte_count > 0 {
+        let chunk = byte_count.min(ZERO_CHUNK.len() as u64) as usize;
+        file.write_all(&ZERO_CHUNK[..chunk])?;
+        byte_count -= chunk as u64;
+    }
+    Ok(())
 }
 
 fn create_wav(path: &Path, mix_format: *mut WAVEFORMATEX, fmt: WAVEFORMATEX, block_align: usize) -> Result<File, String> {
