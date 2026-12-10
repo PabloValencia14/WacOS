@@ -98,6 +98,8 @@ pub struct PromptOption {
 pub struct PendingPrompt {
     pub request_id: String,
     pub thread_id: String,
+    /// Root thread used only for display; prompts still reply to `thread_id`.
+    pub root_thread_id: String,
     pub kind: String,
     pub header: String,
     pub question: String,
@@ -111,6 +113,8 @@ pub struct Snapshot {
     pub active_runs: usize,
     pub running_subagents: usize,
     pub pending_requests: usize,
+    /// Root conversation selected for the compact notch strip.
+    pub active_root_thread_id: String,
     pub threads: Vec<ActiveThread>,
     pub pending_prompts: Vec<PendingPrompt>,
 }
@@ -503,6 +507,41 @@ fn json_object_field(json: &str, target_key: &str) -> Option<String> {
     }
 }
 
+fn json_object_raw_field<'a>(json: &'a str, target_key: &str) -> Option<&'a str> {
+    let b = json.as_bytes();
+    let mut i = 0;
+    skip_ws(b, &mut i);
+    if *b.get(i)? != b'{' {
+        return None;
+    }
+    i += 1;
+    loop {
+        skip_ws(b, &mut i);
+        if *b.get(i)? == b'}' {
+            return None;
+        }
+        let key = parse_json_str(b, &mut i)?;
+        skip_ws(b, &mut i);
+        if *b.get(i)? != b':' {
+            return None;
+        }
+        i += 1;
+        skip_ws(b, &mut i);
+        if key == target_key {
+            let start = i;
+            skip_json_val(b, &mut i)?;
+            return Some(json[start..i].trim());
+        }
+        skip_json_val(b, &mut i)?;
+        skip_ws(b, &mut i);
+        match *b.get(i)? {
+            b',' => i += 1,
+            b'}' => return None,
+            _ => return None,
+        }
+    }
+}
+
 fn json_model_from_run(payload: &str) -> String {
     if let Some(ms) = json_object_field(payload, "modelSelection") {
         if let Some(m) = json_object_field(&ms, "model") {
@@ -510,6 +549,97 @@ fn json_model_from_run(payload: &str) -> String {
         }
     }
     String::new()
+}
+
+fn thread_root_id_from_payload(thread_id: &str, payload: &str) -> (String, bool) {
+    let lineage = json_object_field(payload, "lineage").unwrap_or_default();
+    let is_subagent = json_object_field(&lineage, "relationshipToParent").as_deref() == Some("subagent");
+    if !is_subagent {
+        return (thread_id.to_string(), false);
+    }
+    let root = json_object_field(&lineage, "rootThreadId")
+        .filter(|root| !root.trim().is_empty() && root.trim() != "null")
+        .or_else(|| json_object_field(&lineage, "parentThreadId").filter(|root| !root.trim().is_empty() && root.trim() != "null"))
+        .unwrap_or_default();
+    (root, true)
+}
+
+fn subagent_parent(db: &Db<'_>, thread_id: &str) -> Option<String> {
+    db.prepare(
+        "SELECT thread_id FROM orchestration_v2_projection_subagents \
+         WHERE child_thread_id = ?1 OR provider_thread_id = ?1 \
+         ORDER BY updated_at DESC LIMIT 1",
+    ).and_then(|st| {
+        let _ = st.bind_str(1, thread_id);
+        if st.step_row() { Some(st.col_str(0)) } else { None }
+    }).filter(|parent| !parent.is_empty() && parent != thread_id)
+}
+
+fn thread_payload(db: &Db<'_>, thread_id: &str) -> Option<String> {
+    db.prepare(
+        "SELECT COALESCE(payload_json, '') FROM orchestration_v2_projection_threads \
+         WHERE thread_id = ?1 LIMIT 1",
+    ).and_then(|st| {
+        let _ = st.bind_str(1, thread_id);
+        if st.step_row() { Some(st.col_str(0)) } else { None }
+    })
+}
+
+fn resolve_thread_root(db: &Db<'_>, thread_id: &str, payload: &str) -> (String, bool) {
+    let (_, payload_marks_subagent) = thread_root_id_from_payload(thread_id, payload);
+    let has_subagent_relation = subagent_parent(db, thread_id).is_some();
+    let is_subagent = payload_marks_subagent
+        || thread_id.starts_with("thread:delegated-task:")
+        || has_subagent_relation;
+    if !is_subagent {
+        return (thread_id.to_string(), false);
+    }
+
+    let mut current = thread_id.to_string();
+    let mut current_payload = payload.to_string();
+    let mut current_payload_known = !payload.trim().is_empty();
+    let mut visited = HashSet::new();
+    for _ in 0..16 {
+        if !visited.insert(current.clone()) {
+            break;
+        }
+        let (candidate, payload_marks_subagent) = thread_root_id_from_payload(&current, &current_payload);
+        let parent = subagent_parent(db, &current);
+        let current_is_subagent = payload_marks_subagent
+            || current.starts_with("thread:delegated-task:")
+            || parent.is_some();
+        if !current_is_subagent && current != thread_id && current_payload_known {
+            return (current, true);
+        }
+
+        if payload_marks_subagent && !candidate.is_empty() && candidate != current {
+            current = candidate;
+        } else if let Some(parent) = parent {
+            current = parent;
+        } else {
+            break;
+        }
+        let Some(next_payload) = thread_payload(db, &current) else {
+            current_payload.clear();
+            current_payload_known = false;
+            continue;
+        };
+        current_payload = next_payload;
+        current_payload_known = true;
+    }
+    (String::new(), true)
+}
+
+fn thread_metadata(db: &Db<'_>, thread_id: &str) -> (String, String) {
+    db.prepare(
+        "SELECT COALESCE(t.title, ''), COALESCE(p.title, '') \
+         FROM orchestration_v2_projection_threads t \
+         LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+         WHERE t.thread_id = ?1 LIMIT 1",
+    ).and_then(|st| {
+        let _ = st.bind_str(1, thread_id);
+        if st.step_row() { Some((st.col_str(0), st.col_str(1))) } else { None }
+    }).unwrap_or_default()
 }
 
 // ================= caminhos e vida do servidor T3 Code
@@ -659,37 +789,57 @@ fn elapsed_since_iso(iso: &str) -> String {
 }
 
 fn parse_plan_summary(payload: &str) -> (usize, usize, String, Vec<PlanStep>) {
-    let mut total = 0usize;
+    let Some(raw_steps) = json_object_raw_field(payload, "steps") else {
+        return (0, 0, String::new(), Vec::new());
+    };
+    let bytes = raw_steps.as_bytes();
+    let mut i = 0usize;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'[') {
+        return (0, 0, String::new(), Vec::new());
+    }
+    i += 1;
+
     let mut done = 0usize;
+    let mut total = 0usize;
     let mut current = String::new();
     let mut steps = Vec::new();
-    let mut pos = 0usize;
-    while let Some(idx) = payload[pos..].find("\"status\":\"") {
-        let rest = &payload[pos + idx + 10..];
-        let Some(end) = rest.find('"') else { break };
-        let status = &rest[..end];
-        if matches!(status, "completed" | "in_progress" | "pending") {
-            total += 1;
-            if status == "completed" {
-                done += 1;
+    loop {
+        skip_ws(bytes, &mut i);
+        match bytes.get(i) {
+            Some(&b']') | None => break,
+            Some(&b',') => {
+                i += 1;
+                continue;
             }
-            let win_start = (pos + idx).saturating_sub(240);
-            let win_end = (pos + idx + 240).min(payload.len());
-            let slice = &payload[win_start..win_end];
-            let step_txt = json_object_field(slice, "step")
-                .or_else(|| json_object_field(slice, "title"))
-                .unwrap_or_default();
-            if current.is_empty() && status == "in_progress" && !step_txt.is_empty() {
-                current = step_txt.clone();
-            }
-            if !step_txt.is_empty() && steps.len() < 4 {
-                steps.push(PlanStep {
-                    status: status.to_string(),
-                    text: step_txt,
-                });
-            }
+            _ => {}
         }
-        pos += idx + 10 + end;
+        let start = i;
+        if skip_json_val(bytes, &mut i).is_none() {
+            break;
+        }
+        let Some(item) = raw_steps.get(start..i) else { break };
+        let Some(status) = json_object_field(item, "status") else { continue };
+        let status = match status.as_str() {
+            "completed" => "completed",
+            "running" | "in_progress" => "in_progress",
+            "pending" => "pending",
+            _ => continue,
+        };
+        total += 1;
+        if status == "completed" {
+            done += 1;
+        }
+        let text = json_object_field(item, "text")
+            .or_else(|| json_object_field(item, "step"))
+            .or_else(|| json_object_field(item, "title"))
+            .unwrap_or_default();
+        if current.is_empty() && status == "in_progress" {
+            current = text.clone();
+        }
+        if !text.trim().is_empty() {
+            steps.push(PlanStep { status: status.to_string(), text });
+        }
     }
     (done, total, current, steps)
 }
@@ -838,10 +988,12 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
 
     // 1. Execuções ativas
     let mut active_runs = 0usize;
+    let mut active_root_thread_id = String::new();
+    let mut fallback_root_thread_id = String::new();
     let mut active_run_ids: HashMap<String, String> = HashMap::new();
     if let Some(st) = db.prepare(
         "SELECT r.thread_id, r.status, COALESCE(t.title, ''), COALESCE(p.title, ''), r.payload_json, \
-                COALESCE(r.provider, ''), COALESCE(r.requested_at, ''), r.run_id, COALESCE(p.workspace_root, '') \
+                COALESCE(r.provider, ''), COALESCE(r.requested_at, ''), r.run_id, COALESCE(p.workspace_root, ''), COALESCE(t.payload_json, '') \
          FROM orchestration_v2_projection_runs r \
          LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id \
          LEFT JOIN projection_projects p ON p.project_id = t.project_id \
@@ -860,13 +1012,31 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
             let req_at = st.col_str(6);
             let run_id = st.col_str(7);
             let ws_root = st.col_str(8);
+            let thread_payload = st.col_str(9);
             if tid.is_empty() {
                 continue;
             }
             active_runs += 1;
             active_run_ids.entry(tid.clone()).or_insert(run_id);
-            ensure_thread(&mut threads_map, &mut order, &tid, &title, &project);
-            if let Some(t) = threads_map.get_mut(&tid) {
+            let (display_tid, is_subagent) = resolve_thread_root(&db, &tid, &thread_payload);
+            if display_tid.is_empty() {
+                continue;
+            }
+            let (display_title, display_project) = if is_subagent {
+                thread_metadata(&db, &display_tid)
+            } else {
+                (title, project)
+            };
+            if active_root_thread_id.is_empty() && !is_subagent {
+                active_root_thread_id = display_tid.clone();
+            } else if fallback_root_thread_id.is_empty() && is_subagent {
+                fallback_root_thread_id = display_tid.clone();
+            }
+            ensure_thread(&mut threads_map, &mut order, &display_tid, &display_title, &display_project);
+            if let Some(t) = threads_map.get_mut(&display_tid) {
+                if is_subagent {
+                    continue;
+                }
                 if t.run_status.is_empty() {
                     t.run_status = status;
                 }
@@ -894,7 +1064,7 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
     // 2. Subagentes em execução
     let mut running_subagents = 0usize;
     if let Some(st) = db.prepare(
-        "SELECT s.thread_id, COALESCE(t.title, ''), COALESCE(p.title, '') \
+        "SELECT s.thread_id, COALESCE(t.title, ''), COALESCE(p.title, ''), COALESCE(t.payload_json, '') \
          FROM orchestration_v2_projection_subagents s \
          LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = s.thread_id \
          LEFT JOIN projection_projects p ON p.project_id = t.project_id \
@@ -904,18 +1074,28 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
             let tid = st.col_str(0);
             let title = st.col_str(1);
             let project = st.col_str(2);
+            let thread_payload = st.col_str(3);
             if tid.is_empty() {
                 continue;
             }
+            let (display_tid, is_subagent) = resolve_thread_root(&db, &tid, &thread_payload);
+            if display_tid.is_empty() {
+                running_subagents += 1;
+                continue;
+            }
+            let (display_title, display_project) = if is_subagent { thread_metadata(&db, &display_tid) } else { (title, project) };
+            if active_root_thread_id.is_empty() && fallback_root_thread_id.is_empty() {
+                fallback_root_thread_id = display_tid.clone();
+            }
             running_subagents += 1;
-            ensure_thread(&mut threads_map, &mut order, &tid, &title, &project);
-            if let Some(t) = threads_map.get_mut(&tid) {
+            ensure_thread(&mut threads_map, &mut order, &display_tid, &display_title, &display_project);
+            if let Some(t) = threads_map.get_mut(&display_tid) {
                 t.subagent_count += 1;
             }
         }
     }
 
-fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payload: &str) -> PendingPrompt {
+fn parse_prompt_from_request(request_id: &str, thread_id: &str, root_thread_id: &str, kind: &str, payload: &str) -> PendingPrompt {
     let is_input = kind.contains("input") || payload.contains("\"questions\"");
     if !is_input {
         let req_kind = json_object_field(payload, "requestKind").unwrap_or_else(|| kind.to_string());
@@ -928,6 +1108,7 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payl
         return PendingPrompt {
             request_id: request_id.to_string(),
             thread_id: thread_id.to_string(),
+            root_thread_id: root_thread_id.to_string(),
             kind: "approval".into(),
             header: format!("Approval · {req_kind}"),
             question: detail,
@@ -960,6 +1141,7 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payl
     PendingPrompt {
         request_id: request_id.to_string(),
         thread_id: thread_id.to_string(),
+        root_thread_id: root_thread_id.to_string(),
         kind: "userInput".into(),
         header,
         question,
@@ -972,7 +1154,7 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payl
     let mut pending_requests = 0usize;
     let mut pending_prompts: Vec<PendingPrompt> = Vec::new();
     if let Some(st) = db.prepare(
-        "SELECT q.thread_id, q.kind, COALESCE(t.title, ''), COALESCE(p.title, ''), q.runtime_request_id, COALESCE(q.payload_json, '') \
+        "SELECT q.thread_id, q.kind, COALESCE(t.title, ''), COALESCE(p.title, ''), q.runtime_request_id, COALESCE(q.payload_json, ''), COALESCE(t.payload_json, '') \
          FROM orchestration_v2_projection_runtime_requests q \
          LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = q.thread_id \
          LEFT JOIN projection_projects p ON p.project_id = t.project_id \
@@ -986,20 +1168,51 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payl
             let project = st.col_str(3);
             let req_id = st.col_str(4);
             let payload = st.col_str(5);
+            let thread_payload = st.col_str(6);
             if tid.is_empty() {
                 continue;
             }
+            let (display_tid, is_subagent) = resolve_thread_root(&db, &tid, &thread_payload);
+            let (display_title, display_project) = if display_tid.is_empty() {
+                (String::new(), String::new())
+            } else if is_subagent {
+                thread_metadata(&db, &display_tid)
+            } else {
+                (title, project)
+            };
+            if !display_tid.is_empty() && active_root_thread_id.is_empty() && fallback_root_thread_id.is_empty() {
+                fallback_root_thread_id = display_tid.clone();
+            }
             pending_requests += 1;
             if !req_id.is_empty() {
-                pending_prompts.push(parse_prompt_from_request(&req_id, &tid, &kind, &payload));
+                pending_prompts.push(parse_prompt_from_request(&req_id, &tid, &display_tid, &kind, &payload));
             }
-            ensure_thread(&mut threads_map, &mut order, &tid, &title, &project);
-            if let Some(t) = threads_map.get_mut(&tid) {
+            if !display_tid.is_empty() {
+                ensure_thread(&mut threads_map, &mut order, &display_tid, &display_title, &display_project);
+            }
+            if let Some(t) = threads_map.get_mut(&display_tid) {
                 t.pending_requests += 1;
                 if t.pending_kind.is_empty() {
                     t.pending_kind = kind;
                 }
             }
+        }
+    }
+
+    if active_root_thread_id.is_empty() {
+        active_root_thread_id = fallback_root_thread_id;
+    }
+
+    if let Some(st) = db.prepare(
+        "SELECT provider FROM orchestration_v2_projection_runs \
+         WHERE thread_id = ?1 AND TRIM(provider) <> '' \
+         ORDER BY requested_at DESC, run_id DESC LIMIT 1",
+    ) {
+        for thread in threads_map.values_mut().filter(|thread| thread.provider.is_empty()) {
+            if st.bind_str(1, &thread.thread_id) && st.step_row() {
+                thread.provider = st.col_str(0);
+            }
+            st.reset();
         }
     }
 
@@ -1033,7 +1246,7 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payl
         if let Some(t) = threads_map.get_mut(tid) {
             if let Some(st) = db.prepare(
                 "SELECT COALESCE(payload_json, '') FROM orchestration_v2_projection_plans \
-                 WHERE thread_id = ?1 ORDER BY rowid DESC LIMIT 1",
+                 WHERE thread_id = ?1 AND kind = 'todo_list' ORDER BY rowid DESC LIMIT 1",
             ) {
                 let _ = st.bind_str(1, tid);
                 if st.step_row() {
@@ -1168,6 +1381,7 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, kind: &str, payl
             active_runs,
             running_subagents,
             pending_requests,
+            active_root_thread_id,
             threads,
             pending_prompts,
         },
