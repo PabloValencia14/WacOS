@@ -144,6 +144,7 @@
 { L"Limpo (utilitários)", L"Clean (utilities)" },
 { L"Estilo Flow (burbuja)", L"Flow style (bubble)" },
 { L"Médio (painel compacto)", L"Medium (compact panel)" },
+{ L"Hub (Bento)", L"Hub (Bento)" },
 { L"Grande (painel com barra lateral)", L"Large (panel with a sidebar)" },
 { L"Branco", L"White" },
 { L"Redondos", L"Round" },
