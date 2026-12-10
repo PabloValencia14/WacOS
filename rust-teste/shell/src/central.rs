@@ -2085,10 +2085,17 @@ pub struct BtDevice {
     pub connected: bool,
     /// -1: sem leitura
     pub battery: i32,
+    /// Separate measurements when a device, including supported Realme earbuds, reports them.
+    pub parts: Vec<BtBatteryPart>,
     pub cod: u32,
     pub appearance: u16,
     pub left_bat: i32,
     pub right_bat: i32,
+}
+#[derive(Clone, Debug)]
+pub struct BtBatteryPart {
+    pub label: String,
+    pub level: i32,
 }
 static BT_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static BT_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2328,7 +2335,7 @@ fn read_windows_bt_batteries(devices: &mut Vec<BtDevice>) {
                     let mut name = [0u16; 256];
                     size = std::mem::size_of_val(&name) as u32;
                     if CM_Get_DevNode_PropertyW(node, &name_key, &mut ty, Some(name.as_mut_ptr() as *mut u8), &mut size, 0) == CR_SUCCESS && ty == DEVPROP_TYPE_STRING && name[0] != 0 {
-                        devices.push(BtDevice { address, name: from_w(&name), connected: true, battery: level as i32, cod: 0, appearance: 0, left_bat: -1, right_bat: -1 });
+                        devices.push(BtDevice { address, name: from_w(&name), connected: true, battery: level as i32, parts: Vec::new(), cod: 0, appearance: 0, left_bat: -1, right_bat: -1 });
                     }
                 }
             }
@@ -2448,7 +2455,7 @@ fn add_bluetooth_devices(devices: &mut Vec<BtDevice>) {
                         if name.is_empty() {
                             return Ok(());
                         }
-                        devices.push(BtDevice { address, name, connected: true, battery: -1, cod: 0, appearance: 0, left_bat: -1, right_bat: -1 });
+                        devices.push(BtDevice { address, name, connected: true, battery: -1, parts: Vec::new(), cod: 0, appearance: 0, left_bat: -1, right_bat: -1 });
                         devices.len() - 1
                     }
                 };
@@ -2476,6 +2483,11 @@ fn add_bluetooth_devices(devices: &mut Vec<BtDevice>) {
                         devices[i].battery = ov;
                         devices[i].left_bat = lb;
                         devices[i].right_bat = rb;
+                        devices[i].parts = [("Left", lb), ("Right", rb)]
+                            .into_iter()
+                            .filter(|(_, level)| *level >= 0)
+                            .map(|(label, level)| BtBatteryPart { label: label.to_string(), level })
+                            .collect();
                     }
                 }
                 Ok(())
@@ -2527,7 +2539,7 @@ fn load_detail_agora(kind: Det) {
             if let Ok(f) = BluetoothFindFirstDevice(&sp, &mut di) {
                 loop {
                     if di.fConnected.as_bool() || di.fRemembered.as_bool() || di.fAuthenticated.as_bool() {
-                        r.push(BtDevice { address: di.Address.Anonymous.ullLong, name: from_w(&di.szName), connected: di.fConnected.as_bool(), battery: -1, cod: di.ulClassofDevice, appearance: 0, left_bat: -1, right_bat: -1 });
+                        r.push(BtDevice { address: di.Address.Anonymous.ullLong, name: from_w(&di.szName), connected: di.fConnected.as_bool(), battery: -1, parts: Vec::new(), cod: di.ulClassofDevice, appearance: 0, left_bat: -1, right_bat: -1 });
                     }
                     di.dwSize = std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32;
                     if BluetoothFindNextDevice(f, &mut di).is_err() {
@@ -4921,20 +4933,20 @@ mod testes_brilho {
 
     #[test]
     fn bluetooth_subtitle_prefers_connected_devices() {
-        let off = vec![BtDevice { address: 1, name: "Headphones".into(), connected: true, battery: 80 }];
+        let off = vec![BtDevice { address: 1, name: "Headphones".into(), connected: true, battery: 80, ..Default::default() }];
         assert_eq!(bt_subtitle(0, &off), tr("Desativado"));
         assert_eq!(bt_subtitle(-1, &off), tr("Indisponível"));
         assert_eq!(bt_subtitle(-2, &off), "…");
 
-        let disconnected = vec![BtDevice { address: 1, name: "Headphones".into(), connected: false, battery: -1 }];
+        let disconnected = vec![BtDevice { address: 1, name: "Headphones".into(), connected: false, battery: -1, ..Default::default() }];
         assert_eq!(bt_subtitle(1, &disconnected), tr("Ativado"));
 
-        let one = vec![BtDevice { address: 1, name: "Studio Headphones".into(), connected: true, battery: 90 }];
+        let one = vec![BtDevice { address: 1, name: "Studio Headphones".into(), connected: true, battery: 90, ..Default::default() }];
         assert_eq!(bt_subtitle(1, &one), "Studio Headphones");
 
         let two = vec![
-            BtDevice { address: 1, name: "Studio Headphones".into(), connected: true, battery: 90 },
-            BtDevice { address: 2, name: "Wireless Mouse".into(), connected: true, battery: 50 },
+            BtDevice { address: 1, name: "Studio Headphones".into(), connected: true, battery: 90, ..Default::default() },
+            BtDevice { address: 2, name: "Wireless Mouse".into(), connected: true, battery: 50, ..Default::default() },
         ];
         assert_eq!(bt_subtitle(1, &two), "Studio Headphones +1");
     }
