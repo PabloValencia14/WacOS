@@ -611,8 +611,23 @@ pub fn ilha_dinamica() -> Page {
             _ => "notch",
         })));
         if setting("ilha_estilo", "notch") == "notch" {
-            ilha.push(toggle("Mostrar clima no notch", is1("ilha_idle_weather", "1"), flag_set_rb("ilha_idle_weather"), ""));
-            ilha.push(toggle("Mostrar bateria do computador no notch", is1("ilha_idle_pc_battery", "1"), flag_set_rb("ilha_idle_pc_battery"), ""));
+            let idle_contents = ["Off", "Weather", "Battery", "Sound", "Brightness", "CPU"];
+            ilha.push(popup("Idle content on the left", &idle_contents, || match setting("ilha_repouso_esquerda", if is1("ilha_idle_weather", "1") { "clima" } else { "off" }).as_str() {
+                "clima" => 1,
+                "bateria" => 2,
+                "som" => 3,
+                "brilho" => 4,
+                "cpu" => 5,
+                _ => 0,
+            }, |i| set_setting("ilha_repouso_esquerda", match i { 1 => "clima", 2 => "bateria", 3 => "som", 4 => "brilho", 5 => "cpu", _ => "off" })));
+            ilha.push(popup("Idle content on the right", &idle_contents, || match setting("ilha_repouso_direita", if is1("ilha_idle_pc_battery", "1") { "bateria" } else { "off" }).as_str() {
+                "clima" => 1,
+                "bateria" => 2,
+                "som" => 3,
+                "brilho" => 4,
+                "cpu" => 5,
+                _ => 0,
+            }, |i| set_setting("ilha_repouso_direita", match i { 1 => "clima", 2 => "bateria", 3 => "som", 4 => "brilho", 5 => "cpu", _ => "off" })));
             ilha.push(toggle("Mostrar controles de avanço e retrocesso de 15 segundos", is1("ilha_media_skip", "1"), flag_set_rb("ilha_media_skip"), ""));
             ilha.push(toggle("Mostrar botão de letras", is1("ilha_media_lyrics", "1"), flag_set_rb("ilha_media_lyrics"), "Music view"));
             ilha.push(button("Google Calendar", "Connect / manage", || {

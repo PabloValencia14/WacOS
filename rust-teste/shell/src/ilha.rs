@@ -2112,7 +2112,7 @@ fn size_of(m: Mode) -> Size {
     if notch() {
         let h = st.bar_pt;
         if m == Mode::Idle {
-            let wings = if idle_weather() { 54.0 } else { 0.0 } + if idle_pc_battery() { 63.0 } else { 0.0 };
+            let wings = idle_slot_width(true) + idle_slot_width(false);
             return sz(NOTCH_W + wings + pv + t3w, h, 6.0, 14.0);
         }
         if m == Mode::Media {
@@ -8424,31 +8424,93 @@ fn idle_pc_battery() -> bool {
     shell::setting("ilha_idle_pc_battery", "1") != "0" && s().has_battery && (0..=100).contains(&s().bat_pct)
 }
 
-unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, cy: f32) {
+fn idle_slot_kind(left: bool) -> String {
+    let (key, default) = if left {
+        ("ilha_repouso_esquerda", if idle_weather() { "clima" } else { "off" })
+    } else {
+        ("ilha_repouso_direita", if idle_pc_battery() { "bateria" } else { "off" })
+    };
+    shell::setting(key, default)
+}
+
+fn idle_slot_active(left: bool) -> bool {
+    match idle_slot_kind(left).as_str() {
+        // Reserve the wing before the first weather fetch so the notch does not jump in width later.
+        "clima" => true,
+        "bateria" => s().has_battery && (0..=100).contains(&s().bat_pct),
+        "som" | "cpu" => true,
+        // A monitor's capability may not be known yet; keep a stable wing and show "--" until read.
+        "brilho" => true,
+        _ => false,
+    }
+}
+
+fn idle_slot_width(left: bool) -> f32 {
+    if idle_slot_active(left) {
+        if left { 54.0 } else { 63.0 }
+    } else {
+        0.0
+    }
+}
+
+unsafe fn draw_idle_slot(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, cy: f32, left: bool) -> bool {
     let st = s();
     let f = fonts();
-    if idle_weather() {
-        if let Some((temp, code, day, _, _, _)) = widgets::clima_agora() {
+    let kind = idle_slot_kind(left);
+    let (icon, mut ink, label) = match kind.as_str() {
+        "clima" => {
+            let Some((temp, code, day, _, _, _)) = widgets::clima_agora() else { return false };
             mark_menu_status(STATUS_WEATHER);
-            widgets::icone_clima_cor(dc, br, code, day, b.left + 18.0, cy, 12.0, WHITE);
-            text(dc, br, &format!("{temp:.0}°"), &f.small, rf(b.left + 29.0, cy - 8.0, b.left + 66.0, cy + 8.0), WHITE);
+            widgets::icone_clima_cor(dc, br, code, day, if left { b.left + 18.0 } else { b.right - 51.0 }, cy, 12.0, WHITE);
+            let r = if left { rf(b.left + 29.0, cy - 8.0, b.left + 66.0, cy + 8.0) } else { rf(b.right - 43.0, cy - 8.0, b.right - 7.0, cy + 8.0) };
+            text(dc, br, &format!("{temp:.0}°"), if left { &f.small } else { &f.small_r }, r, WHITE);
+            return true;
         }
-    }
-    if idle_pc_battery() {
-        mark_menu_status(STATUS_BATTERY);
-        let right = b.right - if st.priv_ != 0 { 20.0 } else { 6.0 };
-        let color = if st.bat_ac { GREEN } else if st.bat_pct <= 20 { RED } else { WHITE };
-        let bat = rf(right - 58.0, cy - 5.0, right - 35.0, cy + 5.0);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.55)));
-        dc.DrawRoundedRectangle(&comum::rr(bat, 2.5, 2.5), br, 1.0, None);
-        dc.FillRectangle(&rf(bat.right + 1.5, cy - 2.0, bat.right + 3.0, cy + 2.0), br);
-        let width = (bat.right - bat.left - 4.0) * st.bat_pct as f32 / 100.0;
-        br.SetColor(&tinta(&color));
-        if width > 0.0 {
-            dc.FillRoundedRectangle(&comum::rr(rf(bat.left + 2.0, bat.top + 2.0, bat.left + 2.0 + width, bat.bottom - 2.0), 1.0, 1.0), br);
+        "bateria" => {
+            if !st.has_battery || !(0..=100).contains(&st.bat_pct) { return false; }
+            mark_menu_status(STATUS_BATTERY);
+            let icon = match (st.bat_ac, st.bat_pct) {
+                (true, _) => "battery.100percent.bolt",
+                (_, 88..) => "battery.100percent",
+                (_, 63..=87) => "battery.75percent",
+                (_, 38..=62) => "battery.50percent",
+                (_, 13..=37) => "battery.25percent",
+                _ => "battery.0percent",
+            };
+            (icon, if !st.bat_ac && st.bat_pct <= 20 { RED } else { WHITE }, format!("{}%", st.bat_pct))
         }
-        text(dc, br, &format!("{}%", st.bat_pct), &f.small_r, rf(right - 30.0, cy - 8.0, right, cy + 8.0), color);
+        "som" => {
+            let cc = central::ilha_estado();
+            let pct = (cc.volume.clamp(0.0, 1.0) * 100.0).round() as i32;
+            let icon = if cc.mute || pct == 0 { "speaker.slash.fill" } else if pct < 34 { "speaker.wave.1.fill" } else if pct < 67 { "speaker.wave.2.fill" } else { "speaker.wave.3.fill" };
+            (icon, WHITE, if cc.mute { "Muted".into() } else { format!("{pct}%") })
+        }
+        "brilho" => {
+            let cc = central::ilha_estado();
+            ("sun.max.fill", WHITE, if cc.bright >= 0.0 { format!("{:.0}%", cc.bright * 100.0) } else { "--".into() })
+        }
+        "cpu" => ("desktopcomputer", WHITE, format!("{:.0}%", st.st.cpu_now * 100.0)),
+        _ => return false,
+    };
+    if !left && kind == "bateria" {
+        ink = if !st.bat_ac && st.bat_pct <= 20 { RED } else { WHITE };
     }
+    let (cx, r, tf) = if left {
+        (b.left + 18.0, rf(b.left + 29.0, cy - 8.0, b.left + 66.0, cy + 8.0), &f.small)
+    } else {
+        (b.right - 50.0, rf(b.right - 43.0, cy - 8.0, b.right - 7.0, cy + 8.0), &f.small_r)
+    };
+    sym(dc, br, icon, around(cx, cy, 17.0, 12.0), ink);
+    text(dc, br, &label, tf, r, ink);
+    true
+}
+
+unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, cy: f32) {
+    let st = s();
+    let mut slot_box = b;
+    slot_box.right -= if st.priv_ != 0 { 14.0 } else { 0.0 };
+    let _ = draw_idle_slot(dc, br, slot_box, cy, true);
+    let _ = draw_idle_slot(dc, br, slot_box, cy, false);
 }
 
 static BORING_BATTERY_DETAILS: AtomicBool = AtomicBool::new(false);
@@ -9641,7 +9703,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 draw_flow_wing(dc, br, closed_box, wing_r, cy);
             }
             if t3_active() {
-                let t3_r = wing_r - if notch() && idle_pc_battery() { 66.0 } else { 0.0 };
+                let t3_r = wing_r - if notch() { idle_slot_width(false) + 3.0 } else { 0.0 };
                 draw_t3_wing(dc, br, closed_box, t3_r, cy);
             }
             draw_priv_dot(dc, br, closed_box)
@@ -12231,6 +12293,15 @@ pub fn create(hi: HINSTANCE) -> bool {
     reload();
     unsafe { SetTimer(st.wnd, TM_OLA, 2500, None) }; // o "olá" depois que a mesa assenta (issue #8)
     true
+}
+pub fn weather_changed() {
+    let st = s();
+    if st.mode == Mode::Idle && st.shown {
+        update();
+        if !st.running {
+            paint();
+        }
+    }
 }
 pub fn reload() {
     let st = s();

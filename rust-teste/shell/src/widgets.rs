@@ -2493,6 +2493,7 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_WX_READY => {
+            crate::ilha::weather_changed();
             for i in 0..st.w.len() {
                 if st.w[i].kind == Kind::Weather || st.w[i].kind == Kind::Sun {
                     paint(i);
