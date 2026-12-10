@@ -1459,7 +1459,7 @@ fn tint_idle_mode() -> bool {
     shell::setting("dock_icones_tintados_hover", "0") == "1"
 }
 fn tinted_style_key() -> String {
-    format!("tingido/{}{}", shell::setting("destaque", "azul"), if ui::dark() { "/e" } else { "/c" })
+    format!("tingido/{}{}", ui::tint_color_key(), if ui::dark() { "/e" } else { "/c" })
 }
 fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
     icon_bitmap_styled(rt, a, false)
