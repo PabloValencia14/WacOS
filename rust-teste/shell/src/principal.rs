@@ -1552,18 +1552,25 @@ fn ensure_screenshot() {
     });
 }
 /// 3 tela inteira, 4 região/janela, 5 barra de ferramentas; clip = Ctrl seguro
-fn screenshot(kind: i32, clip: bool) {
+pub(crate) fn screenshot(kind: i32, clip: bool) {
+    capture_action_flags(kind, clip as isize, false, false);
+}
+pub(crate) fn capture_action(kind: i32, microphone: bool, system_audio: bool) {
+    capture_action_flags(kind, 0, microphone, system_audio);
+}
+fn capture_action_flags(kind: i32, clip: isize, microphone: bool, system_audio: bool) {
+    let flags = clip | ((microphone as isize) << 1) | ((system_audio as isize) << 2);
     unsafe {
         let m = RegisterWindowMessageW(w!("SequoiaCaptura"));
         if let Ok(w_) = FindWindowW(w!("SequoiaCapturaMsg"), None) {
             let mut pid = 0;
             GetWindowThreadProcessId(w_, Some(&mut pid));
             let _ = AllowSetForegroundWindow(pid);
-            let _ = PostMessageW(w_, m, WPARAM(kind as usize), LPARAM(clip as isize));
+            let _ = PostMessageW(w_, m, WPARAM(kind as usize), LPARAM(flags));
             return;
         }
     }
-    let args = format!("/{kind}{}", if clip { " /c" } else { "" });
+    let args = format!("/{kind}{}{}{}", if flags & 1 != 0 { " /c" } else { "" }, if flags & 2 != 0 { " /mic" } else { "" }, if flags & 4 != 0 { " /system-audio" } else { "" });
     shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), nomes::EXE_SCREENSHOT), &args, "", SW_SHOWNORMAL);
     log!("Captura de Tela aberta agora ({args})");
 }
@@ -2186,6 +2193,10 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     }
     if m == reg_msg("ShellCapturaFeita") {
         ilha::captura(w_.0 != 0);
+        return LRESULT(0);
+    }
+    if m == reg_msg("ShellCapturaGravacao") {
+        ilha::capture_recording_changed(w_.0 as u8, l.0 as u32);
         return LRESULT(0);
     }
     if m == reg_msg("ShellJanelaAbrir") {

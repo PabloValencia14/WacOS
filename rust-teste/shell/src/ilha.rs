@@ -197,7 +197,17 @@ const TAB_STATS: usize = 4;
 const TAB_IA: usize = 5; // só com a IA ligada (ilha_ia)
 const TAB_FLOW: usize = 6;
 const TAB_T3: usize = 7;
-const TAB_N: usize = 8;
+const TAB_CAPTURE: usize = 8;
+const TAB_N: usize = 9;
+
+#[derive(Default)]
+struct CaptureRecording {
+    status: u8,
+    changed_at: u64,
+    elapsed_ms: u64,
+}
+static CAPTURE_RECORDING: Global<CaptureRecording> = Global::new(CaptureRecording { status: 0, changed_at: 0, elapsed_ms: 0 });
+const TM_CAPTURE_RECORDING: usize = 21;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hud {
     Vol,
@@ -446,6 +456,7 @@ enum HitId {
     T3Wing,
     T3Thread,
     T3Focus,
+    CaptureTool,
     T3PromptOpt,
     T3PromptApprove,
     T3PromptInput,
@@ -2012,6 +2023,29 @@ fn t3_badge_count() -> usize {
         t3.active_runs.max(t3.running_subagents).max(t3.threads.len())
     }
 }
+pub(crate) fn capture_recording_changed(status: u8, elapsed_seconds: u32) {
+    if status > 5 { return; }
+    unsafe { let _ = KillTimer(s().wnd, TM_CAPTURE_RECORDING); }
+    let recording = CAPTURE_RECORDING.get();
+    let now = unsafe { GetTickCount64() };
+    if recording.status == 1 {
+        recording.elapsed_ms = recording.elapsed_ms.saturating_add(now.saturating_sub(recording.changed_at));
+    }
+    recording.status = status;
+    recording.changed_at = now;
+    if status == 1 || status == 2 {
+        recording.elapsed_ms = (elapsed_seconds as u64).saturating_mul(1000);
+    }
+    if t3_active_prompt().is_none() {
+        s().tab = TAB_CAPTURE;
+        s().open_on = true;
+    }
+    update();
+    paint();
+    if status > 2 {
+        unsafe { SetTimer(s().wnd, TM_CAPTURE_RECORDING, 2600, None); }
+    }
+}
 fn want() -> Mode {
     let st = s();
     if st.overview {
@@ -3575,7 +3609,7 @@ unsafe fn draw_progress(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, tr: 
         dc.FillRoundedRectangle(&comum::rr(rf(fill.left, fill.top, fill.right, (fill.top + fill.bottom) / 2.0), r / 2.0, r / 2.0), br);
     }
 }
-const TAB_GLYPH: [u16; TAB_N] = [0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE99A, 0xE720, 0xE945];
+const TAB_GLYPH: [u16; TAB_N] = [0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE99A, 0xE720, 0xE945, 0xE722];
 /// b = o corpo (no notch, sem as orelhas); o cabeçalho fica na faixa da barra de menus
 unsafe fn draw_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     draw_header_com(dc, br, b, true);
@@ -3623,7 +3657,7 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
             chip(dc, br, r, chip_r(18.0), if on { 1.0 } else { 0.0 });
         }
         // os símbolos SF das abas (01/12/2026: no lugar dos glifos da fonte do Windows); o glifo fica de reserva
-        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "flow.logo", "bolt.fill"];
+        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "flow.logo", "bolt.fill", "record.circle"];
         let icon_color = if on && wacos { acento_wacos() } else if on { WHITE } else { GRAY };
         br.SetColor(&tinta(&icon_color));
         let sym_r = around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 11.0);
@@ -8327,6 +8361,7 @@ fn expanded_natural_content_h() -> f32 {
         }
         TAB_HOME => if st.m.has { PANEL_H0 } else { 300.0 },
         TAB_FLOW => flow_panel_natural_h(&st.flow.recent, &st.flow.live.preview),
+        TAB_CAPTURE => 250.0,
         TAB_T3 if notch() => 332.0 + ((st.t3.threads.len().saturating_add(2) / 3).saturating_sub(1)) as f32 * 72.0,
         TAB_T3 => 400.0,
         TAB_TIMER => if st.t_run { 320.0 } else { 360.0 },
@@ -9371,6 +9406,7 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let tabs = [
         (TAB_HOME, "Início", "house.fill"), (TAB_SHELF, "Estante", "tray.fill"),
         (TAB_FLOW, "Flow", "flow.logo"), (TAB_T3, "T3 Code", "bolt.fill"),
+        (TAB_CAPTURE, "Capture", "record.circle"),
         (TAB_TIMER, "Timer", "timer"), (TAB_CLIP, "Copiados", "paperclip"),
         (TAB_STATS, "Meu PC", "desktopcomputer"), (TAB_IA, "Conversa", "sparkles"),
     ];
@@ -9378,7 +9414,7 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         if tab == TAB_FLOW && !st.flow.available && !st.flow.running && st.tab != tab { continue; }
         if tab == TAB_T3 && !st.t3.server_alive && st.t3.threads.is_empty() && st.tab != tab { continue; }
         if tab == TAB_IA && !ia().on && st.tab != tab { continue; }
-        let named = !system_hud && matches!(tab, TAB_HOME | TAB_SHELF | TAB_FLOW | TAB_T3);
+        let named = !system_hud && matches!(tab, TAB_HOME | TAB_SHELF | TAB_FLOW | TAB_T3 | TAB_CAPTURE);
         let label = tr(label);
         let width = if named { (largura_texto(&label, &f.small) + 33.0).clamp(54.0, 92.0) } else { 28.0 };
         let r = rf(x, cy - 13.0, x + width, cy + 13.0);
@@ -9430,6 +9466,71 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     }
 }
 
+unsafe fn draw_capture_panel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    if CAPTURE_RECORDING.get().status > 0 {
+        draw_capture_recording(dc, br, b);
+        return;
+    }
+    let f = fonts();
+    text(dc, br, "Screenshots and recording", &f.title, rf(b.left + 12.0, b.top + 6.0, b.right - 12.0, b.top + 28.0), WHITE);
+    text(dc, br, "Select a capture type", &f.small, rf(b.left + 12.0, b.top + 29.0, b.right - 12.0, b.top + 46.0), GRAY);
+    let labels = [
+        (3, "Screenshot screen", "display"), (6, "Screenshot window", "macwindow"), (4, "Screenshot region", "crop"),
+        (15, "Record screen", "record.circle"), (14, "Record window", "macwindow.on.rectangle"), (13, "Record region", "record.circle"),
+    ];
+    let gap = 8.0;
+    let width = ((b.right - b.left - 32.0 - gap * 2.0) / 3.0).max(90.0);
+    for (i, (action, label, icon)) in labels.into_iter().enumerate() {
+        let col_idx = (i % 3) as f32;
+        let row = (i / 3) as f32;
+        let left = b.left + 12.0 + col_idx * (width + gap);
+        let top = b.top + 54.0 + row * 50.0;
+        let r = rf(left, top, left + width, top + 44.0);
+        hub_card(dc, br, r, hover(HitId::CaptureTool, action));
+        sym(dc, br, icon, rf(r.left + 9.0, r.top + 12.0, r.left + 26.0, r.top + 30.0), if action >= 13 { RED } else { WHITE });
+        text(dc, br, &tr(label), &f.small, rf(r.left + 31.0, r.top + 5.0, r.right - 5.0, r.bottom - 5.0), WHITE);
+        add_hit(HitId::CaptureTool, r, action);
+    }
+    let mic = shell::setting("captura_grabar_microfono", "0") == "1";
+    let system = shell::setting("captura_grabar_audio_sistema", "0") == "1";
+    for (action, label, active, left) in [(20, "Microphone", mic, b.left + 12.0), (21, "System audio", system, b.left + 172.0)] {
+        let r = rf(left, b.top + 158.0, left + 150.0, b.top + 188.0);
+        hub_card(dc, br, r, active || hover(HitId::CaptureTool, action));
+        sym(dc, br, if action == 20 { "mic.fill" } else { "speaker.wave.2.fill" }, rf(r.left + 8.0, r.top + 7.0, r.left + 25.0, r.bottom - 7.0), if active { GREEN } else { GRAY });
+        text(dc, br, &tr(label), &f.small, rf(r.left + 30.0, r.top + 3.0, r.right - 5.0, r.bottom - 3.0), if active { WHITE } else { GRAY });
+        add_hit(HitId::CaptureTool, r, action);
+    }
+}
+
+unsafe fn draw_capture_recording(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let recording = CAPTURE_RECORDING.get();
+    let f = fonts();
+    let title = match recording.status {
+        1 => "Recording",
+        2 => "Paused",
+        3 => "Recording saved",
+        4 => "Recording discarded",
+        _ => "Could not record",
+    };
+    let inner = rf(b.left + 18.0, b.top + 10.0, b.right - 18.0, b.bottom - 10.0);
+    hub_card(dc, br, inner, false);
+    sym(dc, br, if recording.status == 1 { "record.circle" } else { "checkmark.circle.fill" }, rf(inner.left + 12.0, inner.top + 12.0, inner.left + 34.0, inner.top + 34.0), if recording.status == 1 { RED } else { GREEN });
+    text(dc, br, &tr(title), &f.title, rf(inner.left + 44.0, inner.top + 8.0, inner.right - 8.0, inner.top + 31.0), WHITE);
+    if recording.status <= 2 {
+        let elapsed_ms = recording.elapsed_ms + if recording.status == 1 { unsafe { GetTickCount64() }.saturating_sub(recording.changed_at) } else { 0 };
+        let elapsed = elapsed_ms / 1000;
+        text(dc, br, &format!("{}:{:02}", elapsed / 60, elapsed % 60), &f.small, rf(inner.left + 44.0, inner.top + 32.0, inner.left + 110.0, inner.bottom - 4.0), GRAY);
+        for (i, (action, label, icon)) in [(17, "Pause", "pause.fill"), (16, "Save", "stop.fill"), (18, "Discard", "xmark")].into_iter().enumerate() {
+            let left = inner.right - 153.0 + i as f32 * 46.0;
+            let r = rf(left, inner.top + 10.0, left + 40.0, inner.bottom - 10.0);
+            hub_card(dc, br, r, hover(HitId::CaptureTool, action));
+            sym(dc, br, if action == 17 && recording.status == 2 { "play.fill" } else { icon }, rf(r.left + 11.0, r.top + 7.0, r.right - 11.0, r.bottom - 7.0), if action == 16 { RED } else { WHITE });
+            add_hit(HitId::CaptureTool, r, action);
+            if hover(HitId::CaptureTool, action) { text(dc, br, &tr(label), &f.small, rf(r.left - 20.0, r.bottom + 1.0, r.right + 20.0, r.bottom + 18.0), GRAY); }
+        }
+    }
+}
+
 unsafe fn draw_boring_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, t: f64) {
     let st = s();
     if st.tab == TAB_HOME { if st.hub_music { draw_boring_music(dc, br, b); } else { draw_boring_home(dc, br, b); } return; }
@@ -9466,6 +9567,7 @@ unsafe fn draw_boring_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         TAB_STATS => px_pc(dc, br, ca),
         TAB_FLOW => draw_flow_grande(dc, br, ca),
         TAB_T3 => draw_t3_grande(dc, br, ca),
+        TAB_CAPTURE => draw_capture_panel(dc, br, ca),
         TAB_IA => match ia().sub {
             SUB_INICIO => { px_inicio(dc, br, ca); draw_t3_inicio_card(dc, br, ca); }
             SUB_MEMORIA => px_memoria(dc, br, ca),
@@ -9624,6 +9726,7 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
         TAB_STATS => px_pc(dc, br, ca),
         TAB_FLOW => draw_flow_grande(dc, br, ca),
         TAB_T3 => draw_t3_grande(dc, br, ca),
+        TAB_CAPTURE => draw_capture_panel(dc, br, ca),
         TAB_IA => match a.sub {
             SUB_INICIO => {
                 px_inicio(dc, br, ca);
@@ -9892,6 +9995,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 TAB_SHELF => draw_shelf(dc, br, b, y0),
                 TAB_FLOW => draw_flow(dc, br, b, y0),
                 TAB_T3 => draw_t3(dc, br, b, y0),
+                TAB_CAPTURE => draw_capture_panel(dc, br, rf(b.left + 12.0, y0, b.right - 12.0, b.bottom - 12.0)),
                 TAB_IA => draw_assist(dc, br, b, y0),
                 _ => draw_stats(dc, br, b, y0),
             }
@@ -10374,6 +10478,13 @@ fn click_hit(h: Hit, p: Ponto) {
         HitId::ChatOuvir => px_ouvir(h.arg),
         HitId::TemaIlha => px_tema_escolhe(h.arg),
         HitId::Tab => set_tab(h.arg as usize),
+        HitId::CaptureTool => match h.arg {
+            20 => shell::set_setting("captura_grabar_microfono", if shell::setting("captura_grabar_microfono", "0") == "1" { "0" } else { "1" }),
+            21 => shell::set_setting("captura_grabar_audio_sistema", if shell::setting("captura_grabar_audio_sistema", "0") == "1" { "0" } else { "1" }),
+            13..=15 => crate::principal::capture_action(h.arg, shell::setting("captura_grabar_microfono", "0") == "1", shell::setting("captura_grabar_audio_sistema", "0") == "1"),
+            16..=18 => crate::principal::capture_action(h.arg, false, false),
+            _ => crate::principal::screenshot(h.arg, false),
+        },
         HitId::T3PromptOpt => {
             if let Some(p) = t3_active_prompt() {
                 if let Some(opt) = p.options.get(h.arg.max(0) as usize) {
@@ -11242,6 +11353,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_TIMER => {
             match wp.0 {
+                TM_CAPTURE_RECORDING => {
+                    let _ = KillTimer(h, TM_CAPTURE_RECORDING);
+                    if CAPTURE_RECORDING.get().status > 2 {
+                        CAPTURE_RECORDING.get().status = 0;
+                        update();
+                        if !st.running { paint(); }
+                    }
+                }
                 TM_T3 => {
                     if st.shown && !st.running {
                         paint();

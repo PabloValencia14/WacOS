@@ -7,7 +7,11 @@
 //! --foto-sombra saida.png grava uma janela sintética com os cantos e a sombra.
 #![windows_subsystem = "windows"]
 
+mod record_audio;
+
 use std::ffi::c_void;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use comum::app2d::{self, d2d, dw, salvar_png};
 use comum::windows::core::*;
@@ -45,6 +49,7 @@ use comum::*;
 
 const WM_APP_KEY: u32 = WM_APP + 1;
 const T_COUNT: usize = 7;
+const T_RECORD: usize = 8;
 
 // ---------------------------------------------------------------- opções (Shell\captura.txt)
 #[derive(Clone)]
@@ -1040,6 +1045,7 @@ struct Ov {
 }
 struct Sess {
     on: bool,
+    record_mode: i32,
     bar: bool,
     clip: bool,
     mode: Mode,
@@ -1069,6 +1075,7 @@ impl Default for Sess {
     fn default() -> Self {
         Sess {
             on: false,
+            record_mode: 0,
             bar: false,
             clip: false,
             mode: Mode::Region,
@@ -1142,6 +1149,18 @@ struct App {
     count: Option<Box<Count>>,
     thumb: Option<Box<Thumb>>,
     foto: bool,
+    recording: Option<Record>,
+    rec_mic: bool,
+    rec_system: bool,
+}
+struct Record {
+    child: Child,
+    path: String,
+    video_path: String,
+    audio_dir: std::path::PathBuf,
+    audio: record_audio::AudioRecording,
+    started: Instant,
+    paused: bool,
 }
 static A: Global<Option<App>> = Global::new(None);
 fn a() -> &'static mut App {
@@ -1663,11 +1682,188 @@ unsafe extern "system" fn kb_proc(c: i32, w_: WPARAM, l: LPARAM) -> LRESULT {
     }
     CallNextHookEx(None, c, w_, l)
 }
+fn notify_record(state: usize, elapsed: u32) {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(w!("ShellMensagens"), None) {
+            let message = RegisterWindowMessageW(w!("ShellCapturaGravacao"));
+            if message != 0 {
+                let _ = PostMessageW(hwnd, message, WPARAM(state), LPARAM(elapsed as isize));
+            }
+        }
+    }
+}
+
+fn record_folder() -> String {
+    let videos = known(&FOLDERID_Videos, KF_FLAG_CREATE);
+    if videos.is_empty() { return String::new(); }
+    let path = std::path::Path::new(&videos).join("WacOS");
+    if std::fs::create_dir_all(&path).is_err() { return String::new(); }
+    path.to_string_lossy().into_owned()
+}
+
+fn start_recording(rect: RECT) -> bool {
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width < 16 || height < 16 { notify_record(5, 0); return false; }
+    let folder = record_folder();
+    if folder.is_empty() { notify_record(5, 0); return false; }
+    let mut path = String::new();
+    for n in 0..100 {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let suffix = if n == 0 { String::new() } else { format!("-{n}") };
+        let candidate = format!("{folder}\\Captura-{stamp}{suffix}.mp4");
+        let candidate_video = std::path::Path::new(&candidate).with_extension("video.mp4");
+        let candidate_audio = std::path::Path::new(&candidate).with_extension("audio");
+        let candidate_mux = std::path::Path::new(&candidate).with_extension("muxing.mp4");
+        if !std::path::Path::new(&candidate).exists() && !candidate_video.exists() && !candidate_audio.exists() && !candidate_mux.exists() {
+            path = candidate;
+            break;
+        }
+    }
+    if path.is_empty() { notify_record(5, 0); return false; }
+    let video_path = std::path::Path::new(&path).with_extension("video.mp4").to_string_lossy().into_owned();
+    let audio_dir = std::path::Path::new(&path).with_extension("audio").to_path_buf();
+    let ffmpeg_link = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Microsoft\\WinGet\\Links\\ffmpeg.exe");
+    let exe = if ffmpeg_link.is_file() { ffmpeg_link } else { std::path::PathBuf::from("ffmpeg") };
+    let size = format!("{}x{}", width & !1, height & !1);
+    let offset_x = rect.left.to_string();
+    let offset_y = rect.top.to_string();
+    let child = Command::new(exe)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "gdigrab", "-framerate", "30", "-draw_mouse", "1", "-offset_x", &offset_x, "-offset_y", &offset_y, "-video_size", &size, "-i", "desktop", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &video_path])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let Ok(mut child) = child else { notify_record(5, 0); return false; };
+    let audio = match record_audio::AudioRecording::start(a().rec_mic, a().rec_system, &audio_dir) {
+        Ok(audio) => audio,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&video_path);
+            let _ = std::fs::remove_dir_all(&audio_dir);
+            notify_record(5, 0);
+            return false;
+        }
+    };
+    std::thread::sleep(Duration::from_millis(250));
+    if child.try_wait().ok().flatten().is_some() {
+        let mut audio = audio;
+        let _ = audio.stop();
+        let _ = std::fs::remove_file(&video_path);
+        let _ = std::fs::remove_dir_all(&audio_dir);
+        notify_record(5, 0);
+        return false;
+    }
+    a().recording = Some(Record { child, path, video_path, audio_dir, audio, started: Instant::now(), paused: false });
+    unsafe { SetTimer(a().msg, T_RECORD, 1000, None); }
+    notify_record(1, 0);
+    true
+}
+
+fn finish_recording(save: bool) {
+    if !save { discard_recording(4); return; }
+    let Some(rec) = a().recording.as_mut() else { return; };
+    if rec.paused {
+        let _ = resume_child(&rec.child);
+        rec.audio.set_paused(false);
+    }
+    if let Some(mut stdin) = rec.child.stdin.take() { use std::io::Write; let _ = stdin.write_all(b"q\n"); }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if rec.child.try_wait().ok().flatten().is_some() { break; }
+        if Instant::now() >= deadline { let _ = rec.child.kill(); break; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let status = rec.child.wait().ok();
+    let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+    let video_path = rec.video_path.clone();
+    let path = rec.path.clone();
+    let audio_dir = rec.audio_dir.clone();
+    let video_ok = status.map(|s| s.success()).unwrap_or(false)
+        && std::path::Path::new(&video_path).metadata().map(|m| m.len() > 1024).unwrap_or(false);
+    let audio_paths = rec.audio.stop();
+    let ok = if video_ok {
+        match audio_paths {
+            Ok(paths) if paths.is_empty() => std::fs::rename(&video_path, &path).is_ok(),
+            Ok(paths) => mux_recording(&video_path, &paths, &path),
+            Err(_) => false,
+        }
+    } else { false };
+    let _ = std::fs::remove_file(&video_path);
+    let _ = std::fs::remove_dir_all(&audio_dir);
+    unsafe { let _ = KillTimer(a().msg, T_RECORD); }
+    a().recording = None;
+    notify_record(if ok { 3 } else { 5 }, elapsed);
+}
+
+fn discard_recording(result_status: usize) {
+    let Some(rec) = a().recording.as_mut() else { return; };
+    if rec.paused {
+        let _ = resume_child(&rec.child);
+        rec.audio.set_paused(false);
+    }
+    let _ = rec.child.kill();
+    let _ = rec.child.wait();
+    let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+    let video_path = rec.video_path.clone();
+    let audio_dir = rec.audio_dir.clone();
+    let _ = rec.audio.stop();
+    let _ = std::fs::remove_file(video_path);
+    let _ = std::fs::remove_dir_all(audio_dir);
+    unsafe { let _ = KillTimer(a().msg, T_RECORD); }
+    a().recording = None;
+    notify_record(result_status, elapsed);
+}
+
+fn mux_recording(video_path: &str, audio_paths: &[std::path::PathBuf], output_path: &str) -> bool {
+    if audio_paths.is_empty() { return std::fs::rename(video_path, output_path).is_ok(); }
+    let link = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Microsoft\\WinGet\\Links\\ffmpeg.exe");
+    let exe = if link.is_file() { link } else { std::path::PathBuf::from("ffmpeg") };
+    let mux_path = std::path::Path::new(output_path).with_extension("muxing.mp4");
+    if std::path::Path::new(output_path).exists() || mux_path.exists() { return false; }
+    let mut command = Command::new(exe);
+    command.args(["-hide_banner", "-loglevel", "error", "-i", video_path]);
+    for path in audio_paths { command.arg("-i").arg(path); }
+    let input_labels = (1..=audio_paths.len()).map(|i| format!("[{i}:a]")).collect::<String>();
+    let filter = if audio_paths.len() == 1 {
+        format!("{input_labels}aresample=async=1:first_pts=0[aout]")
+    } else {
+        format!("{input_labels}amix=inputs={}:duration=longest:dropout_transition=0,aresample=async=1:first_pts=0[aout]", audio_paths.len())
+    };
+    let result = command.args(["-filter_complex", &filter, "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]).arg(&mux_path).status();
+    let ok = result.map(|s| s.success()).unwrap_or(false) && mux_path.metadata().map(|m| m.len() > 1024).unwrap_or(false);
+    if ok { std::fs::rename(&mux_path, output_path).is_ok() } else { let _ = std::fs::remove_file(mux_path); false }
+}
+
+fn pause_recording() {
+    let Some(rec) = a().recording.as_mut() else { return; };
+    let ok = if rec.paused { resume_child(&rec.child) } else { suspend_child(&rec.child) };
+    if ok {
+        rec.paused = !rec.paused;
+        rec.audio.set_paused(rec.paused);
+        let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+        notify_record(if rec.paused { 2 } else { 1 }, elapsed);
+    }
+}
+
+fn suspend_child(child: &Child) -> bool { suspend_resume(child, true) }
+fn resume_child(child: &Child) -> bool { suspend_resume(child, false) }
+fn suspend_resume(child: &Child, suspend: bool) -> bool {
+    #[link(name = "ntdll")]
+    extern "system" { fn NtSuspendProcess(process: HANDLE) -> i32; fn NtResumeProcess(process: HANDLE) -> i32; }
+    const PROCESS_SUSPEND_RESUME_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(0x0800);
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_SUSPEND_RESUME_ACCESS, FALSE, child.id()) else { return false; };
+        let status = if suspend { NtSuspendProcess(handle) } else { NtResumeProcess(handle) };
+        let _ = CloseHandle(handle);
+        status >= 0
+    }
+}
+
 fn end_session() {
     let s = ss();
     if !s.on {
         return;
     }
+    let cancelled_record_selection = s.record_mode != 0;
     s.on = false;
     unsafe {
         if !s.kb.is_invalid() {
@@ -1684,6 +1880,9 @@ fn end_session() {
     s.wins.clear();
     s.drag = Drag::None;
     s.shot = Shot::default(); // a foto congelada da tela (~20 MB) não fica na memória do residente
+    if cancelled_record_selection {
+        notify_record(4, 0);
+    }
 }
 fn launch(mut j: Job) {
     let s = ss();
@@ -1845,6 +2044,12 @@ fn start_session(kind: i32, clip: bool) {
     }
     a().s = Sess::default();
     let s = ss();
+    s.record_mode = if (13..=15).contains(&kind) { kind } else { 0 };
+    s.mode = match kind {
+        6 | 14 => Mode::Window,
+        3 | 15 => Mode::Screen,
+        _ => Mode::Region,
+    };
     s.mons = monitors();
     if !snap(&mut s.shot) {
         return;
@@ -1995,6 +2200,29 @@ fn on_up(p: POINT) {
         if !GetCapture().0.is_null() {
             let _ = ReleaseCapture();
         }
+    }
+    if s.record_mode != 0 {
+        let selected = match (s.record_mode, d) {
+            (13, Drag::New) => {
+                s.drag = Drag::New;
+                let r = sel_now();
+                s.drag = Drag::None;
+                (s.moved && r.right - r.left >= 16 && r.bottom - r.top >= 16).then_some(r)
+            }
+            (14, Drag::Click) => {
+                let i = window_at(p);
+                (i >= 0).then(|| s.wins[i as usize].r)
+            }
+            (15, Drag::Click) => mon_index_at(&s.mons, p).map(|i| s.mons[i].rc),
+            _ => None,
+        };
+        if let Some(rect) = selected {
+            s.record_mode = 0;
+            end_session();
+            start_recording(rect);
+        }
+        invalidate_all();
+        return;
     }
     match d {
         Drag::Bar => {
@@ -2517,7 +2745,16 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
         if m == a().wm_captura && m != 0 {
             let kind = w_.0 as i32;
             let clip = l.0 & 1 != 0;
-            if matches!(kind, 3..=5) {
+            if matches!(kind, 13..=15) {
+                a().rec_mic = l.0 & 2 != 0;
+                a().rec_system = l.0 & 4 != 0;
+                if !ss().on { start_session(kind, clip); }
+                return LRESULT(0);
+            }
+            if kind == 16 { finish_recording(true); return LRESULT(0); }
+            if kind == 17 { pause_recording(); return LRESULT(0); }
+            if kind == 18 { finish_recording(false); return LRESULT(0); }
+            if matches!(kind, 3..=6) {
                 if a().count.is_some() {
                     return LRESULT(0); // contagem em andamento
                 }
@@ -2537,6 +2774,34 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
         match m {
             WM_APP_KEY => on_key(w_.0 as u16, l.0 != 0),
             WM_TIMER if w_.0 == T_COUNT => tick_count(),
+            WM_TIMER if w_.0 == T_RECORD => {
+                if let Some(rec) = a().recording.as_mut() {
+                    match rec.child.try_wait() {
+                        Ok(Some(status)) => {
+                            let path = rec.path.clone();
+                            let video_path = rec.video_path.clone();
+                            let audio_dir = rec.audio_dir.clone();
+                            let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+                            let video_ok = status.success() && std::path::Path::new(&video_path).metadata().map(|m| m.len() > 1024).unwrap_or(false);
+                            let audio_paths = rec.audio.stop();
+                            let ok = if video_ok {
+                                match audio_paths {
+                                    Ok(paths) if paths.is_empty() => std::fs::rename(&video_path, &path).is_ok(),
+                                    Ok(paths) => mux_recording(&video_path, &paths, &path),
+                                    Err(_) => false,
+                                }
+                            } else { false };
+                            let _ = std::fs::remove_file(video_path);
+                            let _ = std::fs::remove_dir_all(audio_dir);
+                            a().recording = None;
+                            let _ = KillTimer(h, T_RECORD);
+                            notify_record(if ok { 3 } else { 5 }, elapsed);
+                        }
+                        Err(_) => discard_recording(5),
+                        _ => {}
+                    }
+                }
+            }
             WM_DISPLAYCHANGE => {
                 if !ss().on {
                     destroy_overlays();
@@ -2605,13 +2870,19 @@ fn foto_sombra(caminho: &str) -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut kind, mut clip) = (0, false);
+    let (mut kind, mut clip, mut mic, mut system_audio) = (0, false, false, false);
     for x in &args {
         match x.as_str() {
             "/3" | "--tela" => kind = 3,
             "/4" | "--regiao" => kind = 4,
             "/5" | "--barra" => kind = 5,
+            "/6" => kind = 6,
+            "/13" => kind = 13,
+            "/14" => kind = 14,
+            "/15" => kind = 15,
             "/c" | "--copiar" => clip = true,
+            "/mic" => mic = true,
+            "/system-audio" => system_audio = true,
             "/sair" | "--sair" => kind = -1,
             _ => {}
         }
@@ -2627,7 +2898,8 @@ fn main() {
                 // já residente: repassa o pedido
                 if let Some(wd) = find_window("SequoiaCapturaMsg") {
                     if kind != 0 {
-                        let _ = PostMessageW(wd, wm_captura, WPARAM(if kind == -1 { 0 } else { kind as usize }), LPARAM(clip as isize));
+                        let flags = (clip as isize) | ((mic as isize) << 1) | ((system_audio as isize) << 2);
+                        let _ = PostMessageW(wd, wm_captura, WPARAM(if kind == -1 { 0 } else { kind as usize }), LPARAM(flags));
                     }
                 }
                 return;
@@ -2660,6 +2932,9 @@ fn main() {
         count: None,
         thumb: None,
         foto: teste,
+        recording: None,
+        rec_mic: mic,
+        rec_system: system_audio,
     });
     if let Some(p) = foto {
         println!("foto: {p} {:?}", foto_barra(&p));
@@ -2681,7 +2956,8 @@ fn main() {
         ensure_cursors();
         ensure_overlays(&monitors());
         if kind > 0 {
-            let _ = PostMessageW(msg, wm_captura, WPARAM(kind as usize), LPARAM(clip as isize));
+            let flags = (clip as isize) | ((mic as isize) << 1) | ((system_audio as isize) << 2);
+            let _ = PostMessageW(msg, wm_captura, WPARAM(kind as usize), LPARAM(flags));
         }
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
@@ -2689,6 +2965,7 @@ fn main() {
             DispatchMessageW(&m);
         }
         end_session();
+        if a().recording.is_some() { discard_recording(4); }
         destroy_thumb();
         destroy_overlays();
         OleUninitialize();
