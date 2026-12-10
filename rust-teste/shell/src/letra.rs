@@ -750,7 +750,7 @@ pub fn duracao() -> f64 {
 pub fn janela(titulo: &str, artista: &str, pos: f64) -> Vec<(f64, String, i32)> {
     let g = MX.lock().unwrap();
     let Some(e) = g.as_ref() else { return Vec::new() };
-    if e.carga_t != titulo || e.carga_a != artista { return Vec::new(); }
+    if e.ped_t != titulo || e.ped_a != artista { return Vec::new(); }
     let at = e.linhas.partition_point(|l| l.t <= pos) as i32 - 1;
     let first = (at - 2).max(0) as usize;
     e.linhas.iter().enumerate().skip(first).take(7)
@@ -758,7 +758,7 @@ pub fn janela(titulo: &str, artista: &str, pos: f64) -> Vec<(f64, String, i32)> 
 }
 pub fn duracao_faixa(titulo: &str, artista: &str) -> f64 {
     let g = MX.lock().unwrap();
-    g.as_ref().filter(|e| e.carga_t == titulo && e.carga_a == artista)
+    g.as_ref().filter(|e| e.ped_t == titulo && e.ped_a == artista)
         .map(|e| e.dur).unwrap_or(0.0)
 }
 /// a linha da letra na posição pos (na introdução, a primeira frase)
