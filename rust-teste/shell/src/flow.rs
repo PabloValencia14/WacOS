@@ -28,6 +28,11 @@ const SQLITE_OK: i32 = 0;
 const SQLITE_ROW: i32 = 100;
 const SQLITE_OPEN_READONLY: i32 = 0x0000_0001;
 
+// `notch-state.json` is a heartbeat protocol: active states must be refreshed
+// frequently, while a successful transcription may remain visible briefly.
+const LIVE_HEARTBEAT_MAX_AGE_MS: u64 = 1_500;
+const LIVE_SUCCESS_MAX_AGE_MS: u64 = 4_200;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DictationItem {
     pub id: i64,
@@ -349,6 +354,22 @@ fn read_live_bubble(dir: &Path, running: bool) -> LiveBubble {
         "success" => LiveState::Success,
         _ => return LiveBubble::default(),
     };
+    let timestamp_ms = json_num_field(&raw, "ts").max(0.0) as u64;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let max_age_ms = if state == LiveState::Success {
+        LIVE_SUCCESS_MAX_AGE_MS
+    } else {
+        LIVE_HEARTBEAT_MAX_AGE_MS
+    };
+    if timestamp_ms == 0
+        || timestamp_ms > now_ms.saturating_add(1_000)
+        || now_ms.saturating_sub(timestamp_ms) > max_age_ms
+    {
+        return LiveBubble::default();
+    }
     let elapsed = json_str_field(&raw, "elapsed");
     let preview = json_str_field(&raw, "preview");
     let lvl = (json_num_field(&raw, "level").clamp(0.0, 1.0) * 1000.0).round() as u16;
@@ -357,7 +378,7 @@ fn read_live_bubble(dir: &Path, running: bool) -> LiveBubble {
         elapsed,
         preview,
         level_milli: lvl,
-        timestamp_ms: json_num_field(&raw, "ts").max(0.0) as u64,
+        timestamp_ms,
     }
 }
 
