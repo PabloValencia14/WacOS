@@ -296,6 +296,10 @@ fn battery_level(d: &crate::central::BtDevice, kind: Kind) -> Option<u8> {
         if let Some(level) = left.or(right) {
             return Some(level as u8);
         }
+        // A charging-case reading is not an earbud battery reading.
+        if d.parts.iter().any(|p| p.label.to_ascii_lowercase().contains("case")) {
+            return None;
+        }
     }
     if let Some(level) = d.parts.iter()
         .filter(|p| !p.label.to_ascii_lowercase().contains("case") && (0..=100).contains(&p.level))
@@ -331,41 +335,7 @@ fn classify_bt(d: &crate::central::BtDevice, pnp: &PnpIndex) -> Option<Kind> {
         }
     }
     // 2. Capa CoD (Bluetooth clásico) y Appearance (BLE)
-    if d.cod != 0 {
-        let major = (d.cod >> 8) & 0x1F;
-        let minor = (d.cod >> 2) & 0x3F;
-        if major == 0x05 {
-            // Peripheral: bit 4 = Keyboard (0x40>>2), bit 5 = Pointing/Mouse (0x80>>2)
-            if (minor & 0x20) != 0 && (minor & 0x10) == 0 {
-                return Some(Kind::Mouse);
-            }
-            if (minor & 0x10) != 0 && (minor & 0x20) == 0 {
-                return Some(Kind::Keyboard);
-            }
-        } else if major == 0x04 {
-            // Audio/Video: 1=Wearable Headset, 2=Hands-free, 6=Headphones
-            if matches!(minor, 1 | 2 | 6) {
-                return Some(if is_earbuds_name(&lower) || has_component_batteries(d) {
-                    Kind::Earbuds
-                } else {
-                    Kind::Headphones
-                });
-            }
-        }
-    }
-    if d.appearance != 0 {
-        let cat = d.appearance >> 6;
-        if cat == 15 {
-            let sub = d.appearance & 0x3F;
-            if sub == 2 {
-                return Some(Kind::Mouse);
-            }
-            if sub == 1 {
-                return Some(Kind::Keyboard);
-            }
-        }
-    }
-    // 3. Heurística de nombre (respaldo)
+    // Name heuristics when Windows does not expose a PnP class for the device.
     if is_earbuds_name(&lower) {
         return Some(Kind::Earbuds);
     }
