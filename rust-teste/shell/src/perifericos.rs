@@ -275,6 +275,38 @@ fn is_earbuds_name(lower: &str) -> bool {
     BUDS.iter().any(|k| lower.contains(k))
 }
 
+fn part_level(d: &crate::central::BtDevice, side: &str) -> Option<i32> {
+    d.parts.iter().find(|p| {
+        let label = p.label.to_ascii_lowercase();
+        label.contains(side) && (0..=100).contains(&p.level)
+    }).map(|p| p.level)
+}
+
+fn has_component_batteries(d: &crate::central::BtDevice) -> bool {
+    part_level(d, "left").is_some() || part_level(d, "right").is_some()
+}
+
+fn battery_level(d: &crate::central::BtDevice, kind: Kind) -> Option<u8> {
+    let left = part_level(d, "left");
+    let right = part_level(d, "right");
+    if kind == Kind::Earbuds {
+        if let (Some(left), Some(right)) = (left, right) {
+            return Some(left.min(right) as u8);
+        }
+        if let Some(level) = left.or(right) {
+            return Some(level as u8);
+        }
+    }
+    if let Some(level) = d.parts.iter()
+        .filter(|p| !p.label.to_ascii_lowercase().contains("case") && (0..=100).contains(&p.level))
+        .map(|p| p.level)
+        .min()
+    {
+        return Some(level as u8);
+    }
+    (0..=100).contains(&d.battery).then_some(d.battery as u8)
+}
+
 fn classify_bt(d: &crate::central::BtDevice, pnp: &PnpIndex) -> Option<Kind> {
     let lower = d.name.to_lowercase();
     if is_excluded_name(&lower) {
@@ -284,7 +316,7 @@ fn classify_bt(d: &crate::central::BtDevice, pnp: &PnpIndex) -> Option<Kind> {
     if let Some(&cid) = pnp.bt_containers.get(&d.address) {
         if let Some(&f) = pnp.container_flags.get(&cid) {
             if (f & HAS_AUDIO) != 0 {
-                return Some(if is_earbuds_name(&lower) || d.left_bat >= 0 || d.right_bat >= 0 {
+                return Some(if is_earbuds_name(&lower) || has_component_batteries(d) {
                     Kind::Earbuds
                 } else {
                     Kind::Headphones
@@ -313,7 +345,7 @@ fn classify_bt(d: &crate::central::BtDevice, pnp: &PnpIndex) -> Option<Kind> {
         } else if major == 0x04 {
             // Audio/Video: 1=Wearable Headset, 2=Hands-free, 6=Headphones
             if matches!(minor, 1 | 2 | 6) {
-                return Some(if is_earbuds_name(&lower) || d.left_bat >= 0 || d.right_bat >= 0 {
+                return Some(if is_earbuds_name(&lower) || has_component_batteries(d) {
                     Kind::Earbuds
                 } else {
                     Kind::Headphones
@@ -668,12 +700,13 @@ fn collect_all() -> Vec<Peripheral> {
 
     // 1. Bluetooth conectados
     for d in crate::central::bluetooth_batteries() {
-        if !d.connected || !(0..=100).contains(&d.battery) {
+        if !d.connected {
             continue;
         }
         let Some(kind) = classify_bt(&d, &pnp) else { continue };
+        let Some(battery) = battery_level(&d, kind) else { continue };
         let ear_side = if kind == Kind::Earbuds {
-            match (d.left_bat >= 0, d.right_bat >= 0) {
+            match (part_level(&d, "left").is_some(), part_level(&d, "right").is_some()) {
                 (true, false) => EarSide::Left,
                 (false, true) => EarSide::Right,
                 _ => EarSide::Both,
@@ -687,7 +720,7 @@ fn collect_all() -> Vec<Peripheral> {
             id: format!("bt:{:012x}", d.address),
             name: d.name,
             kind,
-            battery: d.battery as u8,
+            battery,
             ear_side,
             is_24g: false,
         });
