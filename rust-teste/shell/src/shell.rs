@@ -169,7 +169,7 @@ pub fn set_setting(key: &str, value: &str) {
                 g.ocupado = true;
                 g.mapa.take().unwrap()
             };
-            if let Err(e) = ajustes::atualizar_ou(&settings_path(), || SETTINGS.read().unwrap().clone(), |tudo| tudo.extend(m)) {
+            if let Err(e) = ajustes::atualizar(&settings_path(), |tudo| tudo.extend(m)) {
                 log!("ajustes: não foi possível gravar ajustes.txt ({e})");
             }
             GRAV.lock().unwrap().ocupado = false;

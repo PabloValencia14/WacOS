@@ -17,53 +17,39 @@ use crate::windows::Win32::Foundation::{CloseHandle, HANDLE};
 use crate::windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 const BOM: char = '\u{feff}';
-/// quem grava pode ser a thread da interface (Ajustes, Finder): espera pouco pela trava e, passando disso, grava sem
-/// ela, como antes da trava existir (a troca do arquivo inteiro continua atômica)
-const TEMPO_TRAVA_MS: u32 = 250;
+/// A gravação falha se não conseguir obter a trava; nunca continua sem serialização.
+const TEMPO_TRAVA_MS: u32 = 5000;
 static CONTADOR_TEMP: AtomicU64 = AtomicU64::new(0);
 
-/// None: sem a trava (não abriu ou demorou), segue sem ela
-struct TravaAjustes(Option<HANDLE>);
+struct TravaAjustes(HANDLE);
 
 impl Drop for TravaAjustes {
     fn drop(&mut self) {
-        if let Some(h) = self.0 {
-            unsafe {
-                let _ = ReleaseMutex(h);
-                let _ = CloseHandle(h);
-            }
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
         }
     }
 }
 
-/// registro para o depurador (DebugView): o comum não tem o log do Shell, e uma caixa de mensagem travaria quem grava
-fn avisar(msg: &str) {
-    let w: Vec<u16> = format!("WacOS ajustes: {msg}\n\0").encode_utf16().collect();
-    unsafe { crate::windows::Win32::System::Diagnostics::Debug::OutputDebugStringW(PCWSTR(w.as_ptr())) };
-}
-
 /// A trava abandonada também é adquirida: como a gravação troca um arquivo completo de uma vez,
 /// ler de novo depois de obter a trava recupera o estado anterior ou o estado novo, sem aceitar um parcial.
-/// Nunca falha: sem a trava em até 250 ms (ou sem conseguir criá-la), registra e segue sem ela.
+/// Falha em vez de gravar sem a trava quando a espera se esgota.
 fn travar_ajustes() -> io::Result<TravaAjustes> {
     let nome: Vec<u16> = "Local\\WacOS_Ajustes_Lock\0".encode_utf16().collect();
-    let h = match unsafe { CreateMutexW(None, false, PCWSTR(nome.as_ptr())) } {
-        Ok(h) => h,
-        Err(e) => {
-            avisar(&format!("trava não criada ({e}); grava sem ela"));
-            return Ok(TravaAjustes(None));
-        }
-    };
+    let h = unsafe { CreateMutexW(None, false, PCWSTR(nome.as_ptr())) }
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
     let espera = unsafe { WaitForSingleObject(h, TEMPO_TRAVA_MS) }.0;
     match espera {
-        0 | 0x80 => Ok(TravaAjustes(Some(h))), // WAIT_OBJECT_0 ou WAIT_ABANDONED; em ambos somos donos.
+        0 | 0x80 => Ok(TravaAjustes(h)), // WAIT_OBJECT_0 ou WAIT_ABANDONED; em ambos somos donos.
+        0x102 => {
+            unsafe { let _ = CloseHandle(h); }
+            Err(io::Error::new(io::ErrorKind::TimedOut, "tempo esgotado ao bloquear ajustes.txt"))
+        }
         _ => {
-            let erro = if espera == 0x102 { "outro processo segura a trava".to_string() } else { io::Error::last_os_error().to_string() };
-            unsafe {
-                let _ = CloseHandle(h);
-            }
-            avisar(&format!("sem a trava em {TEMPO_TRAVA_MS} ms ({erro}); grava sem ela"));
-            Ok(TravaAjustes(None))
+            let erro = io::Error::last_os_error();
+            unsafe { let _ = CloseHandle(h); }
+            Err(erro)
         }
     }
 }
