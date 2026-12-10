@@ -1045,9 +1045,10 @@ struct Ov {
 }
 struct Sess {
     on: bool,
-    record_mode: i32,
     bar: bool,
     clip: bool,
+    tool: i32,
+    notch: bool,
     mode: Mode,
     shot: Shot,
     mons: Vec<Mon>,
@@ -1075,9 +1076,10 @@ impl Default for Sess {
     fn default() -> Self {
         Sess {
             on: false,
-            record_mode: 0,
             bar: false,
             clip: false,
+            tool: 4,
+            notch: false,
             mode: Mode::Region,
             shot: Shot::default(),
             mons: Vec::new(),
@@ -1590,6 +1592,10 @@ unsafe fn render_into(rt: &ID2D1RenderTarget, o: &Ov, is_bar: bool) {
             }
         }
     }
+    if s.notch && !show_sel {
+        br.SetColor(&col(0.20, 0.21, 0.23, 0.34));
+        rt.FillRectangle(&rf(0.0, 0.0, ww, hh), &br);
+    }
     if s.mode == Mode::Window && s.hover >= 0 && (s.hover as usize) < s.wins.len() {
         let r = s.wins[s.hover as usize].r;
         br.SetColor(&col(0.30, 0.56, 1.0, 0.30));
@@ -1684,6 +1690,12 @@ unsafe extern "system" fn kb_proc(c: i32, w_: WPARAM, l: LPARAM) -> LRESULT {
     }
     CallNextHookEx(None, c, w_, l)
 }
+fn notify_notch(ready: bool) {
+    if let Some(hwnd) = find_window("ShellMensagens") {
+        unsafe { let _ = PostMessageW(hwnd, reg_msg("ShellCapturaNotch"), WPARAM(ready as usize), LPARAM(0)); }
+    }
+}
+
 fn notify_record(state: usize, elapsed: u32) {
     unsafe {
         if let Ok(hwnd) = FindWindowW(w!("ShellMensagens"), None) {
@@ -1704,6 +1716,9 @@ fn record_folder() -> String {
 }
 
 fn start_recording(rect: RECT) -> bool {
+    if a().recording.is_some() {
+        return false;
+    }
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
     if width < 16 || height < 16 { notify_record(5, 0); return false; }
@@ -1737,30 +1752,40 @@ fn start_recording(rect: RECT) -> bool {
         .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "gdigrab", "-framerate", "30", "-draw_mouse", "1", "-offset_x", &offset_x, "-offset_y", &offset_y, "-video_size", &size, "-i", "desktop", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &video_path])
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let Ok(mut child) = child else { notify_record(5, 0); return false; };
-    let audio = match record_audio::AudioRecording::start(a().rec_mic, a().rec_system, &audio_dir, capture_epoch) {
+    let mut audio = match record_audio::AudioRecording::start(a().rec_mic, a().rec_system, &audio_dir, capture_epoch) {
         Ok(audio) => audio,
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(&video_path);
-            let _ = std::fs::remove_dir_all(&audio_dir);
             notify_record(5, 0);
+            recording_recovery(&video_path, &audio_dir, &path);
             return false;
         }
     };
     std::thread::sleep(Duration::from_millis(250));
-    if child.try_wait().ok().flatten().is_some() {
-        let mut audio = audio;
+    if !matches!(child.try_wait(), Ok(None)) {
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = audio.stop();
-        let _ = std::fs::remove_file(&video_path);
-        let _ = std::fs::remove_dir_all(&audio_dir);
         notify_record(5, 0);
+        recording_recovery(&video_path, &audio_dir, &path);
         return false;
     }
     a().recording = Some(Record { child, path, video_path, audio_dir, audio, started: capture_epoch, paused_total: Duration::ZERO, paused_since: None, paused: false });
     unsafe { SetTimer(a().msg, T_RECORD, 1000, None); }
     notify_record(1, 0);
     true
+}
+
+fn recording_recovery(video_path: &str, audio_dir: &std::path::Path, output_path: &str) {
+    let mux_path = std::path::Path::new(output_path).with_extension("muxing.mp4");
+    let message = format!(
+        "The recording could not be saved completely. Any captured media has been kept for recovery.\n\nVideo: {video_path}\nAudio: {}\nStaged output: {}",
+        audio_dir.display(), mux_path.display()
+    );
+    let report = std::path::Path::new(output_path).with_extension("recovery.txt");
+    let _ = std::fs::write(&report, &message);
+    app2d::message_box(&message, "Screen recording", MB_OK | MB_ICONERROR);
 }
 
 fn finish_recording(save: bool) {
@@ -1780,30 +1805,39 @@ fn finish_recording(save: bool) {
         if Instant::now() >= deadline { let _ = rec.child.kill(); break; }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let status = rec.child.wait().ok();
+    let success = rec.child.wait().is_ok_and(|status| status.success());
+    save_recording(success);
+}
+
+fn save_recording(video_succeeded: bool) {
+    let Some(rec) = a().recording.as_mut() else { return; };
     let elapsed = record_elapsed_seconds(rec);
     let video_path = rec.video_path.clone();
     let path = rec.path.clone();
     let audio_dir = rec.audio_dir.clone();
-    let video_ok = status.map(|s| s.success()).unwrap_or(false)
-        && std::path::Path::new(&video_path).metadata().map(|m| m.len() > 1024).unwrap_or(false);
+    let video_ok = video_succeeded
+        && std::path::Path::new(&video_path).metadata().is_ok_and(|m| m.len() > 1024);
     let audio_paths = rec.audio.stop();
     let ok = if video_ok {
         match audio_paths {
-            Ok(paths) if paths.is_empty() => std::fs::rename(&video_path, &path).is_ok(),
+            Ok(paths) if paths.is_empty() => !std::path::Path::new(&path).exists()
+                && std::fs::rename(&video_path, &path).is_ok(),
             Ok(paths) => mux_recording(&video_path, &paths, &path),
             Err(_) => false,
         }
-    } else { false };
+    } else {
+        false
+    };
     if ok {
         let _ = std::fs::remove_file(&video_path);
         let _ = std::fs::remove_dir_all(&audio_dir);
-    } else {
-        log!("screen capture: recording assembly failed; temporary video/audio kept at '{}' and '{}'", video_path, audio_dir.display());
     }
     unsafe { let _ = KillTimer(a().msg, T_RECORD); }
     a().recording = None;
     notify_record(if ok { 3 } else { 5 }, elapsed);
+    if !ok {
+        recording_recovery(&video_path, &audio_dir, &path);
+    }
 }
 
 fn discard_recording(result_status: usize) {
@@ -1819,13 +1853,19 @@ fn discard_recording(result_status: usize) {
     let _ = rec.child.wait();
     let elapsed = record_elapsed_seconds(rec);
     let video_path = rec.video_path.clone();
+    let path = rec.path.clone();
     let audio_dir = rec.audio_dir.clone();
     let _ = rec.audio.stop();
-    let _ = std::fs::remove_file(video_path);
-    let _ = std::fs::remove_dir_all(audio_dir);
+    if result_status == 4 {
+        let _ = std::fs::remove_file(&video_path);
+        let _ = std::fs::remove_dir_all(&audio_dir);
+    }
     unsafe { let _ = KillTimer(a().msg, T_RECORD); }
     a().recording = None;
     notify_record(result_status, elapsed);
+    if result_status != 4 {
+        recording_recovery(&video_path, &audio_dir, &path);
+    }
 }
 
 fn mux_recording(video_path: &str, audio_paths: &[std::path::PathBuf], output_path: &str) -> bool {
@@ -1890,7 +1930,7 @@ fn end_session() {
     if !s.on {
         return;
     }
-    let cancelled_record_selection = s.record_mode != 0;
+    let cancelled_record_selection = matches!(s.tool, 13..=15);
     s.on = false;
     unsafe {
         if !s.kb.is_invalid() {
@@ -1910,6 +1950,7 @@ fn end_session() {
     if cancelled_record_selection {
         notify_record(4, 0);
     }
+    if s.notch { notify_notch(false); }
 }
 fn launch(mut j: Job) {
     let s = ss();
@@ -2050,6 +2091,14 @@ fn bar_click(b: usize) {
     }
     invalidate_all();
 }
+fn capture_mode(kind: i32) -> Mode {
+    match kind {
+        3 | 15 => Mode::Screen,
+        6 | 14 => Mode::Window,
+        _ => Mode::Region,
+    }
+}
+
 fn start_session(kind: i32, clip: bool) {
     if ss().on {
         return;
@@ -2071,18 +2120,15 @@ fn start_session(kind: i32, clip: bool) {
     }
     a().s = Sess::default();
     let s = ss();
-    s.record_mode = if (13..=15).contains(&kind) { kind } else { 0 };
-    s.mode = match kind {
-        6 | 14 => Mode::Window,
-        3 | 15 => Mode::Screen,
-        _ => Mode::Region,
-    };
+    s.mode = capture_mode(kind);
     s.mons = monitors();
     if !snap(&mut s.shot) {
         return;
     }
     s.on = true;
     s.bar = kind == 5;
+    s.notch = kind == 10;
+    s.tool = if s.notch { 4 } else { kind };
     s.clip = clip;
     s.wins = list_windows();
     unsafe {
@@ -2128,6 +2174,7 @@ fn start_session(kind: i32, clip: bool) {
         }
         SetCursor(cursor_now());
     }
+    if s.notch { notify_notch(true); }
 }
 fn on_move(p: POINT) {
     let s = ss();
@@ -2228,8 +2275,21 @@ fn on_up(p: POINT) {
             let _ = ReleaseCapture();
         }
     }
-    if s.record_mode != 0 {
-        let selected = match (s.record_mode, d) {
+    if s.tool == 8 {
+        if in_rc(&s.shot.vr, p) {
+            let at = ((p.y - s.shot.vr.top) as usize * s.shot.img.w as usize + (p.x - s.shot.vr.left) as usize) * 4;
+            if let Some(pixel) = s.shot.img.px.get(at..at + 3) {
+                let hex = format!("#{:02X}{:02X}{:02X}", pixel[2], pixel[1], pixel[0]);
+                end_session();
+                if clipboard_set_text(a().msg, &hex) { avisa_shell(true); }
+                return;
+            }
+        }
+        end_session();
+        return;
+    }
+    if matches!(s.tool, 13..=15) {
+        let selected = match (s.tool, d) {
             (13, Drag::New) => {
                 s.drag = Drag::New;
                 let r = sel_now();
@@ -2244,7 +2304,7 @@ fn on_up(p: POINT) {
             _ => None,
         };
         if let Some(rect) = selected {
-            s.record_mode = 0;
+            s.tool = 4;
             end_session();
             start_recording(rect);
         }
@@ -2271,6 +2331,20 @@ fn on_up(p: POINT) {
                     s.sel = r;
                 }
             } else if big {
+                if s.tool == 7 {
+                    let im = crop(&s.shot.img, offset(r, -s.shot.vr.left, -s.shot.vr.top));
+                    let clipboard_owner = a().msg.0 as usize;
+                    end_session();
+                    std::thread::spawn(move || {
+                        if let Ok(text) = recognize_text(&im) {
+                            let owner = HWND(clipboard_owner as *mut c_void);
+                            if !text.trim().is_empty() && clipboard_set_text(owner, &text) {
+                                avisa_shell(true);
+                            }
+                        }
+                    });
+                    return;
+                }
                 launch(Job { kind: JobKind::Region, r, ..Default::default() });
                 return;
             }
@@ -2294,6 +2368,40 @@ fn on_up(p: POINT) {
     }
     invalidate_all();
 }
+fn recognize_text(im: &Img) -> Result<String> {
+    use comum::windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+    use comum::windows::Media::Ocr::OcrEngine;
+    use comum::windows::Storage::Streams::DataWriter;
+    use comum::windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+    if im.w <= 0 || im.h <= 0 {
+        return Ok(String::new());
+    }
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
+    let result = (|| {
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
+        let limit = OcrEngine::MaxImageDimension()? as i32;
+        let scale = (limit as f64 / im.w.max(im.h) as f64).min(1.0);
+        let (width, height) = ((im.w as f64 * scale).max(1.0) as i32, (im.h as f64 * scale).max(1.0) as i32);
+        let data;
+        let pixels = if scale < 1.0 {
+            data = (0..height).flat_map(|y| (0..width).flat_map(move |x| {
+                let src = ((y * im.h / height) as usize * im.w as usize + (x * im.w / width) as usize) * 4;
+                im.px[src..src + 4].iter().copied()
+            })).collect::<Vec<_>>();
+            &data
+        } else {
+            &im.px
+        };
+        let writer = DataWriter::new()?;
+        writer.WriteBytes(pixels)?;
+        let bitmap = SoftwareBitmap::CreateWithAlpha(BitmapPixelFormat::Bgra8, width, height, BitmapAlphaMode::Ignore)?;
+        bitmap.CopyFromBuffer(&writer.DetachBuffer()?)?;
+        Ok(engine.RecognizeAsync(&bitmap)?.get()?.Text()?.to_string())
+    })();
+    unsafe { RoUninitialize(); }
+    result
+}
 fn on_key(vk: u16, down: bool) {
     let s = ss();
     if !s.on {
@@ -2315,7 +2423,7 @@ fn on_key(vk: u16, down: bool) {
         if down && !s.space {
             if s.drag == Drag::New {
                 s.space = true;
-            } else if !s.bar && s.drag == Drag::None {
+            } else if !s.bar && s.drag == Drag::None && matches!(s.tool, 4 | 6) {
                 // Cmd+Shift+4 e Espaço: alterna a mira e a câmera de janela
                 s.mode = if s.mode == Mode::Window { Mode::Region } else { Mode::Window };
                 unsafe {
@@ -2773,15 +2881,29 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             let kind = w_.0 as i32;
             let clip = l.0 & 1 != 0;
             if matches!(kind, 13..=15) {
+                if a().recording.is_some() {
+                    return LRESULT(0);
+                }
                 a().rec_mic = l.0 & 2 != 0;
                 a().rec_system = l.0 & 4 != 0;
-                if !ss().on { start_session(kind, clip); }
-                return LRESULT(0);
             }
             if kind == 16 { finish_recording(true); return LRESULT(0); }
             if kind == 17 { pause_recording(); return LRESULT(0); }
             if kind == 18 { finish_recording(false); return LRESULT(0); }
-            if matches!(kind, 3..=6) {
+            if kind == 12 {
+                if ss().on && ss().notch { end_session(); }
+                return LRESULT(0);
+            }
+            if ss().on && ss().notch && matches!(kind, 3 | 4 | 6 | 7 | 8 | 13..=15) {
+                let s = ss();
+                s.tool = kind;
+                s.mode = capture_mode(kind);
+                s.clip = clip;
+                s.hover = if s.mode == Mode::Window { window_at(s.cur) } else { -1 };
+                invalidate_all();
+                return LRESULT(0);
+            }
+            if matches!(kind, 3..=8 | 10 | 13..=15) {
                 if a().count.is_some() {
                     return LRESULT(0); // contagem em andamento
                 }
@@ -2802,35 +2924,11 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_APP_KEY => on_key(w_.0 as u16, l.0 != 0),
             WM_TIMER if w_.0 == T_COUNT => tick_count(),
             WM_TIMER if w_.0 == T_RECORD => {
-                if let Some(rec) = a().recording.as_mut() {
-                    match rec.child.try_wait() {
-                        Ok(Some(status)) => {
-                            let path = rec.path.clone();
-                            let video_path = rec.video_path.clone();
-                            let audio_dir = rec.audio_dir.clone();
-                            let elapsed = record_elapsed_seconds(rec);
-                            let video_ok = status.success() && std::path::Path::new(&video_path).metadata().map(|m| m.len() > 1024).unwrap_or(false);
-                            let audio_paths = rec.audio.stop();
-                            let ok = if video_ok {
-                                match audio_paths {
-                                    Ok(paths) if paths.is_empty() => std::fs::rename(&video_path, &path).is_ok(),
-                                    Ok(paths) => mux_recording(&video_path, &paths, &path),
-                                    Err(_) => false,
-                                }
-                            } else { false };
-                            if ok {
-                                let _ = std::fs::remove_file(video_path);
-                                let _ = std::fs::remove_dir_all(audio_dir);
-                            } else {
-                                log!("screen capture: recording assembly failed; temporary video/audio kept at '{}' and '{}'", video_path, audio_dir.display());
-                            }
-                            a().recording = None;
-                            let _ = KillTimer(h, T_RECORD);
-                            notify_record(if ok { 3 } else { 5 }, elapsed);
-                        }
-                        Err(_) => discard_recording(5),
-                        _ => {}
-                    }
+                let result = a().recording.as_mut().map(|rec| rec.child.try_wait());
+                match result {
+                    Some(Ok(Some(status))) => save_recording(status.success()),
+                    Some(Err(_)) => discard_recording(5),
+                    _ => {}
                 }
             }
             WM_DISPLAYCHANGE => {
@@ -2908,6 +3006,10 @@ fn main() {
             "/4" | "--regiao" => kind = 4,
             "/5" | "--barra" => kind = 5,
             "/6" => kind = 6,
+            "/7" => kind = 7,
+            "/8" => kind = 8,
+            "/10" => kind = 10,
+            "/12" => kind = 12,
             "/13" => kind = 13,
             "/14" => kind = 14,
             "/15" => kind = 15,
@@ -2996,7 +3098,7 @@ fn main() {
             DispatchMessageW(&m);
         }
         end_session();
-        if a().recording.is_some() { discard_recording(4); }
+        if a().recording.is_some() { finish_recording(true); }
         destroy_thumb();
         destroy_overlays();
         OleUninitialize();

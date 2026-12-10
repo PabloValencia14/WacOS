@@ -529,7 +529,7 @@ fn bump_pulse() {
 unsafe extern "system" fn pulse_timer(_: HWND, _: u32, _: usize, _: u32) {
     bump_pulse();
 }
-fn start_watchdog() {
+fn start_watchdog(handoff: Option<&str>) {
     let st = s();
     unsafe {
         if PULSE.load(Ordering::Relaxed) == 0 {
@@ -548,7 +548,12 @@ fn start_watchdog() {
         }
         let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new(&exe).arg("--mesa-vigia").arg(GetCurrentProcessId().to_string()).creation_flags(0x0800_0000).spawn();
+        let mut command = std::process::Command::new(&exe);
+        command.arg("--mesa-vigia").arg(GetCurrentProcessId().to_string());
+        if let Some(handoff) = handoff {
+            command.args(["--mesa-vigia-handoff", handoff]);
+        }
+        let _ = command.creation_flags(0x0800_0000).spawn();
     }
 }
 // ------------------------------------------------------------------ papel de parede
@@ -4088,7 +4093,7 @@ pub fn icon_at(screen: POINT) -> bool {
     let w_ = unsafe { WindowFromPoint(screen) };
     class_of(unsafe { GetAncestor(w_, GA_ROOT) }) == "SequoiaMesa" && hit_screen(screen) >= 0
 }
-pub fn start(hi: HINSTANCE, msg_wnd: HWND) {
+pub fn start(hi: HINSTANCE, msg_wnd: HWND, watchdog_handoff: Option<&str>) {
     comum::novoarq::preparar(); // a lista do Novo Arquivo (issue #454), fora da interface
     let st = s();
     st.hi = hi;
@@ -4106,7 +4111,7 @@ pub fn start(hi: HINSTANCE, msg_wnd: HWND) {
         SetTimer(st.ctl, 3, 1500, None);
     }
     log!("mesa: ajuste explorer={}, Shell registrado como shell do Windows: {}", shell::setting("explorer", "(vazio)"), if winlogon_is_ours() { "sim" } else { "não" });
-    start_watchdog(); // Ctrl+Alt+Shift+F11 e Shell travado devolvem o Explorador; Shell caído também
+    start_watchdog(watchdog_handoff); // During supervised startup this watcher waits for explicit recovery ownership.
     tick();
 }
 /// o jogo fechou: a troca de tela que ficou para depois
@@ -4160,6 +4165,13 @@ pub fn settings_changed() {
 }
 pub fn no_explorer_on_exit() {
     s().no_explorer_on_exit = true;
+}
+/// A confirmed restart supervisor owns recovery while this Shell exits and the replacement starts.
+pub fn suspend_restart_watchdog() {
+    let event = s().end_event;
+    if !event.is_invalid() {
+        unsafe { let _ = SetEvent(event); }
+    }
 }
 pub fn stop(restart_explorer: bool) {
     let st = s();
@@ -4324,7 +4336,31 @@ pub fn watchdog(args: &[String]) -> bool {
     let pid: u32 = args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(0);
     unsafe {
         let proc_ = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid).or_else(|_| OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)).unwrap_or_default();
+        // Retain every handle needed for exit recovery before advertising or accepting ownership.
+        // The app may exit immediately after acceptance and release its last handle to this named event.
         let ev = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pc(&wz(&format!("SequoiaMesaFim-{pid}")))).unwrap_or_default();
+        if let Some(name) = args.iter().position(|a| a == "--mesa-vigia-handoff").and_then(|i| args.get(i + 1)) {
+            // Until the supervisor commits ownership, this process may not restart WacOS or open Explorer.
+            let ownership = CreateEventW(None, true, false, pc(&wz(&format!("{name}-watchdog-{pid}"))));
+            let armed = CreateEventW(None, true, false, pc(&wz(&format!("{name}-watchdog-armed-{pid}"))));
+            let accepted = CreateEventW(None, true, false, pc(&wz(&format!("{name}-watchdog-accepted-{pid}"))));
+            let mut transferred = false;
+            if let (Ok(ownership), Ok(armed), Ok(accepted)) = (&ownership, &armed, &accepted) {
+                if !proc_.is_invalid() && !ev.is_invalid() && WaitForSingleObject(proc_, 0) == WAIT_TIMEOUT && SetEvent(*armed).is_ok() {
+                    // If ownership and exit become signaled together, ownership wins and normal recovery handles exit.
+                    transferred = WaitForMultipleObjects(&[*ownership, proc_], false, INFINITE) == WAIT_OBJECT_0
+                        && SetEvent(*accepted).is_ok();
+                }
+            }
+            if let Ok(event) = ownership { let _ = CloseHandle(event); }
+            if let Ok(event) = armed { let _ = CloseHandle(event); }
+            if let Ok(event) = accepted { let _ = CloseHandle(event); }
+            if !transferred {
+                if !proc_.is_invalid() { let _ = CloseHandle(proc_); }
+                if !ev.is_invalid() { let _ = CloseHandle(ev); }
+                return true;
+            }
+        }
         let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let log_path = format!("{}\\shell.log", parent(&exe));
         let vlog = |t: &str| {

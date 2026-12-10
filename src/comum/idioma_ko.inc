@@ -1070,6 +1070,8 @@
 { L"Trazer Todos", L"모두 되돌리기" },
 { L"O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.", L"배경이 유리를 통해 보이고 테두리에서 휘어지며 가장자리에 빛이 반사됩니다(Tahoe와 같음). 끄면 반투명 유리가 됩니다." },
 { L"Estilo de ícones e widgets", L"아이콘 및 위젯 스타일" },
+{ L"Ícones de apps e Dock", L"앱 및 Dock 아이콘" },
+{ L"Widgets da mesa", L"데스크톱 위젯" },
 { L"Buscar Controles", L"제어 항목 검색" },
 { L"Todos os Controles", L"모든 제어 항목" },
 { L"Concluído", L"완료" },

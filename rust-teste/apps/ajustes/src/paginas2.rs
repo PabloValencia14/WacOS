@@ -610,10 +610,15 @@ pub fn ilha_dinamica() -> Page {
             2 => "notificacao",
             _ => "notch",
         })));
+        ilha.push(popup("Local da bateria", &["Automático", "No notch", "Na barra de menus"], || match setting("ilha_bateria_local", "auto").as_str() {
+            "notch" => 1,
+            "barra" => 2,
+            _ => 0,
+        }, |i| set_setting("ilha_bateria_local", match i { 1 => "notch", 2 => "barra", _ => "auto" })));
         if setting("ilha_estilo", "notch") == "notch" {
             let idle_contents = ["Off", "Weather", "Battery", "Sound", "Brightness", "CPU"];
             ilha.push(popup("Idle content on the left", &idle_contents, || match setting("ilha_repouso_esquerda", if is1("ilha_idle_weather", "1") { "clima" } else { "off" }).as_str() {
-                "clima" => 1,
+                "clima" | "tempo" => 1,
                 "bateria" => 2,
                 "som" => 3,
                 "brilho" => 4,
@@ -621,7 +626,7 @@ pub fn ilha_dinamica() -> Page {
                 _ => 0,
             }, |i| set_setting("ilha_repouso_esquerda", match i { 1 => "clima", 2 => "bateria", 3 => "som", 4 => "brilho", 5 => "cpu", _ => "off" })));
             ilha.push(popup("Idle content on the right", &idle_contents, || match setting("ilha_repouso_direita", if is1("ilha_idle_pc_battery", "1") { "bateria" } else { "off" }).as_str() {
-                "clima" => 1,
+                "clima" | "tempo" => 1,
                 "bateria" => 2,
                 "som" => 3,
                 "brilho" => 4,
@@ -677,7 +682,7 @@ pub fn ilha_dinamica() -> Page {
                 ilha.push(toggle("Fechar o notch com gesto para cima", is1("ilha_gestos_fechar", "1"), flag_set_rb("ilha_gestos_fechar"), ""));
                 ilha.push(slider("Distância do gesto", 16.0, 100.0, || num("ilha_gestos_sensibilidade", "48"), |v| set_setting("ilha_gestos_sensibilidade", &format!("{}", v.round() as i32)), "Menor", "Maior"));
             }
-        } else {
+        }
         // o tamanho da ilha aberta (normal, médio com painel compacto, grande ou Hub)
         ilha.push(popup("Tamanho ao abrir", &["Normal", "Médio (painel compacto)", "Grande (painel com barra lateral)", "Hub (Bento)"], || match setting("ilha_tamanho", "normal").as_str() {
             "medio" => 1,
@@ -687,16 +692,23 @@ pub fn ilha_dinamica() -> Page {
         }, |i| {
             set_setting("ilha_tamanho", match i { 1 => "medio", 2 => "grande", 3 => "hub", _ => "normal" })
         }));
-        ilha.push(popup("Design do painel", &["Limpo (utilitários)", "Estilo Flow (burbuja)", "Assistente (com mascote e IA)", "Hub (Bento)"], || match setting("ilha_painel_estilo", "limpo").as_str() {
-            "flow" => 1,
+        ilha.push(popup("Design do painel", &["Limpo (utilitários)", "Sóbrio (grafite mate)", "Assistente (com mascote e IA)", "Hub (Bento)"], || match setting("ilha_painel_estilo", "limpo").as_str() {
+            "sobrio" | "flow" => 1,
             "assistente" => 2,
             "hub" => 3,
             _ => 0,
         }, |i| {
-            set_setting("ilha_painel_estilo", match i { 1 => "flow", 2 => "assistente", 3 => "hub", _ => "limpo" })
+            set_setting("ilha_painel_estilo", match i { 1 => "sobrio", 2 => "assistente", 3 => "hub", _ => "limpo" })
         }));
+        // Os temas continuam disponíveis mesmo quando o painel compacto não tem a página Temas.
+        ilha.push(popup("Tema do painel", &["Apple", "Premium", "Grafite", "Meia-noite", "Claro"], || match setting("ilha_visual", "apple").as_str() {
+            "premium" => 1,
+            "grafite" => 2,
+            "meianoite" => 3,
+            "claro" => 4,
+            _ => 0,
+        }, |i| set_setting("ilha_visual", match i { 1 => "premium", 2 => "grafite", 3 => "meianoite", 4 => "claro", _ => "apple" })));
         ilha.push(toggle("Abrir ao passar o ponteiro", is1("ilha_passar", "1"), flag_set_rb("ilha_passar"), ""));
-        }
         // Discord (Grizzly, 04/12/2026): a ilha ficava escondida atrás da barra do monitor; desce a ilha (0 = no topo)
         ilha.push(slider("Distância do topo", 0.0, 120.0, || num("ilha_desvio_y", "0"), |v| set_setting("ilha_desvio_y", &format!("{}", v.round() as i32)), "No topo", "Mais abaixo"));
         // Discord (3mk, 05/12/2026): o tamanho da ilha (100 % = o de sempre), um fio claro em volta e em qual monitor

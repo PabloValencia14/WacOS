@@ -31,7 +31,7 @@ use crate::revelar;
 use crate::ponteiro;
 use crate::jogo;
 use crate::seletor;
-use crate::{abrir, alertas, atalhos, barras, bloqueio, missioncontrol, quicklook, widgets, atualizacao, boot, brilho, cantos, dashboard, dialogs, encaixe, espacos, genio, gestos, indice, instalados, janelas, palco, limites, menus, migrar, notarapida, pastas, progresso, siri, som, sombras, memoria, tempo};
+use crate::{abrir, alertas, atalhos, barras, bloqueio, missioncontrol, quicklook, widgets, atualizacao, boot, brilho, cantos, cantos_tela, dashboard, dialogs, encaixe, espacos, genio, gestos, indice, instalados, janelas, palco, limites, menus, migrar, notarapida, pastas, progresso, siri, som, sombras, memoria, tempo};
 use crate::{anim, apps, backdrop, central, dock, ilha, launchpad, leve, liquid, log, menubar, mesa, notificacoes, sentinela, shell, spotlight, tray, ui};
 
 const KEY_MARK: usize = 0x5348_4C4C; // teclas que nós mesmos injetamos
@@ -427,17 +427,22 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let ctrl = down_now(VK_CONTROL);
         let alt = down_now(VK_MENU);
         let print_screen = vk == VK_SNAPSHOT.0 as u32 && !win && !shift && !ctrl;
-        let shortcut = win && shift && matches!(vk, 51..=53 | 83);
+        let shortcut = win && shift && matches!(vk, 51..=53 | 82 | 83);
         if down && !alt && (shortcut || print_screen) && CAPTURA_EXE.load(Ordering::Relaxed) {
             if st.cap_key != vk {
                 st.cap_key = vk;
                 let kind = match vk {
+                    82 => 21,
                     83 if ctrl => 4,
                     51..=53 => vk - u32::from(b'0'),
                     _ => 5,
                 };
                 post(WM_APP_CAPTURA, kind as usize, ctrl as isize);
             }
+            return LRESULT(1);
+        }
+        if down && vk == VK_ESCAPE.0 as u32 && !shift && !ctrl && !alt && ilha::capture_toolbar_active() {
+            post(WM_APP_CAPTURA, 9, 0);
             return LRESULT(1);
         }
         if !ALT_TAB_SEMPRE.load(Ordering::Relaxed) {
@@ -765,9 +770,13 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         st.cap_key = 0; // fim do atalho da Captura de Tela: a tecla solta também é nossa
         return LRESULT(1);
     }
+    if down && is(VK_ESCAPE) && !shift && !ctrl && !alt && ilha::capture_toolbar_active() {
+        post(WM_APP_CAPTURA, 9, 0);
+        return LRESULT(1);
+    }
     let print_screen = is(VK_SNAPSHOT) && !st.win_down && !shift && !ctrl;
-    if down && !alt && CAPTURA_EXE.load(Ordering::Relaxed)
-        && (print_screen || (st.win_down && shift && matches!(vk, 51..=53 | 83)))
+    if down && !alt && CAPTURA_EXE.load(Ordering::Relaxed) &&
+        (print_screen || (st.win_down && shift && matches!(vk, 51..=53 | 82 | 83)))
     {
         // Win+Shift+3/4/5 e Win+Shift+S: a nossa Captura de Tela; com Ctrl, só área de transferência
         if st.cap_key != vk {
@@ -776,7 +785,7 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 inject(0xE8, false);
                 inject(0xE8, true);
             }
-            let kind = match vk { 83 if ctrl => 4, 51..=53 => vk - u32::from(b'0'), _ => 5 };
+            let kind = match vk { 82 => 21, 83 if ctrl => 4, 51..=53 => vk - u32::from(b'0'), _ => 5 };
             post(WM_APP_CAPTURA, kind as usize, ctrl as isize);
         }
         return LRESULT(1);
@@ -921,7 +930,7 @@ fn frente_elevada() -> Option<String> {
         let _ = QueryFullProcessImageNameW(ph, PROCESS_NAME_WIN32, PWSTR(nome.as_mut_ptr()), &mut n);
         let exe = String::from_utf16_lossy(&nome[..n as usize]).rsplit('\\').next().unwrap_or("").to_string();
         let mut tok = HANDLE::default();
-        let mut elevado = false;
+        let elevado;
         if comum::windows::Win32::System::Threading::OpenProcessToken(ph, comum::windows::Win32::Security::TOKEN_QUERY, &mut tok).is_ok() {
             let mut e = comum::windows::Win32::Security::TOKEN_ELEVATION::default();
             let mut got = 0u32;
@@ -1479,6 +1488,7 @@ fn restore() {
         return;
     }
     tray::stop();
+    cantos_tela::stop();
     menus::stop();
     dialogs::stop();
     janelas::stop();
@@ -1589,13 +1599,15 @@ fn ensure_screenshot() {
 }
 /// 3 tela inteira, 4 região/janela, 5 barra de ferramentas; clip = Ctrl seguro
 pub(crate) fn screenshot(kind: i32, clip: bool) {
-    capture_action_flags(kind, clip as isize, false, false);
+    if matches!(kind, 5 | 21) && ilha::capture_toolbar(clip, kind == 21) {
+        return;
+    }
+    capture_request(if kind == 21 { 13 } else { kind }, clip as isize);
 }
 pub(crate) fn capture_action(kind: i32, microphone: bool, system_audio: bool) {
-    capture_action_flags(kind, 0, microphone, system_audio);
+    capture_request(kind, ((microphone as isize) << 1) | ((system_audio as isize) << 2));
 }
-fn capture_action_flags(kind: i32, clip: isize, microphone: bool, system_audio: bool) {
-    let flags = clip | ((microphone as isize) << 1) | ((system_audio as isize) << 2);
+pub(crate) fn capture_request(kind: i32, flags: isize) {
     unsafe {
         let m = RegisterWindowMessageW(w!("SequoiaCaptura"));
         if let Ok(w_) = FindWindowW(w!("SequoiaCapturaMsg"), None) {
@@ -2000,6 +2012,7 @@ fn ajustes_mudaram() {
     crate::barraicones::icons_changed(); // PR #358: estilo dos ícones da barra de menus
     refresh_keyboard_flags(shell::so_dock());
     janelas::sincronizar_zen();
+    cantos_tela::settings_changed();
     backdrop::reload();
     anim::REDUCE_MOTION.store(shell::setting("reduzir_movimento", "0") == "1", Ordering::Relaxed);
     ilha::reload();
@@ -2157,40 +2170,91 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 return LRESULT(0);
             }
         };
-        // A instância nova espera este PID e o mutex; só confirmamos a saída após ela sobreviver à janela de falha inicial.
-        match std::process::Command::new(&exe).arg("--depois-de").arg(GetCurrentProcessId().to_string()).current_dir(shell::dir()).spawn() {
+        // A legacy-named instance can launch its canonical sibling directly, without an unverified relay exit.
+        let replacement = if exe.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("SequoiaShell.exe")) {
+            exe.parent().map(|dir| dir.join("WacOSShell.exe")).filter(|p| p.is_file()).unwrap_or_else(|| exe.clone())
+        } else { exe.clone() };
+        let event_name = format!("Local\\WacOSRestartPreflight-{}-{}", GetCurrentProcessId(), GetTickCount());
+        let active_name = format!("{event_name}-active");
+        let guard_name = format!("{event_name}-guard");
+        let name = wz(&event_name);
+        let Ok(ready) = CreateEventW(None, true, false, pc(&name)) else {
+            REINICIO_PENDENTE.store(false, Ordering::Release);
+            log!("restart: cannot create readiness event; current Shell stays alive");
+            return LRESULT(0);
+        };
+        let Ok(active) = CreateEventW(None, true, false, pc(&wz(&active_name))) else {
+            let _ = CloseHandle(ready);
+            REINICIO_PENDENTE.store(false, Ordering::Release);
+            return LRESULT(0);
+        };
+        let Ok(armed) = CreateEventW(None, true, false, pc(&wz(&guard_name))) else {
+            let _ = CloseHandle(ready); let _ = CloseHandle(active);
+            REINICIO_PENDENTE.store(false, Ordering::Release);
+            return LRESULT(0);
+        };
+        let parent_pid = GetCurrentProcessId().to_string();
+        match std::process::Command::new(&replacement)
+            .args(["--depois-de", &parent_pid, "--reinicio-pronto", &event_name, "--reinicio-ativo", &active_name])
+            .current_dir(shell::dir()).spawn()
+        {
             Ok(mut child) => {
-                let janela = h.0 as isize;
-                let pronto = reg_msg("ShellReiniciarConfirmado");
-                std::thread::spawn(move || {
-                    let inicio = std::time::Instant::now();
-                    loop {
-                        match child.try_wait() {
-                            // Ex.: SequoiaShell.exe migrando para WacOSShell.exe e saindo com código 0 logo em seguida.
-                            Ok(Some(status)) if status.success() => break,
-                            Ok(Some(status)) => {
-                                REINICIO_PENDENTE.store(false, Ordering::Release);
-                                log!("reiniciar: o Shell novo terminou antes da troca (código {})", status.code().unwrap_or(-1));
-                                return;
-                            }
-                            Err(e) => {
-                                REINICIO_PENDENTE.store(false, Ordering::Release);
-                                log!("reiniciar: não foi possível verificar o Shell novo ({e})");
-                                return;
-                            }
-                            Ok(None) if inicio.elapsed() >= std::time::Duration::from_secs(2) => break,
-                            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                let child_pid = child.id();
+                // This headless supervisor survives the old Shell and covers failures after the mutex handoff.
+                let Ok(mut guard) = std::process::Command::new(&exe)
+                    .args(["--reinicio-vigia", &parent_pid, &child_pid.to_string(), &active_name, &guard_name, &exe.to_string_lossy()])
+                    .current_dir(shell::dir()).spawn() else {
+                        let _ = child.kill(); let _ = child.wait();
+                        let _ = CloseHandle(ready); let _ = CloseHandle(active); let _ = CloseHandle(armed);
+                        REINICIO_PENDENTE.store(false, Ordering::Release);
+                        log!("restart: recovery supervisor unavailable; current Shell stays alive");
+                        return LRESULT(0);
+                    };
+                let guard_pid = guard.id();
+                let window = h.0 as isize;
+                let event = ready.0 as isize;
+                let other_events = (active.0 as isize, armed.0 as isize);
+                let worker = std::thread::Builder::new().spawn(move || {
+                    let ready = HANDLE(event as *mut _);
+                    let active = HANDLE(other_events.0 as *mut _);
+                    let armed = HANDLE(other_events.1 as *mut _);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    let confirmed = loop {
+                        if !matches!(child.try_wait(), Ok(None)) || !matches!(guard.try_wait(), Ok(None)) { break false; }
+                        if unsafe { WaitForSingleObject(ready, 50) } == WAIT_OBJECT_0
+                            && unsafe { WaitForSingleObject(armed, 0) } == WAIT_OBJECT_0 {
+                            // Rendering preflight plus an armed recovery supervisor permits the old Shell to exit.
+                            break true;
+                        }
+                        if std::time::Instant::now() >= deadline { break false; }
+                    };
+                    unsafe { let _ = CloseHandle(ready); let _ = CloseHandle(active); let _ = CloseHandle(armed); }
+                    if confirmed {
+                        let posted = unsafe { PostMessageW(HWND(window as *mut _), reg_msg("ShellReiniciarConfirmado"), WPARAM(0), LPARAM(0)) }.is_ok();
+                        if posted { return; }
+                    }
+                    // A timed-out replacement must not wake up later and take over after a subsequent retry.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = guard.kill(); let _ = guard.wait();
+                    REINICIO_PENDENTE.store(false, Ordering::Release);
+                    log!("restart: replacement readiness not confirmed; current Shell stays alive");
+                });
+                if worker.is_err() {
+                    for pid in [child_pid, guard_pid] {
+                        if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                            let _ = TerminateProcess(process, 1); let _ = CloseHandle(process);
                         }
                     }
-                    if unsafe { PostMessageW(HWND(janela as *mut _), pronto, WPARAM(0), LPARAM(0)) }.is_err() {
-                        REINICIO_PENDENTE.store(false, Ordering::Release);
-                        log!("reiniciar: não foi possível confirmar a troca; o Shell atual continua aberto");
-                    }
-                });
+                    let _ = CloseHandle(ready); let _ = CloseHandle(active); let _ = CloseHandle(armed);
+                    REINICIO_PENDENTE.store(false, Ordering::Release);
+                    log!("restart: readiness worker unavailable; current Shell stays alive");
+                }
             }
             Err(e) => {
+                let _ = CloseHandle(ready); let _ = CloseHandle(active); let _ = CloseHandle(armed);
                 REINICIO_PENDENTE.store(false, Ordering::Release);
-                log!("reiniciar: não abriu o Shell novo ({e}); mantendo o Shell atual");
+                log!("restart: cannot launch replacement ({e}); current Shell stays alive");
             }
         }
         return LRESULT(0);
@@ -2199,6 +2263,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         if !REINICIO_PENDENTE.load(Ordering::Acquire) {
             return LRESULT(0);
         }
+        mesa::suspend_restart_watchdog();
         mesa::no_explorer_on_exit();
         tray::sem_aviso_ao_sair();
         janelas::manter_ao_reiniciar();
@@ -2260,6 +2325,10 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     if m == reg_msg("ShellCapturaVisivel") {
         backdrop::capture_visible(w_.0 != 0);
         return LRESULT(1);
+    }
+    if m == reg_msg("ShellCapturaNotch") {
+        ilha::capture_overlay_changed(w_.0 != 0);
+        return LRESULT(0);
     }
     if m == reg_msg("ShellCapturaFeita") {
         ilha::captura(w_.0 != 0);
@@ -2420,6 +2489,13 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     if m == reload {
         ajustes_mudaram();
         return LRESULT(0);
+    }
+    if m == cantos_tela::refresh_message() {
+        cantos_tela::handle_refresh_message();
+        return LRESULT(0);
+    }
+    if m == WM_DISPLAYCHANGE || m == WM_DPICHANGED {
+        cantos_tela::request_refresh();
     }
     let shk = WM_SHELLHOOK.load(Ordering::Relaxed);
     if shk != 0 && m == shk {
@@ -2678,7 +2754,11 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_APP_CAPTURA => {
-            screenshot(w_.0 as i32, l.0 != 0);
+            if w_.0 == 9 {
+                ilha::close_capture_toolbar();
+            } else {
+                screenshot(w_.0 as i32, l.0 != 0);
+            }
             return LRESULT(0);
         }
         WM_APP_VOLUME => {
@@ -2720,12 +2800,125 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     }
     DefWindowProcW(h, m, w_, l)
 }
+struct RestartHandle(HANDLE);
+impl Drop for RestartHandle {
+    fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
+}
+fn signal_restart_event(args: &[String], flag: &str) {
+    let Some(name) = args.iter().position(|arg| arg == flag).and_then(|i| args.get(i + 1)) else { return };
+    unsafe {
+        if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, pc(&wz(name))) {
+            let _ = SetEvent(event); let _ = CloseHandle(event);
+        }
+    }
+}
+fn restart_process_active(process: HANDLE, active: HANDLE, timeout_ms: u32) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+    loop {
+        unsafe {
+            if WaitForSingleObject(process, 0) != WAIT_TIMEOUT { return false; }
+            if WaitForSingleObject(active, 100) == WAIT_OBJECT_0 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                return WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+            }
+        }
+        if std::time::Instant::now() >= deadline { return false; }
+    }
+}
+fn transfer_restart_watchdog(process: HANDLE, ownership: HANDLE, armed: HANDLE, accepted: HANDLE) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        unsafe {
+            if WaitForSingleObject(process, 0) != WAIT_TIMEOUT { return false; }
+            if WaitForSingleObject(armed, 100) == WAIT_OBJECT_0 {
+                // Wait for acknowledgement even if the app exits concurrently: an accepting watcher now owns exit recovery.
+                return SetEvent(ownership).is_ok() && WaitForSingleObject(accepted, 5000) == WAIT_OBJECT_0;
+            }
+        }
+        if std::time::Instant::now() >= deadline { return false; }
+    }
+}
+/// A separate process with no windows/hooks keeps recovery alive after the old Shell releases its mutex.
+fn restart_guard(args: &[String]) -> Option<i32> {
+    let index = args.iter().position(|arg| arg == "--reinicio-vigia")?;
+    let Some(values) = args.get(index + 1..index + 6) else { return Some(1) };
+    let run = || -> Option<()> {
+        let parent: u32 = values[0].parse().ok()?;
+        let child: u32 = values[1].parse().ok()?;
+        unsafe {
+            // Hold process handles from before handoff; PID reuse cannot redirect recovery to another process.
+            let parent = RestartHandle(OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, parent).ok()?);
+            let child = RestartHandle(OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, child).ok()?);
+            let active = RestartHandle(OpenEventW(SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE, false, pc(&wz(&values[2]))).ok()?);
+            let ownership = RestartHandle(CreateEventW(None, true, false, pc(&wz(&format!("{}-watchdog-{}", values[2], values[1])))).ok()?);
+            let watcher_armed = RestartHandle(CreateEventW(None, true, false, pc(&wz(&format!("{}-watchdog-armed-{}", values[2], values[1])))).ok()?);
+            let watcher_accepted = RestartHandle(CreateEventW(None, true, false, pc(&wz(&format!("{}-watchdog-accepted-{}", values[2], values[1])))).ok()?);
+            let armed = RestartHandle(OpenEventW(EVENT_MODIFY_STATE, false, pc(&wz(&values[3]))).ok()?);
+            SetEvent(armed.0).ok()?;
+            if WaitForSingleObject(parent.0, 60_000) != WAIT_OBJECT_0 {
+                let _ = TerminateProcess(parent.0, 1);
+                if WaitForSingleObject(parent.0, 5000) != WAIT_OBJECT_0 {
+                    let _ = std::process::Command::new("explorer.exe").spawn();
+                    return None;
+                }
+            }
+            if restart_process_active(child.0, active.0, 60_000)
+                && transfer_restart_watchdog(child.0, ownership.0, watcher_armed.0, watcher_accepted.0) { return Some(()); }
+            // Never create a second active Shell. Confirm the failed replacement has exited first.
+            if WaitForSingleObject(child.0, 0) == WAIT_TIMEOUT {
+                let _ = TerminateProcess(child.0, 1);
+                if WaitForSingleObject(child.0, 5000) != WAIT_OBJECT_0 {
+                    let _ = std::process::Command::new("explorer.exe").spawn();
+                    return None;
+                }
+            }
+            let _ = ResetEvent(active.0);
+            let previous = std::path::Path::new(&values[4]);
+            let recovery = std::process::Command::new(previous)
+                .args(["--reinicio-recuperar", "--reinicio-ativo", &values[2]])
+                .current_dir(previous.parent().unwrap_or_else(|| std::path::Path::new("."))).spawn();
+            if let Ok(mut recovery) = recovery {
+                if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, recovery.id()) {
+                    let process = RestartHandle(process);
+                    let recovery_ownership = CreateEventW(None, true, false, pc(&wz(&format!("{}-watchdog-{}", values[2], recovery.id()))));
+                    let recovery_armed = CreateEventW(None, true, false, pc(&wz(&format!("{}-watchdog-armed-{}", values[2], recovery.id()))));
+                    let recovery_accepted = CreateEventW(None, true, false, pc(&wz(&format!("{}-watchdog-accepted-{}", values[2], recovery.id()))));
+                    if let (Ok(ownership), Ok(armed), Ok(accepted)) = (recovery_ownership, recovery_armed, recovery_accepted) {
+                        let (ownership, armed, accepted) = (RestartHandle(ownership), RestartHandle(armed), RestartHandle(accepted));
+                        if restart_process_active(process.0, active.0, 60_000)
+                            && transfer_restart_watchdog(process.0, ownership.0, armed.0, accepted.0) { return Some(()); }
+                    }
+                }
+                let _ = recovery.kill(); let _ = recovery.wait();
+            }
+            // If the previous executable is also broken, restore a usable Windows desktop.
+            let _ = std::process::Command::new("explorer.exe").spawn();
+            None
+        }
+    };
+    Some(if run().is_some() { 0 } else { 1 })
+}
 /// o Shell de verdade: janelas, ganchos, barra do Windows escondida e o laço de mensagens. Nunca roda no modo foto.
 pub fn rodar(args: &[String]) -> i32 {
-    if migrar::trocar_pelo_novo() {
+    if let Some(result) = restart_guard(args) { return result; }
+    if !args.iter().any(|arg| arg == "--reinicio-recuperar") && migrar::trocar_pelo_novo() {
         return 0;
     }
     unsafe {
+        let restart_ready = args.iter().position(|arg| arg == "--reinicio-pronto").and_then(|i| args.get(i + 1));
+        let preinitialized = if let Some(name) = restart_ready {
+            // Prepare rendering while the old Shell still owns the single-instance mutex and is fully usable.
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let hi = GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default();
+            shell::set_inst(hi);
+            if OleInitialize(None).is_err() || !ui::init() { return 1; }
+            let wide = wz(name);
+            let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, pc(&wide)) else { return 1; };
+            let signaled = SetEvent(event).is_ok();
+            let _ = CloseHandle(event);
+            if !signaled { return 1; }
+            true
+        } else { false };
         if let Some(i) = args.iter().position(|a| a == "--depois-de") {
             // reinício: espera o Shell antigo sair (até 20 s)
             if let Some(pid) = args.get(i + 1).and_then(|p| p.parse().ok()) {
@@ -2754,8 +2947,8 @@ pub fn rodar(args: &[String]) -> i32 {
         let _ = std::fs::rename(format!("{dir}\\shell.log"), format!("{dir}\\shell-anterior.log"));
         shell::log_abrir(&format!("{dir}\\shell.log"));
         log!("Shell iniciando (porte em Rust)");
-        let _ = OleInitialize(None);
-        if !ui::init() {
+        if !preinitialized { let _ = OleInitialize(None); }
+        if !preinitialized && !ui::init() {
             log!("erro: Direct2D/DirectWrite");
             return 1;
         }
@@ -2857,7 +3050,8 @@ pub fn rodar(args: &[String]) -> i32 {
         gestos::sync();
         boot::progress(0.7);
         tray::start(Box::new(menubar::update));
-        mesa::start(hi, g_msg);
+        let watchdog_handoff = args.iter().position(|a| a == "--reinicio-ativo").and_then(|i| args.get(i + 1));
+        mesa::start(hi, g_msg, watchdog_handoff.map(String::as_str));
         menus::start();
         if !so_dock {
             dialogs::start();
@@ -2880,6 +3074,7 @@ pub fn rodar(args: &[String]) -> i32 {
         }
         sync_barra_secundaria(); // guarda o valor de agora (as mudanças depois vêm pelo Ajustes)
         apply_work_area();
+        cantos_tela::start();
         WM_SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::Relaxed);
         let _ = RegisterShellHookWindow(g_msg);
         let _ = RegisterHotKey(g_msg, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12.0 as u32);
@@ -2916,12 +3111,19 @@ pub fn rodar(args: &[String]) -> i32 {
         sentinela::start(g_msg);
         comum::google_calendar::start_background();
         let mut m = MSG::default();
+        let mut announce_active = true;
+        let _ = PostMessageW(g_msg, WM_NULL, WPARAM(0), LPARAM(0));
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             mesa::pulse(); // o vigia vê o pulso também com a fila sempre cheia
             sentinela::ULTIMA_MSG.store(m.message, Ordering::Relaxed);
             sentinela::ULTIMA_JANELA.store(m.hwnd.0 as isize, Ordering::Relaxed);
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
+            if announce_active {
+                // Mandatory windows exist and the message loop has dispatched its first message.
+                signal_restart_event(args, "--reinicio-ativo");
+                announce_active = false;
+            }
         }
         restore();
         let _ = DeregisterShellHookWindow(g_msg);

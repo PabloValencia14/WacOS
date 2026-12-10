@@ -23,6 +23,7 @@ use comum::windows::Win32::Graphics::Dwm::*;
 use comum::windows::Win32::Graphics::Dxgi::IDXGIDevice3;
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::Media::Audio::*;
+use comum::windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::Diagnostics::ToolHelp::*;
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
@@ -40,6 +41,7 @@ const HELPERS_EVERY: u32 = 300000; // ajudantes: a cada 5 min
 #[derive(Default)]
 struct Nap {
     exe: String,
+    creation_time: u64,
     hidden_since: u32, // 0 = à vista
     retry_at: u32,     // a soneca falhou: só tenta de novo depois disso
     napped: bool,
@@ -193,6 +195,20 @@ fn set_throttle(pid: u32, on: bool, n: &mut Nap) -> bool {
             Ok(h) => h,
             Err(_) => return !on && GetLastError() == ERROR_INVALID_PARAMETER,
         };
+        let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        if GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user).is_err() {
+            let _ = CloseHandle(h);
+            return false;
+        }
+        let identity = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+        if !on && n.creation_time != identity {
+            // The original process exited and Windows reused its PID. Never alter the replacement process.
+            let _ = CloseHandle(h);
+            return true;
+        }
+        if on {
+            n.creation_time = identity;
+        }
         let sz = std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32;
         let msz = std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32;
         let mut s_ = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ..Default::default() };
@@ -206,24 +222,36 @@ fn set_throttle(pid: u32, on: bool, n: &mut Nap) -> bool {
             }
             s_.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
             s_.StateMask = s_.ControlMask;
+            let mut mcur = MEMORY_PRIORITY_INFORMATION::default();
+            n.had_mem_before = GetProcessInformation(h, ProcessMemoryPriority, &mut mcur as *mut _ as *mut _, msz).is_ok();
+            n.before_mem = mcur;
+            n.before_prio = GetPriorityClass(h);
+            if !n.had_before || !n.had_mem_before || n.before_prio == 0 {
+                let _ = CloseHandle(h);
+                return false;
+            }
+            // Persist identity and the complete original state before changing any process setting.
+            // If durable recovery is unavailable, leave this app awake.
+            if !persist_nap(pid, n) {
+                let _ = CloseHandle(h);
+                return false;
+            }
         } else if n.had_before {
             // 0/0 = o Windows decide
             s_.ControlMask = n.before.ControlMask;
             s_.StateMask = n.before.StateMask;
         }
         let ok = SetProcessInformation(h, ProcessPowerThrottling, &s_ as *const _ as *const _, sz).is_ok();
+        if on && !ok {
+            if let Some(path) = recovery_path(pid, n) { let _ = std::fs::remove_file(path); }
+        }
         let mut ok_all = ok;
         if on && ok {
-            let mut mcur = MEMORY_PRIORITY_INFORMATION::default();
-            n.had_mem_before = GetProcessInformation(h, ProcessMemoryPriority, &mut mcur as *mut _ as *mut _, msz).is_ok();
-            n.before_mem = mcur;
-            if !n.had_mem_before || mcur.MemoryPriority.0 > MEMORY_PRIORITY_MEDIUM.0 {
+            if !n.had_mem_before || n.before_mem.MemoryPriority.0 > MEMORY_PRIORITY_MEDIUM.0 {
                 let med = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_MEDIUM };
                 let _ = SetProcessInformation(h, ProcessMemoryPriority, &med as *const _ as *const _, msz);
             }
-            let pcur = GetPriorityClass(h);
-            n.before_prio = pcur;
-            if pcur == NORMAL_PRIORITY_CLASS.0 {
+            if n.before_prio == NORMAL_PRIORITY_CLASS.0 {
                 let _ = SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS);
             }
         } else if !on {
@@ -238,7 +266,9 @@ fn set_throttle(pid: u32, on: bool, n: &mut Nap) -> bool {
                 }
             } else {
                 let norm = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_NORMAL };
-                let _ = SetProcessInformation(h, ProcessMemoryPriority, &norm as *const _ as *const _, msz);
+                if SetProcessInformation(h, ProcessMemoryPriority, &norm as *const _ as *const _, msz).is_err() {
+                    ok_all = false;
+                }
             }
             if n.before_prio == NORMAL_PRIORITY_CLASS.0 && GetPriorityClass(h) == BELOW_NORMAL_PRIORITY_CLASS.0 {
                 if SetPriorityClass(h, NORMAL_PRIORITY_CLASS).is_err() {
@@ -256,8 +286,62 @@ fn set_throttle(pid: u32, on: bool, n: &mut Nap) -> bool {
         ok_all || exited
     }
 }
+fn recovery_dir() -> Option<std::path::PathBuf> {
+    comum::ajustes::caminho_padrao().and_then(|path| path.parent().map(|dir| dir.join("app-nap-recovery")))
+}
+fn recovery_path(pid: u32, n: &Nap) -> Option<std::path::PathBuf> {
+    recovery_dir().map(|dir| dir.join(format!("{pid}-{}.txt", n.creation_time)))
+}
+fn persist_nap(pid: u32, n: &Nap) -> bool {
+    use std::io::Write;
+    let Some(path) = recovery_path(pid, n) else { return false };
+    let Some(dir) = path.parent() else { return false };
+    let body = format!("{pid} {} {} {} {} {} {} {}\n", n.creation_time, n.before.ControlMask,
+        n.before.StateMask, u8::from(n.had_before), n.before_mem.MemoryPriority.0,
+        u8::from(n.had_mem_before), n.before_prio);
+    let tmp = path.with_extension("tmp");
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()
+    };
+    if write().is_err() {
+        log!("memoria: durable App Nap recovery unavailable; leaving PID {pid} awake");
+        return false;
+    }
+    let (from, to) = (wz(&tmp.to_string_lossy()), wz(&path.to_string_lossy()));
+    unsafe { MoveFileExW(pc(&from), pc(&to), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH).is_ok() }
+}
+fn load_pending_restores(st: &mut S) {
+    let Some(dir) = recovery_dir() else { return };
+    let Ok(files) = std::fs::read_dir(dir) else { return };
+    for file in files.flatten() {
+        let path = file.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("txt") { continue; }
+        let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+        let values: Option<Vec<u64>> = raw.split_whitespace().map(|v| v.parse().ok()).collect();
+        let Some(v) = values.filter(|v| v.len() == 8) else { continue };
+        if v[0] > u32::MAX as u64 || v[1] == 0 || v[2..].iter().any(|v| *v > u32::MAX as u64) { continue; }
+        let pid = v[0] as u32;
+        let n = Nap {
+            exe: exe_of(pid), creation_time: v[1], napped: true, wake_pending: true,
+            before: PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: v[2] as u32, StateMask: v[3] as u32 },
+            had_before: v[4] != 0,
+            before_mem: MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY(v[5] as u32) },
+            had_mem_before: v[6] != 0, before_prio: v[7] as u32, ..Default::default()
+        };
+        if recovery_path(pid, &n).as_ref() == Some(&path) {
+            st.procs.entry(pid).or_insert(n);
+        }
+    }
+}
 fn restore_nap(pid: u32, n: &mut Nap, why: &str) -> bool {
     if set_throttle(pid, false, n) {
+        if let Some(path) = recovery_path(pid, n) {
+            let _ = std::fs::remove_file(path);
+        }
         n.napped = false;
         n.wake_pending = false;
         log!("memoria: {} acordou ({why})", n.exe);
@@ -729,6 +813,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32,
 }
 pub fn start() {
     let st = s();
+    load_pending_restores(st);
     retry_pending_restores(st, "reinício");
     start_nap_workers(st);
     unsafe {
@@ -747,6 +832,7 @@ pub fn stop() {
     }
     st.nap_rx = None;
     unsafe {
+        let _ = KillTimer(None, T_MEM);
         if !st.ev.is_invalid() {
             let _ = UnhookWinEvent(st.ev);
             st.ev = HWINEVENTHOOK::default();
@@ -766,6 +852,9 @@ pub fn stop() {
     st.exe_cache.clear();
     if restored > 0 || pending > 0 {
         log!("memoria: {restored} apps acordados ao sair; {pending} pendentes para reintento");
+        if pending > 0 {
+            log!("memoria: pending restores remain in {:?}; next Shell startup retries after PID/creation-time validation", recovery_dir());
+        }
     }
 }
 pub fn level() -> i32 {

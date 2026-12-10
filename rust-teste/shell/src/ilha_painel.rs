@@ -517,8 +517,10 @@ unsafe fn px_conversa(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Re
     let ca = if ca.right - ca.left > 480.0 {
         let lr = rf(ca.left, ca.top, ca.left + 170.0, ca.bottom);
         px_lista_conversas(dc, br, lr);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.07)));
-        dc.DrawLine(pt(lr.right + 8.0, ca.top), pt(lr.right + 8.0, ca.bottom), br, 0.8, None);
+        if !is_sobrio() {
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.07)));
+            dc.DrawLine(pt(lr.right + 8.0, ca.top), pt(lr.right + 8.0, ca.bottom), br, 0.8, None);
+        }
         rf(lr.right + 18.0, ca.top, ca.right, ca.bottom)
     } else {
         ca
@@ -1060,6 +1062,23 @@ unsafe fn botao_redondo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: P
     add_hit(id, around(c.x, c.y, r * 2.0, r * 2.0), 0);
 }
 unsafe fn px_timer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
+    let minimum = if s().t_run { 204.0 } else { 300.0 };
+    let height = (ca.bottom - ca.top).max(0.0);
+    if height < minimum {
+        if height <= 0.0 {
+            return;
+        }
+        // Fit the complete timer canvas, including Start and the sound picker, to the bounded viewport.
+        // escalado applies the same transform to hit targets and preserves wheel/drag routing.
+        let scale = height / minimum;
+        let x = (ca.left + ca.right) * 0.5 * (1.0 - scale);
+        let y = ca.top * (1.0 - scale);
+        escalado(dc, scale, x, y, || px_timer_body(dc, br, rf(ca.left, ca.top, ca.right, ca.top + minimum)));
+    } else {
+        px_timer_body(dc, br, ca);
+    }
+}
+unsafe fn px_timer_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
     let st = s();
     let f = fonts();
     let p = px();
@@ -1082,7 +1101,8 @@ unsafe fn px_timer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF
         // os Recentes numa coluna de largura fixa à direita; as rodas centradas no espaço que sobra
         let col_w = 200.0f32.min((ca.right - ca.left) * 0.36);
         let rx = ca.right - col_w;
-        let (rh, cw, gap) = (40.0, 100.0f32.min((rx - 24.0 - ca.left - 12.0) / 3.0), 6.0);
+        let rh = ((ca.bottom - ca.top - 116.0) / 5.0).clamp(24.0, 40.0);
+        let (cw, gap) = (100.0f32.min((rx - 24.0 - ca.left - 12.0) / 3.0), 6.0);
         let cy = ca.top + 6.0 + rh * 2.5;
         let x0 = ca.left + ((rx - 24.0 - ca.left) - (3.0 * cw + 2.0 * gap)).max(0.0) / 2.0;
         let faixa = rf(x0 - 2.0, cy - rh / 2.0, x0 + 3.0 * cw + 2.0 * gap + 2.0, cy + rh / 2.0);
@@ -1232,6 +1252,9 @@ fn px_roda_clique(h: Hit, p: Ponto) {
 }
 
 // ---- os Copiados na área toda
+const CLIP_PANEL_HEADER: f32 = 32.0;
+const CLIP_PANEL_ROW: f32 = 50.0;
+const CLIP_PANEL_GAP: f32 = 6.0;
 unsafe fn px_copiados(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
     let st = s();
     let f = fonts();
@@ -1249,9 +1272,9 @@ unsafe fn px_copiados(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: Re
     chip(dc, br, lr, 11.0, hq(HitId::ClipClr, 0));
     text(dc, br, &tr("Limpar"), &f.small_c, lr, if hover(HitId::ClipClr, 0) { WHITE } else { GRAY });
     add_hit(HitId::ClipClr, lr, 0);
-    let ca = rf(ca.left, ca.top + 32.0, ca.right, ca.bottom);
+    let ca = rf(ca.left, ca.top + CLIP_PANEL_HEADER, ca.right, ca.bottom);
     let tf = fonte_q(12.0, DWRITE_FONT_WEIGHT_NORMAL);
-    let (rh, gap) = (50.0, 6.0);
+    let (rh, gap) = (CLIP_PANEL_ROW, CLIP_PANEL_GAP);
     let n = st.clips.len();
     let total = n as f32 * (rh + gap) - gap;
     let vista = ca.bottom - ca.top;

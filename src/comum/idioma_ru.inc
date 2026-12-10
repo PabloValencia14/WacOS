@@ -1070,6 +1070,8 @@
 { L"Trazer Todos", L"Вернуть все" },
 { L"O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.", L"Фон виден сквозь стекло и изгибается по краям, с бликом света на кромке, как в Tahoe. Если выключено, стекло матовое." },
 { L"Estilo de ícones e widgets", L"Стиль значков и виджетов" },
+{ L"Ícones de apps e Dock", L"Значки приложений и Dock" },
+{ L"Widgets da mesa", L"Виджеты рабочего стола" },
 { L"Buscar Controles", L"Поиск элементов" },
 { L"Todos os Controles", L"Все элементы" },
 { L"Concluído", L"Готово" },

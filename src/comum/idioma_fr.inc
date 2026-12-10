@@ -1070,6 +1070,8 @@
 { L"Trazer Todos", L"Tout ramener" },
 { L"O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.", L"L’arrière-plan apparaît à travers le verre et se courbe sur les bords, avec un reflet de lumière sur le contour, comme dans Tahoe. Désactivé, le verre est dépoli." },
 { L"Estilo de ícones e widgets", L"Style des icônes et widgets" },
+{ L"Ícones de apps e Dock", L"Icônes des apps et du Dock" },
+{ L"Widgets da mesa", L"Widgets du bureau" },
 { L"Buscar Controles", L"Rechercher des commandes" },
 { L"Todos os Controles", L"Toutes les commandes" },
 { L"Concluído", L"OK" },

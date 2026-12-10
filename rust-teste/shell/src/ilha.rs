@@ -105,6 +105,8 @@ const TM_SAIDA: usize = 143;
 const TM_CONT: usize = 145;
 /// a escuta do nome conferida a cada 5 s: com a IA parada e o nome ligado, se a escuta morreu, liga de novo (issue #561)
 const TM_PALAVRA: usize = 146;
+const WM_IL_SIMP: u32 = WM_APP + 81;
+const TM_CAPTURE_TOOLS: usize = 152;
 const WM_IL_FLOW: u32 = WM_APP + 80;
 const WM_IL_T3: u32 = WM_APP + 79;
 const WM_IL_T3_REPLY: u32 = WM_APP + 82;
@@ -190,6 +192,7 @@ enum Mode {
     Ia,
     FlowLive,
     T3Prompt,
+    CaptureTools,
 }
 const TAB_HOME: usize = 0;
 const TAB_TIMER: usize = 1;
@@ -2055,45 +2058,185 @@ fn t3_badge_count() -> usize {
         t3.active_runs.max(t3.running_subagents).max(t3.threads.len())
     }
 }
+fn notch_text(pt: &str, en: &str, es: &str) -> String {
+    if comum::idioma::code() == "es" { es.to_owned() } else { tr_pick(pt, en) }
+}
+
+struct CaptureTools {
+    clip: bool,
+    kind: i32,
+    selected: i32,
+    picker: bool,
+    mic: bool,
+    system_audio: bool,
+}
+
+static CAPTURE_TOOLS: Global<CaptureTools> = Global::new(CaptureTools { clip: false, kind: 4, selected: 2, picker: false, mic: false, system_audio: false });
+static CAPTURE_TOOLS_OPEN: AtomicBool = AtomicBool::new(false);
+// Prazo mínimo para o seletor nativo assumir o foco ou a captura congelar a tela.
+static CAPTURE_PAUSE: Global<u64> = Global::new(0);
+
 pub(crate) fn capture_recording_changed(status: u8, elapsed_seconds: u32) {
-    if status > 5 { return; }
-    unsafe { let _ = KillTimer(s().wnd, TM_CAPTURE_RECORDING); }
+    if !(1..=5).contains(&status) {
+        return;
+    }
     let recording = CAPTURE_RECORDING.get();
     let now = unsafe { GetTickCount64() };
     if recording.status == 1 {
         recording.elapsed_ms = recording.elapsed_ms.saturating_add(now.saturating_sub(recording.changed_at));
+    } else if recording.status != 2 {
+        recording.elapsed_ms = 0;
+    }
+    if matches!(status, 1 | 2) && elapsed_seconds > 0 {
+        recording.elapsed_ms = u64::from(elapsed_seconds) * 1000;
     }
     recording.status = status;
     recording.changed_at = now;
-    if status == 1 || status == 2 {
-        recording.elapsed_ms = (elapsed_seconds as u64).saturating_mul(1000);
-    }
-    if t3_active_prompt().is_none() {
-        s().tab = TAB_CAPTURE;
-        s().open_on = true;
+    CAPTURE_TOOLS_OPEN.store(false, Ordering::Relaxed);
+    *CAPTURE_PAUSE.get() = 0;
+    unsafe {
+        let w = s().wnd;
+        let affinity = if status <= 2 { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        let _ = SetWindowDisplayAffinity(w, affinity);
+        let back = vidro().back;
+        if !back.is_invalid() {
+            let _ = SetWindowDisplayAffinity(back, affinity);
+        }
+        SetTimer(w, TM_CAPTURE_TOOLS, 200, None);
     }
     update();
     paint();
-    if status > 2 {
-        unsafe { SetTimer(s().wnd, TM_CAPTURE_RECORDING, 2600, None); }
+}
+
+fn capture_selection_kind(kind: i32, selected: i32) -> i32 {
+    if selected != 5 {
+        return kind;
+    }
+    match kind {
+        6 => 14,
+        3 => 15,
+        _ => 13,
     }
 }
+
+pub(crate) fn capture_toolbar_active() -> bool {
+    CAPTURE_TOOLS_OPEN.load(Ordering::Relaxed)
+}
+
 pub(crate) fn can_redirect_native_snip() -> bool {
     let st = s();
-    st.on && st.open_on && st.tab == TAB_CAPTURE && notch() && !st.full && st.foto.is_none() && !crate::bloqueio::active()
+    st.on && notch() && st.foto.is_none() && !st.wnd.is_invalid() && CAPTURE_RECORDING.get().status == 0 && !crate::bloqueio::active()
 }
+
 pub(crate) fn recover_capture_toolbar() {
-    if can_redirect_native_snip() {
-        s().tab = TAB_CAPTURE;
-        s().open_on = true;
-        update();
-        paint();
+    if can_redirect_native_snip() && !capture_toolbar_active() {
+        capture_toolbar(false, false);
     }
 }
+
+pub(crate) fn capture_toolbar(clip: bool, video: bool) -> bool {
+    let st = s();
+    if CAPTURE_RECORDING.get().status != 0 {
+        return true;
+    }
+    if st.wnd.is_invalid() || !st.on || st.full || !notch() || *CAPTURE_PAUSE.get() != 0 {
+        return false;
+    }
+    if CAPTURE_TOOLS_OPEN.swap(true, Ordering::Relaxed) {
+        if video { capture_tool_click(5); } else { close_capture_toolbar(); }
+        return true;
+    }
+    *CAPTURE_TOOLS.get() = CaptureTools { clip, kind: 4, selected: if video { 5 } else { 2 }, picker: false, mic: false, system_audio: false };
+    st.open_on = false;
+    st.peek_on = false;
+    pause_capture_toolbar();
+    crate::principal::screenshot(10, clip);
+    true
+}
+
+fn pause_capture_toolbar() {
+    unsafe {
+        *CAPTURE_PAUSE.get() = GetTickCount64() + 6000;
+        let _ = ShowWindow(s().wnd, SW_HIDE);
+        vidro_segue();
+        let _ = comum::windows::Win32::Graphics::Dwm::DwmFlush();
+        SetTimer(s().wnd, TM_CAPTURE_TOOLS, 200, None);
+    }
+}
+
+pub(crate) fn capture_overlay_changed(ready: bool) {
+    if !capture_toolbar_active() {
+        if ready {
+            crate::principal::screenshot(12, false);
+
+        }
+        return;
+    }
+    CAPTURE_TOOLS_OPEN.store(ready, Ordering::Relaxed);
+    *CAPTURE_PAUSE.get() = 0;
+    unsafe {
+        let w = s().wnd;
+        let _ = KillTimer(w, TM_CAPTURE_TOOLS);
+        update();
+        if s().mode != Mode::Hidden {
+            let _ = SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        if ready {
+            if CAPTURE_TOOLS.get().selected == 5 {
+                crate::principal::capture_request(13, 0);
+            }
+            SetTimer(w, TM_CAPTURE_TOOLS, 120, None);
+        }
+    }
+}
+
+pub(crate) fn close_capture_toolbar() {
+    if capture_toolbar_active() {
+        crate::principal::screenshot(12, false);
+        capture_overlay_changed(false);
+    }
+}
+
+fn capture_tool_click(action: i32) {
+    let tools = CAPTURE_TOOLS.get();
+    match action {
+        0 => close_capture_toolbar(),
+        1 => { tools.picker = !tools.picker; update(); paint(); }
+        2 | 3 | 4 | 5 | 6 | 7 | 8 | 19 | 20 => {
+            if matches!(action, 3 | 4 | 6) {
+                tools.kind = action;
+            } else if action == 19 {
+                tools.mic = !tools.mic;
+            } else if action == 20 {
+                tools.system_audio = !tools.system_audio;
+            } else {
+                tools.selected = action;
+            }
+            tools.picker = false;
+            let mode = if matches!(tools.selected, 7 | 8) { tools.selected }
+                else { capture_selection_kind(tools.kind, tools.selected) };
+            let flags = (tools.clip as isize) | ((tools.mic as isize) << 1) | ((tools.system_audio as isize) << 2);
+            crate::principal::capture_request(mode, flags);
+            update();
+            paint();
+        }
+        16..=18 => crate::principal::screenshot(action, false),
+        _ => {}
+    }
+}
+
 fn want() -> Mode {
     let st = s();
     if st.overview {
         return Mode::Hidden;
+    }
+    if *CAPTURE_PAUSE.get() != 0 {
+        return st.mode;
+    }
+    if (CAPTURE_RECORDING.get().status != 0 || capture_toolbar_active())
+        && st.on && !st.full && notch() && t3_active_prompt().is_none()
+    {
+        return Mode::CaptureTools;
     }
     if ia().fase != IaFase::Nada && !st.full && !(ia().no_painel && st.open_on && st.on) {
         return Mode::Ia; // a IA aparece mesmo com a ilha desligada (só enquanto conversa)
@@ -2159,6 +2302,12 @@ fn size_of(m: Mode) -> Size {
         };
         return panel;
     }
+    if m == Mode::CaptureTools {
+        let tools = CAPTURE_TOOLS.get();
+        let extra = (if tools.picker { 84.0 } else { 0.0 })
+            + (if tools.selected == 5 && CAPTURE_RECORDING.get().status == 0 { 30.0 } else { 0.0 });
+        return sz(352.0, st.bar_pt + 42.0 + extra, 10.0, 20.0);
+    }
     if m == Mode::T3Prompt {
         let body_h = t3_active_prompt().map(|p| t3_prompt_body_h(&p)).unwrap_or(110.0);
         return if !notch() {
@@ -2190,7 +2339,8 @@ fn size_of(m: Mode) -> Size {
     if notch() {
         let h = st.bar_pt;
         if m == Mode::Idle {
-            let wings = idle_slot_width(true) + idle_slot_width(false);
+            let left_wing = if t3_active() { 162.0 } else { idle_slot_width(true) };
+            let wings = left_wing + idle_slot_width(false);
             return sz(NOTCH_W + wings + pv + t3w, h, 6.0, 14.0);
         }
         if m == Mode::Media {
@@ -2207,7 +2357,7 @@ fn size_of(m: Mode) -> Size {
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
                 Mode::Open => sz(OPEN_W, h + BODY_H + letra_h(), 0.0, 10.0),
-                Mode::Hidden | Mode::Ia | Mode::FlowLive | Mode::T3Prompt => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
+                Mode::Hidden | Mode::Ia | Mode::FlowLive | Mode::T3Prompt | Mode::CaptureTools => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
             };
         }
         return match m {
@@ -2216,7 +2366,7 @@ fn size_of(m: Mode) -> Size {
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
             Mode::Open => sz(OPEN_W + 38.0, h + BODY_H + letra_h(), 19.0, if visual_ilha() == 0 { 16.0 } else { 24.0 }), // com as orelhas
-            Mode::Hidden | Mode::Ia | Mode::FlowLive | Mode::T3Prompt => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
+            Mode::Hidden | Mode::Ia | Mode::FlowLive | Mode::T3Prompt | Mode::CaptureTools => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
         };
     }
     match m {
@@ -2236,7 +2386,7 @@ fn size_of(m: Mode) -> Size {
             };
             sz(OPEN_W, 28.0 + BODY_H + letra_h(), r, r)
         }
-        Mode::Hidden | Mode::Ia | Mode::FlowLive | Mode::T3Prompt => sz(90.0, 14.0, 7.0, 7.0),
+        Mode::Hidden | Mode::Ia | Mode::FlowLive | Mode::T3Prompt | Mode::CaptureTools => sz(90.0, 14.0, 7.0, 7.0),
     }
 }
 /// o período armado do TM_IA (0 = desligado)
@@ -2407,8 +2557,8 @@ fn update() {
     }
     let now = anim::now();
     if m != st.mode {
-        let big = matches!(m, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt);
-        let was_big = matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt);
+        let big = matches!(m, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt | Mode::CaptureTools);
+        let was_big = matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt | Mode::CaptureTools);
         st.spring_kind = if big {
             1
         } else if was_big {
@@ -3421,6 +3571,15 @@ fn ia_pergunta(q: String) {
 fn fonts() -> Fonts {
     s().fonts.clone().unwrap()
 }
+fn is_sobrio() -> bool {
+    matches!(s().painel_estilo.as_str(), "sobrio" | "flow")
+}
+const NOTCH_PANEL_SURFACE: u32 = 0x111417;
+const NOTCH_CONTROL_SELECTED: u32 = 0x252c31;
+const NOTCH_CONTROL_HOVER: u32 = 0x20262b;
+const NOTCH_CONTROL_PRESSED: u32 = 0x303940;
+const NOTCH_TEXT_SECONDARY: u32 = 0xaeb8be;
+
 fn painel_wacos_aberto() -> bool {
     !notch() && s().mode == Mode::Open && visual_ilha() == 0
 }
@@ -8026,6 +8185,7 @@ fn visual_ilha() -> u8 {
     if let Some(v) = *VISUAL_FOTO.get() {
         return v;
     }
+    if is_sobrio() && s().mode == Mode::Open { return 2; }
     match shell::setting("ilha_visual", "apple").as_str() {
         "premium" => 1,
         "grafite" => 2,
@@ -8326,7 +8486,13 @@ fn hub_layout() -> ExpandedLayout {
     let st = s();
     let music = st.hub_music && st.tab == TAB_HOME;
     let content_h = if music { HUB_DETAIL_TOTAL_H } else { hub_grid_height() };
-    let viewport_h = content_h.min(expanded_max_viewport_h());
+    let height_limit = if notch() {
+        let scale = if (ia().panel_z - PANEL_Z_MEDIO).abs() < 0.01 { 0.75 } else { 1.0 };
+        expanded_max_viewport_h() * scale
+    } else {
+        expanded_max_viewport_h()
+    };
+    let viewport_h = content_h.min(height_limit);
     let max_scroll = if music {
         (HUB_DETAIL_BODY_H - (viewport_h - HUB_DETAIL_BAR_H).max(0.0)).clamp(0.0, HUB_DETAIL_BODY_H)
     } else {
@@ -8562,7 +8728,11 @@ fn idle_slot_kind(left: bool) -> String {
     } else {
         ("ilha_repouso_direita", if idle_pc_battery() { "bateria" } else { "off" })
     };
-    shell::setting(key, default)
+    match shell::setting(key, default).as_str() {
+        "tempo" => "clima".into(),
+        "bateria" if shell::setting("ilha_bateria_local", "auto") == "barra" => "off".into(),
+        value => value.into(),
+    }
 }
 
 fn idle_slot_active(left: bool) -> bool {
@@ -8641,7 +8811,9 @@ unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let st = s();
     let mut slot_box = b;
     slot_box.right -= if st.priv_ != 0 { 14.0 } else { 0.0 };
-    let _ = draw_idle_slot(dc, br, slot_box, cy, true);
+    if !t3_active() {
+        let _ = draw_idle_slot(dc, br, slot_box, cy, true);
+    }
     let right_used = draw_idle_slot(dc, br, slot_box, cy, false);
     if periph_in_notch() && !right_used {
         crate::perifericos::refresh();
@@ -9805,7 +9977,7 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
         nome_r + 6.0
     } else {
         let cur_name = secao_atual().map(|i| tr(SECOES[i].0)).unwrap_or_else(|| tr("Ilha Dinâmica"));
-        if st.painel_estilo == "flow" {
+        if is_sobrio() {
             let dot_c = if st.flow.recording { hexcor(0xff7464, 1.0) } else { hexcor(0xb9e957, 1.0) };
             br.SetColor(&tinta(&dot_c));
             dc.FillEllipse(&ell(pt(l + 11.0, top + 18.0), 4.0, 4.0), br);
@@ -9906,6 +10078,107 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
         update();
     }
 }
+unsafe fn draw_capture_tools(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    if CAPTURE_RECORDING.get().status != 0 {
+        draw_capture_recording(dc, br, b);
+        return;
+    }
+    let state = CAPTURE_TOOLS.get();
+    let f = fonts();
+    let origin = (b.left + b.right - 304.0) / 2.0;
+    let y = b.top + 10.0;
+    let label = |kind| match kind {
+        3 => notch_text("Tela inteira", "Full screen", "Pantalla completa"),
+        6 => notch_text("Janela", "Window", "Ventana"),
+        _ => notch_text("Retângulo", "Rectangle", "Rectángulo"),
+    };
+    let captions = [
+        notch_text("Capturar imagem", "Take screenshot", "Capturar imagen"),
+        notch_text("Gravar tela", "Record screen", "Grabar pantalla"),
+        label(state.kind),
+        notch_text("Copiar texto da tela", "Copy text from screen", "Copiar texto de la pantalla"),
+        notch_text("Copiar cor em HEX", "Copy color as HEX", "Copiar color en HEX"),
+        notch_text("Fechar", "Close", "Cerrar"),
+    ];
+    let mut x = origin;
+    let instruction = match (state.selected, state.kind) {
+        (7, _) => notch_text("Selecione o texto", "Select an area with text", "Selecciona un área con texto"),
+        (8, _) => notch_text("Clique em uma cor", "Click a colour", "Haz clic en un color"),
+        (5, 6) => notch_text("Escolha a janela para gravar", "Choose a window to record", "Elige la ventana que quieres grabar"),
+        (5, 3) => notch_text("Escolha a tela para gravar", "Choose a display to record", "Elige la pantalla que quieres grabar"),
+        (5, _) => notch_text("Selecione a área para gravar", "Select an area to record", "Selecciona el área que quieres grabar"),
+        (_, 3) => notch_text("Escolha uma tela", "Choose a display", "Elige una pantalla"),
+        (_, 6) => notch_text("Escolha uma janela", "Choose a window", "Elige una ventana"),
+        _ => notch_text("Arraste para recortar", "Drag to select an area", "Arrastra para recortar"),
+    };
+    let mut caption = instruction.as_str();
+    for (i, (action, width, icon)) in [(2, 34.0, 0xE722), (5, 34.0, 0xE714), (1, 105.0, 0xE70D),
+                                      (7, 34.0, 0xEE6F), (8, 34.0, 0xEF3C), (0, 33.0, 0xE711)].into_iter().enumerate() {
+        let r = rf(x, y, x + width, y + 32.0);
+        let hover = s().hover_hit == HitId::CaptureTool && s().hover_arg == action;
+        if hover { caption = &captions[i]; }
+        let selected = action == state.selected || (action == 1 && state.picker);
+        let pressed = s().press_hit == HitId::CaptureTool && s().press_arg == action && hover;
+        let fill = if pressed { Some(NOTCH_CONTROL_PRESSED) }
+            else if selected { Some(NOTCH_CONTROL_SELECTED) }
+            else if hover { Some(NOTCH_CONTROL_HOVER) }
+            else { None };
+        if let Some(fill) = fill {
+            br.SetColor(&tinta(&hexcor(fill, 1.0)));
+            dc.FillRoundedRectangle(&comum::rr(r, 7.0, 7.0), br);
+        }
+        let ink = if action == state.selected { acento_wacos() } else { WHITE };
+        if action == 1 {
+            text(dc, br, &captions[i], &f.small, rf(r.left + 8.0, r.top, r.right - 19.0, r.bottom), WHITE);
+            glyph(dc, br, icon, &f.icon_s, rf(r.right - 23.0, r.top, r.right - 2.0, r.bottom), WHITE);
+        } else {
+            glyph(dc, br, icon, &f.icon_l, r, ink);
+        }
+        add_hit(HitId::CaptureTool, r, action);
+        x += width + 6.0;
+    }
+    let audio_height = if state.selected == 5 { 30.0 } else { 0.0 };
+    if audio_height > 0.0 {
+        let captions = [
+            (19, state.mic, notch_text("Microfone", "Microphone", "Micrófono")),
+            (20, state.system_audio, notch_text("Áudio do sistema", "System audio", "Audio del sistema")),
+        ];
+        for (i, (action, active, caption)) in captions.into_iter().enumerate() {
+            let l = origin + i as f32 * 155.0;
+            let r = rf(l, y + 37.0, l + 149.0, y + 63.0);
+            let hovered = s().hover_hit == HitId::CaptureTool && s().hover_arg == action;
+            if hovered || active {
+                br.SetColor(&hexcor(if active { NOTCH_CONTROL_SELECTED } else { NOTCH_CONTROL_HOVER }, 1.0));
+                dc.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), br);
+            }
+            let ink = if active { acento_wacos() } else { WHITE };
+            glyph(dc, br, if active { 0xE73E } else { 0xE739 }, &f.icon_s, rf(r.left, r.top, r.left + 24.0, r.bottom), ink);
+            text(dc, br, &caption, &f.small, rf(r.left + 25.0, r.top, r.right - 5.0, r.bottom), ink);
+            add_hit(HitId::CaptureTool, r, action);
+        }
+    }
+    if state.picker {
+        for (row, kind) in [4, 6, 3].into_iter().enumerate() {
+            let top = y + 38.0 + audio_height + row as f32 * 25.0;
+            let r = rf(origin + 80.0, top, origin + 220.0, top + 24.0);
+            let hover = s().hover_hit == HitId::CaptureTool && s().hover_arg == kind;
+            if hover || kind == state.kind {
+                br.SetColor(&tinta(&hexcor(if hover { NOTCH_CONTROL_HOVER } else { NOTCH_CONTROL_SELECTED }, 1.0)));
+                dc.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), br);
+            }
+            let chosen = kind == state.kind;
+            text(dc, br, &label(kind), &f.small, rf(r.left + 10.0, r.top, r.right - 24.0, r.bottom), WHITE);
+            if chosen {
+                glyph(dc, br, 0xE73E, &f.icon_s, rf(r.right - 26.0, r.top, r.right, r.bottom), acento_wacos());
+            }
+            add_hit(HitId::CaptureTool, r, kind);
+        }
+    } else {
+        text(dc, br, caption, &f.small_c, rf(b.left + 5.0, y + 35.0 + audio_height, b.right - 5.0, b.bottom - 4.0),
+             hexcor(NOTCH_TEXT_SECONDARY, 1.0));
+    }
+}
+
 unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mode, t: f64) {
     let st = s();
     let f = fonts();
@@ -9919,6 +10192,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
     let wing_r = b.right - if notch() { 8.0 } else { 7.0 } - if st.priv_ != 0 { 18.0 } else { 0.0 };
     let closed_box = rf(b.left, b.top, b.right - if notch() { 2.0 } else { 0.0 }, b.top + closed_h);
     match m {
+        Mode::CaptureTools => draw_capture_tools(dc, br, b),
         Mode::Idle => {
             if notch() {
                 draw_boring_idle(dc, br, b, cy);
@@ -9932,8 +10206,9 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 draw_flow_wing(dc, br, closed_box, wing_r, cy);
             }
             if t3_active() {
-                let t3_r = wing_r - if notch() { idle_slot_width(false) + 3.0 } else { 0.0 };
-                draw_t3_wing(dc, br, closed_box, t3_r, cy);
+                let left = wing_l + if !notch() && ia().mascote { 22.0 } else { 0.0 };
+                let right = (left + 154.0).min(wing_r);
+                draw_t3_idle_strip(dc, br, rf(left, closed_box.top, right, closed_box.bottom), left, right, cy);
             }
             draw_priv_dot(dc, br, closed_box)
         }
@@ -10283,7 +10558,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     let geo = shape(p, st.rt.x.max(0.0), st.rb.x.max(0.0));
     let rad = st.rb.x.max(0.0).min((p.bottom - p.top) / 2.0).min((p.right - p.left) / 2.0);
     let pill = !notch();
-    let wacos_open = painel_wacos_aberto();
+    let wacos_open = painel_wacos_aberto() || st.mode == Mode::CaptureTools;
     let leo_notch = notch() && st.theme == Theme::Leopard && st.mode == Mode::FlowLive;
     if leo_notch && alpha > 0.01 && !wacos_open {
         if let Some(g) = &geo {
@@ -10323,7 +10598,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     if painel_grande {
         fill = col(0.0, 0.0, 0.0, 1.0);
     }
-    if (st.painel_estilo == "flow" || st.mode == Mode::FlowLive) && !usa_vidro() {
+    if (is_sobrio() || st.mode == Mode::FlowLive) && !usa_vidro() {
         fill = hexcor(0x101012, 0.98);
     }
     // issue #468: com o fundo de vidro, o corpo fica preto fechado (música, avisos, volume) e só vira vidro ao expandir:
@@ -10417,7 +10692,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     st.hits.clear();
     let delay = if st.mode == Mode::Open {
         0.0
-    } else if matches!(st.prev, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt) {
+    } else if matches!(st.prev, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt | Mode::CaptureTools) {
         110.0
     } else {
         40.0
@@ -10597,6 +10872,10 @@ fn scroll_t3_tasks(delta: i32) {
     }
 }
 fn click_hit(h: Hit, p: Ponto) {
+    if h.id == HitId::CaptureTool && s().mode == Mode::CaptureTools {
+        capture_tool_click(h.arg);
+        return;
+    }
     let st = s();
     // a lista de IA/modelo aberta fecha com qualquer outro clique
     if !matches!(h.id, HitId::IaProvPill | HitId::IaModPill | HitId::IaMenu) {
@@ -11108,6 +11387,36 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER if wp.0 == TM_CAPTURE_TOOLS => {
+            let until = *CAPTURE_PAUSE.get();
+            let recording = CAPTURE_RECORDING.get();
+            if recording.status != 0 {
+                if recording.status > 2 && GetTickCount64().saturating_sub(recording.changed_at) >= 3000 {
+                    recording.status = 0;
+                    let _ = KillTimer(h, TM_CAPTURE_TOOLS);
+                    update();
+                } else if st.mode == Mode::CaptureTools {
+                    paint();
+                }
+                return LRESULT(0);
+            }
+            if until == 0 && capture_toolbar_active() && st.mode == Mode::CaptureTools {
+                let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                return LRESULT(0);
+            }
+            if GetTickCount64() >= until {
+                if capture_toolbar_active() { close_capture_toolbar(); }
+                let _ = KillTimer(h, TM_CAPTURE_TOOLS);
+                *CAPTURE_PAUSE.get() = 0;
+                update();
+            }
+            return LRESULT(0);
+        }
+        WM_IL_SIMP => {
+            update();
+            if s().shown && !s().running { paint(); }
+            return LRESULT(0);
+        }
         WM_IL_PCINFO | WM_IL_CC => {
             // chegaram a GPU e os discos, ou o estado da Central de Controle (ilha_painel.rs)
             if st.shown && st.mode == Mode::Open && !st.running {
@@ -11462,6 +11771,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             return LRESULT(0);
         }
         WM_IL_BRI => {
+            if l.0 != 0 {
+                st.bri = (wp.0 as i32).clamp(0, 100) as f32 / 100.0;
+                if st.shown && !st.running { paint(); }
+                return LRESULT(0);
+            }
             // o brilho da tela mudou; arrastando na Central não mostra
             if st.on && st.vol_on && !st.full && !st.overview && !st.peek_on && (notch() || st.mode != Mode::Open) && !central::is_open() {
                 st.bri = (wp.0 as i32).clamp(0, 100) as f32 / 100.0;
@@ -11584,7 +11898,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 TM_HOVER => {
                     let _ = KillTimer(h, TM_HOVER);
                     if st.press_hit != HitId::None { return LRESULT(0); }
-                    if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt) {
+                    if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt | Mode::CaptureTools) {
                         if st.mode == Mode::Timer {
                             st.tab = TAB_TIMER;
                         }
@@ -11945,7 +12259,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     let p = pt(q.x as f32 / sc(), q.y as f32 / sc());
                     // Do not steal scroll gestures from the calendar, shelf, or transcription.
                     let header = p.y <= top_off() + head_h() + 4.0;
-                    let eligible = header && !matches!(st.mode, Mode::FlowLive | Mode::T3Prompt | Mode::Ia | Mode::Peek | Mode::Hud);
+                    let eligible = header && !matches!(st.mode, Mode::FlowLive | Mode::T3Prompt | Mode::Ia | Mode::Peek | Mode::Hud | Mode::CaptureTools);
                     BORING_GESTURE_Y.store(if eligible { y } else { i32::MIN }, Ordering::Relaxed);
                 }
                 let start = BORING_GESTURE_Y.load(Ordering::Relaxed);
@@ -12076,7 +12390,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 let _ = KillTimer(h, TM_SAIDA); // voltou: não fecha
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut t);
-                if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia | Mode::FlowLive | Mode::T3Prompt) {
+                if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia | Mode::FlowLive | Mode::T3Prompt | Mode::CaptureTools) {
                     SetTimer(h, TM_HOVER, 300, None); // Boring Notch default hover duration
                 }
             }
@@ -12178,7 +12492,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_LBUTTONDOWN => {
             DE_PASSAGEM.store(false, Ordering::Relaxed); // clicou dentro: agora fica aberta como aberta de propósito
-            let ht = if matches!(st.mode, Mode::Open | Mode::Ia | Mode::T3Prompt) || (notch() && matches!(st.mode, Mode::Hud | Mode::Media)) { hit_at(lp(l)) } else { None };
+            let ht = if matches!(st.mode, Mode::Open | Mode::Ia | Mode::T3Prompt | Mode::CaptureTools) || (notch() && matches!(st.mode, Mode::Hud | Mode::Media)) { hit_at(lp(l)) } else { None };
             st.press_hit = ht.map(|x| x.id).unwrap_or(HitId::None);
             st.press_arg = ht.map(|x| x.arg).unwrap_or(-1);
             st.press_pt = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
@@ -12248,7 +12562,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
                 return LRESULT(0);
             }
-            if matches!(st.mode, Mode::Ia | Mode::T3Prompt) {
+            if matches!(st.mode, Mode::Ia | Mode::T3Prompt | Mode::CaptureTools) {
                 return LRESULT(0); // a IA: só a bolinha e o X respondem ao clique
             }
             if st.mode == Mode::FlowLive {
@@ -12643,10 +12957,10 @@ pub fn reload() {
         let panel_design = shell::setting("ilha_painel_estilo", "limpo");
         // One visual system for the notch; the other legacy modes retain their settings.
         let boring = shell::setting("ilha_estilo", "notch") == "notch";
-        st.hub_style = !boring && (tam == "hub" || panel_design == "hub");
+        st.hub_style = tam == "hub" || panel_design == "hub";
         a.grande = boring || tam == "grande" || tam == "medio" || st.hub_style;
-        a.panel_z = if boring || tam == "medio" { PANEL_Z_MEDIO } else { PANEL_Z_GRANDE };
-        st.painel_estilo = if boring { "limpo".into() } else { panel_design };
+        a.panel_z = if tam == "medio" { PANEL_Z_MEDIO } else { PANEL_Z_GRANDE };
+        st.painel_estilo = panel_design;
         st.expanded_content_override_h = 0.0;
         if !st.hub_style && !boring {
             st.hub_music = false;
@@ -12713,6 +13027,7 @@ pub fn reload() {
             std::thread::spawn(downloads_thread);
             flow::start(st.wnd, WM_IL_FLOW);
             t3code::start(st.wnd, WM_IL_T3);
+            simpmusic::set_notify(st.wnd, WM_IL_SIMP);
             if st.clips.is_empty() {
                 load_clips();
             }
@@ -12965,6 +13280,10 @@ pub fn volume(level: f32, mute: bool) -> bool {
     show_hud(Hud::Vol, 1500);
     true
 }
+pub fn brilho_repouso(pct: i32) {
+    post(WM_IL_BRI, pct.clamp(0, 100) as usize, 1);
+}
+
 pub fn brilho(pct: i32) {
     post(WM_IL_BRI, pct.max(0) as usize, 0);
 }

@@ -1457,6 +1457,11 @@ pub fn create(hi: HINSTANCE) -> bool {
 pub fn is_open() -> bool {
     s().open
 }
+/// Current output level only when the audio endpoint read succeeded; used by the Island's idle slot.
+pub fn idle_volume() -> Option<(f32, bool)> {
+    let st = s();
+    st.ok.then_some((st.vol, st.mute))
+}
 pub fn hud_lit() -> bool {
     s().hud_on && s().hud_tahoe && !s().hud_bri // o de brilho não acende o ícone de som
 }

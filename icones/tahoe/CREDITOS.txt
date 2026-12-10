@@ -43,7 +43,7 @@ folder videos	folder-videos.svg
 folder cloud	folder-cloud.svg
 folder games	folder-games.svg
 folder library	folder-library.svg
-trashempty@2x	user-trash.svg
+trashempty@2x	Original WacOS vector artwork, based on the Apple macOS 27 Dock reference (no Apple artwork reused).
 trashfull@2x	user-trash-full.svg
 WhatsApp.png - macOSicons.com, enviado por Credit Lost (2026-11-12)
 WhatsApp.png - macOSicons.com, enviado por Credit Lost (2026-11-12)

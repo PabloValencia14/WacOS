@@ -110,7 +110,7 @@ const BUSCA_MAX: usize = 2_000_000;
 /// Busca uma página ou imagem cuja URL o modelo escreveu (a da fonte e a og:image dela). Só https, só endereços da
 /// internet pública (comum::url_busca), no máximo 3 redirecionamentos e cada um conferido de novo. O endereço que passou
 /// na conferência é o que o curl usa (--resolve): o DNS não pode responder outra coisa na hora de conectar.
-fn http_get_publico(url: &str, truncar: bool) -> Option<Vec<u8>> {
+pub(crate) fn http_get_publico(url: &str, truncar: bool) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::net::ToSocketAddrs;
     use std::os::windows::process::CommandExt;

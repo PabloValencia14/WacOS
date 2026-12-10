@@ -89,8 +89,10 @@ impl AudioRecording {
         let sources = std::mem::take(&mut self.sources);
         let mut paths = Vec::with_capacity(sources.len());
         let mut errors = Vec::new();
-        for source in sources {
+        for source in &sources {
             source.stop.store(true, Ordering::Release);
+        }
+        for source in sources {
             match source.worker.join() {
                 Ok(Ok(path)) => paths.push(path),
                 Ok(Err(error)) => errors.push(error),
@@ -100,7 +102,7 @@ impl AudioRecording {
         if errors.is_empty() { Ok(paths) } else { Err(errors.join(" ")) }
     }
 
-    /// Excludes paused samples so audio stays aligned with the paused video timeline.
+    /// Writes silence in place of captured samples while video capture is paused.
     pub fn set_paused(&self, paused: bool) {
         for source in &self.sources {
             source.paused.store(paused, Ordering::Release);
@@ -120,8 +122,10 @@ impl Drop for AudioRecording {
 }
 
 fn stop_sources(sources: Vec<Source>) {
-    for source in sources {
+    for source in &sources {
         source.stop.store(true, Ordering::Release);
+    }
+    for source in sources {
         let _ = source.worker.join();
     }
 }
@@ -253,8 +257,7 @@ unsafe fn capture_wasapi(
                         || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0
                         || data.is_null()
                     {
-                        let zeros = vec![0u8; byte_count];
-                        file.write_all(&zeros)
+                        write_silence(&mut file, byte_count as u64)
                     } else {
                         let samples = std::slice::from_raw_parts(data, byte_count);
                         file.write_all(samples)

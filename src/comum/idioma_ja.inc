@@ -1070,6 +1070,8 @@
 { L"Trazer Todos", L"すべて戻す" },
 { L"O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.", L"背景がガラス越しに見え、縁で曲がり、縁に光が当たります(Tahoeと同様)。オフにするとすりガラスになります。" },
 { L"Estilo de ícones e widgets", L"アイコンとウィジェットのスタイル" },
+{ L"Ícones de apps e Dock", L"アプリとDockのアイコン" },
+{ L"Widgets da mesa", L"デスクトップウィジェット" },
 { L"Buscar Controles", L"コントロールを検索" },
 { L"Todos os Controles", L"すべてのコントロール" },
 { L"Concluído", L"完了" },

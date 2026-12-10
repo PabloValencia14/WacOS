@@ -657,7 +657,7 @@ fn glass_rim(c: &Ctx, r: RectF, rad: f32, k: f32) {
 pub fn tile(c: &Ctx, r: RectF, glyph: u16, color: u32, symbol: &str) {
     let w_ = r.right - r.left;
     unsafe {
-        // Tahoe: os ícones seguem Aparência > Estilo de ícones e widgets (Escuro, Transparente, Tingido)
+        // The Settings app tiles follow the app icon appearance setting.
         let mut est = if a().tahoe { setting("estilo_icones", "padrao") } else { "padrao".into() };
         if est == "escuro" && setting("estilo_escuro_auto", "0") == "1" && !a().dark {
             est = "padrao".into();

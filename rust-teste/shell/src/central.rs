@@ -973,6 +973,7 @@ static BRIGHT_WANT: AtomicU32 = AtomicU32::new(u32::MAX);
 static BRIGHT_BUSY: AtomicBool = AtomicBool::new(false);
 static BRIGHT_WMI: AtomicBool = AtomicBool::new(false);
 static BRILHO_TEM: AtomicI32 = AtomicI32::new(-1);
+static ILHA_BRILHO_LIDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 // PR #27 do GitHub (bernardo140109), a parte do brilho: o controle não volta mais no meio do arrasto, só o valor mais
 // novo vai para o monitor, os limites dele são lidos uma vez por arrasto e o último valor nunca se perde
 /// quando (GetTickCount64) o usuário mexeu no brilho pela última vez
@@ -4027,19 +4028,8 @@ fn click(p: Ponto) {
         }
         HitId::Dark => set_tema_escuro(!ui::dark()),
         HitId::Shot => {
-            // Captura de Tela (a barra do Cmd+Shift+5)
             close();
-            unsafe {
-                let w_ = FindWindowW(w!("SequoiaCapturaMsg"), PCWSTR::null()).unwrap_or_default();
-                if !w_.0.is_null() {
-                    let mut pid = 0;
-                    GetWindowThreadProcessId(w_, Some(&mut pid));
-                    let _ = AllowSetForegroundWindow(pid);
-                    let _ = PostMessageW(w_, RegisterWindowMessageW(w!("SequoiaCaptura")), WPARAM(5), LPARAM(0));
-                } else {
-                    shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), nomes::EXE_SCREENSHOT), "/5", "", SW_SHOWNORMAL);
-                }
-            }
+            crate::principal::screenshot(5, false);
             return;
         }
         _ => {}
@@ -4438,6 +4428,31 @@ pub struct IlhaCc {
 }
 pub fn ilha_estado() -> IlhaCc {
     with_st(|s| IlhaCc { radio: s.radio, ssid: s.ssid.clone(), volume: s.volume, mute: s.mute, bright: s.bright, focus: s.focus, escuro: ui::dark() })
+}
+/// Keep the Control Center's cached brightness in sync with WMI, whether or not its transient HUD is enabled.
+pub fn ilha_brilho_wmi(pct: i32) {
+    let b = pct.clamp(0, 100) as f32 / 100.0;
+    with_st(|s| s.bright = b);
+    BRIGHT_WMI.store(true, Ordering::Relaxed);
+    BRILHO_TEM.store(1, Ordering::Relaxed);
+    ILHA_BRILHO_LIDO.store(true, Ordering::Relaxed);
+}
+/// Brightness value for the idle notch. Read the existing DDC/WMI source once off the UI thread when needed.
+pub fn ilha_brilho_repouso() -> Option<f32> {
+    let b = with_st(|s| s.bright);
+    if b.is_finite() && (0.0..=1.0).contains(&b) {
+        return Some(b);
+    }
+    if !shell::foto() && !ILHA_BRILHO_LIDO.swap(true, Ordering::Relaxed) {
+        std::thread::spawn(|| {
+            let b = ler_brilho();
+            with_st(|s| s.bright = b);
+            if b.is_finite() && (0.0..=1.0).contains(&b) {
+                crate::ilha::brilho_repouso((b * 100.0).round() as i32);
+            }
+        });
+    }
+    None
 }
 /// a página abriu: lê o rápido (rede, volume, foco), os rádios e o brilho numa thread; `w` recebe `msg` ao chegar
 pub fn ilha_atualiza(w: isize, msg: u32) {

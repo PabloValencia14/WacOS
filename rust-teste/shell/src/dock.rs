@@ -2465,6 +2465,52 @@ fn barra_rect() -> Option<RectF> {
     Some(rf((ax - bw) / 2.0, h - edge_px, (ax + bw) / 2.0, h))
 }
 #[allow(unused_assignments)]
+unsafe fn draw_icon_glow(rt: &ID2D1RenderTarget, iw: RectF, dark: bool, pressed: bool, drop_hl: bool) {
+    let (cx, cy) = ((iw.left + iw.right) / 2.0, (iw.top + iw.bottom) / 2.0);
+    let r = (iw.right - iw.left).max(iw.bottom - iw.top) * 0.58;
+    let a = if drop_hl {
+        if dark { 0.34 } else { 0.48 }
+    } else if pressed {
+        if dark { 0.24 } else { 0.38 }
+    } else if dark {
+        0.15
+    } else {
+        0.28
+    };
+    let stops = [
+        (0.0, col(1.0, 1.0, 1.0, a)),
+        (0.50, col(1.0, 1.0, 1.0, a * 0.38)),
+        (1.0, col(1.0, 1.0, 1.0, 0.0)),
+    ];
+    if let Some(rb) = comum::radial(rt, &stops, pt(cx, cy), pt(0.0, 0.0), r, r) {
+        rt.FillEllipse(&ell(pt(cx, cy), r, r), &rb);
+    }
+}
+
+unsafe fn draw_contact_shadow(rt: &ID2D1RenderTarget, iw: RectF, mac: bool, dark: bool, dy_lift: f32, tile: f32) {
+    let w = iw.right - iw.left;
+    let m = if mac { w * 0.10 } else { 0.0 };
+    let vis_w = (w - 2.0 * m).max(1.0);
+    let cx = (iw.left + iw.right) / 2.0;
+    let vis_bot = iw.bottom - m;
+    let atten = if dy_lift < 0.0 {
+        1.0 - (-dy_lift / tile.max(1.0)).clamp(0.0, 1.0) * 0.65
+    } else {
+        1.0
+    };
+    let rx = vis_w * 0.38;
+    let ry = (vis_w * 0.075).max(1.4);
+    let a = (if dark { 0.26 } else { 0.18 }) * atten;
+    let stops = [
+        (0.0, col(0.0, 0.0, 0.0, a)),
+        (0.55, col(0.0, 0.0, 0.0, a * 0.42)),
+        (1.0, col(0.0, 0.0, 0.0, 0.0)),
+    ];
+    if let Some(rb) = comum::radial(rt, &stops, pt(cx, vis_bot), pt(0.0, 0.0), rx, ry) {
+        rt.FillEllipse(&ell(pt(cx, vis_bot), rx, ry), &rb);
+    }
+}
+
 unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
     let st = d();
     let mut base = Matrix3x2::default();

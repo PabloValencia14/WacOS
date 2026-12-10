@@ -1560,14 +1560,24 @@ pub fn aparencia_golden() -> Page {
     folder.gg = true;
     folder.height = 40.0;
     folder.dot = Some(Rc::new(|i| if i <= 0 { crate::accent() } else { gg_rgb(GG_PASTAS[(i - 1).clamp(0, 8) as usize]) }));
-    let widget_styles = ["seguir", "padrao", "escuro", "transparente", "tingido"];
+    const WIDGET_STYLES: [&str; 5] = ["seguir", "padrao", "escuro", "transparente", "tingido"];
     let widget_style = popup("Estilo dos widgets", &["Seguir ícones de apps", "Padrão", "Escuro", "Transparente", "Tingido"], || {
-        widget_styles.iter().position(|v| *v == setting("widget_estilo_icones", "seguir")).unwrap_or(0) as i32
+        WIDGET_STYLES.iter().position(|v| *v == setting("widget_estilo_icones", "seguir")).unwrap_or(0) as i32
     }, |i| {
-        set_setting("widget_estilo_icones", widget_styles[i.clamp(0, 4) as usize]);
+        set_setting("widget_estilo_icones", WIDGET_STYLES[i.clamp(0, 4) as usize]);
         rebuild();
     });
-    p.groups.push(g0(vec![icons, widget_style, folder]));
+    let mut icon_rows = vec![icons, widget_style];
+    if setting("widget_estilo_icones", "seguir") == "escuro" {
+        icon_rows.push(toggle(
+            "Automatic dark widget style",
+            || setting("widget_estilo_escuro_auto", "0") == "1",
+            |on| set_setting("widget_estilo_escuro_auto", if on { "1" } else { "0" }),
+            "",
+        ));
+    }
+    icon_rows.push(folder);
+    p.groups.push(g0(icon_rows));
 
     // ---- Janelas (barras de rolagem), Transparência e Efeitos e o tema do WacOS
     p.groups.push(g(vec![barras_rolagem_row()], "Janelas", ""));

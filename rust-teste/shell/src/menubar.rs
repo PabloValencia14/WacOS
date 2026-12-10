@@ -1820,7 +1820,11 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     let vao = if principal { VAO.get().clone() } else { Vao::default() };
     let visivel = |k: &str| match k {
         "barra_wifi" => shell::setting("barra_wifi", "1") == "1",
-        "barra_bateria" => notch_status & ilha::STATUS_BATTERY == 0 && st.batt && shell::setting("barra_bateria", "1") == "1",
+        "barra_bateria" => st.batt && match shell::setting("ilha_bateria_local", "auto").as_str() {
+            "barra" => true,
+            "notch" => notch_status & ilha::STATUS_BATTERY == 0,
+            _ => notch_status & ilha::STATUS_BATTERY == 0 && shell::setting("barra_bateria", "1") == "1",
+        },
         "barra_som" => st.sound && shell::setting("barra_som", "0") == "1",
         "barra_bluetooth" => show_bt || !baterias.is_empty(),
         "barra_teclado" => shell::setting("barra_teclado", "1") == "1",

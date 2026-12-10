@@ -1083,6 +1083,8 @@
 { L"Trazer Todos", L"Bring Back All" },
 { L"O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.", L"The background shows through the glass and bends at the edges, with light catching the rim, like in Tahoe. When off, the glass is frosted." },
 { L"Estilo de ícones e widgets", L"Icon & widget style" },
+{ L"Ícones de apps e Dock", L"App and Dock icons" },
+{ L"Widgets da mesa", L"Desktop widgets" },
 { L"Buscar Controles", L"Search Controls" },
 { L"Todos os Controles", L"All Controls" },
 { L"Concluído", L"Done" },

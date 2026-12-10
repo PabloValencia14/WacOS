@@ -1073,6 +1073,8 @@
 { L"Trazer Todos", L"全部移回" },
 { L"O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.", L"背景透过玻璃显示并在边缘弯折，边缘带有光泽，与 Tahoe 一样。关闭后玻璃为磨砂效果。" },
 { L"Estilo de ícones e widgets", L"图标与小组件样式" },
+{ L"Ícones de apps e Dock", L"应用和 Dock 图标" },
+{ L"Widgets da mesa", L"桌面小组件" },
 { L"Buscar Controles", L"搜索控制" },
 { L"Todos os Controles", L"所有控制" },
 { L"Concluído", L"完成" },
