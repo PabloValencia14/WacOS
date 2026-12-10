@@ -1157,6 +1157,20 @@ pub fn icon_style_key() -> String {
 pub fn icon_style() -> String {
     estilo_memo().0
 }
+/// Widgets can override the app and Dock icon appearance without changing either one.
+pub fn widget_icon_style() -> String {
+    let style = shell::setting("widget_estilo_icones", "seguir");
+    if style == "seguir" || style.is_empty() {
+        return icon_style();
+    }
+    if !crate::liquid::on() {
+        return "padrao".into();
+    }
+    if style == "escuro" && shell::setting("widget_estilo_escuro_auto", "0") == "1" && !dark() {
+        return "padrao".into();
+    }
+    style
+}
 /// estilo + cor de destaque (para os caches: trocar a cor refaz os ícones Tingidos)
 fn icon_style_key_calc() -> String {
     let st = icon_style_calc();

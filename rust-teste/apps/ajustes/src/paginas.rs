@@ -1470,7 +1470,7 @@ pub fn aparencia_golden() -> Page {
     // ---- Estilo de ícones e widgets (o símbolo do Tempo em cada estilo) e cor das pastas
     let icons_h = if setting("estilo_icones", "padrao") == "escuro" { 102.5 } else { 87.5 };
     let icons = custom(icons_h, |c, rr| unsafe {
-        text(c, "Estilo de ícones e widgets", rf(rr.left + 10.0, rr.top + 8.0, rr.left + 220.0, rr.top + 28.0), &c.body, c.text);
+        text(c, "Estilo de ícones de apps e Dock", rf(rr.left + 10.0, rr.top + 8.0, rr.left + 250.0, rr.top + 28.0), &c.body, c.text);
         let names = ["Padrão", "Escuro", "Transparente", "Tingido"];
         let v = setting("estilo_icones", "padrao");
         let cur = ESTILOS.iter().position(|e| *e == v).unwrap_or(0);
@@ -1560,7 +1560,14 @@ pub fn aparencia_golden() -> Page {
     folder.gg = true;
     folder.height = 40.0;
     folder.dot = Some(Rc::new(|i| if i <= 0 { crate::accent() } else { gg_rgb(GG_PASTAS[(i - 1).clamp(0, 8) as usize]) }));
-    p.groups.push(g0(vec![icons, folder]));
+    let widget_styles = ["seguir", "padrao", "escuro", "transparente", "tingido"];
+    let widget_style = popup("Estilo dos widgets", &["Seguir ícones de apps", "Padrão", "Escuro", "Transparente", "Tingido"], || {
+        widget_styles.iter().position(|v| *v == setting("widget_estilo_icones", "seguir")).unwrap_or(0) as i32
+    }, |i| {
+        set_setting("widget_estilo_icones", widget_styles[i.clamp(0, 4) as usize]);
+        rebuild();
+    });
+    p.groups.push(g0(vec![icons, widget_style, folder]));
 
     // ---- Janelas (barras de rolagem), Transparência e Efeitos e o tema do WacOS
     p.groups.push(g(vec![barras_rolagem_row()], "Janelas", ""));
