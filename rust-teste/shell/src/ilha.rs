@@ -53,6 +53,8 @@ mod t3code;
 mod ilha_share;
 #[path = "ilha_mirror.rs"]
 mod ilha_mirror;
+#[path = "simpmusic.rs"]
+mod simpmusic;
 
 const WM_IL_FRAME: u32 = WM_APP + 1;
 const WM_IL_MEDIA: u32 = WM_APP + 2;
@@ -449,6 +451,7 @@ enum HitId {
     T3PromptInput,
     T3PromptSend,
     T3PromptClose,
+    SimpItem,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -7509,6 +7512,32 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         text(dc, br, &crate::letra::texto(pos), &f.letra, rf(l, vt, r, vt + 32.0), col(1.0, 1.0, 1.0, 0.95));
         vt += 34.0;
     }
+    let simp = simpmusic::items();
+    if !simp.is_empty() && ca.bottom - vt >= 52.0 {
+        text(dc, br, "SimpMusic", &f.small, rf(l + 2.0, vt, r, vt + 14.0), GRAY);
+        let row_t = vt + 16.0;
+        let row_b = (row_t + 38.0).min(ca.bottom);
+        let cols = if compact_h { 3 } else { 4 };
+        let show_n = simp.len().min(cols);
+        let gap = 8.0;
+        let cw = ((r - l) - gap * (show_n as f32 - 1.0)) / show_n as f32;
+        for (i, item) in simp.iter().take(show_n).enumerate() {
+            let left = l + i as f32 * (cw + gap);
+            let card = rf(left, row_t, left + cw, row_b);
+            let hot = hover(HitId::SimpItem, i as i32);
+            cartao(dc, br, card, 10.0, hot);
+            let glyph = match &item.kind {
+                simpmusic::SimpKind::Album => "square.stack.fill",
+                simpmusic::SimpKind::Playlist => "music.note.list",
+                simpmusic::SimpKind::Song => "music.note",
+            };
+            sym(dc, br, glyph, rf(card.left + 8.0, card.top + 11.0, card.left + 22.0, card.top + 25.0), WHITE);
+            text(dc, br, &item.title, &f.small, rf(card.left + 26.0, card.top + 4.0, card.right - 8.0, card.top + 20.0), WHITE);
+            text(dc, br, &item.subtitle, &f.small, rf(card.left + 26.0, card.top + 19.0, card.right - 8.0, card.bottom - 3.0), GRAY);
+            add_hit(HitId::SimpItem, card, i as i32);
+        }
+        vt = row_b + 6.0;
+    }
     if ca.bottom - vt >= 18.0 {
         draw_visualizer(dc, br, rf(l, vt, r, ca.bottom));
     }
@@ -10692,6 +10721,11 @@ fn click_hit(h: Hit, p: Ponto) {
         }
         HitId::IaItem if st.tab == TAB_IA && ia().sub == SUB_MEMORIA => px_mem_clica(h.arg),
         HitId::IaItem => ia_item(h.arg.max(0) as usize, false),
+        HitId::SimpItem => {
+            if let Some(item) = simpmusic::items().get(h.arg.max(0) as usize) {
+                simpmusic::play_item(item);
+            }
+        }
         HitId::FlowWing => {
             set_tab(TAB_FLOW);
             st.open_on = true;
