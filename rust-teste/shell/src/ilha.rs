@@ -5150,6 +5150,7 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
     text(dc, br, &row1.join("  |  "), &fonte_painel(10.0, DWRITE_FONT_WEIGHT_MEDIUM), rf(l + 16.0, y, r, y + 15.0), col(1.0, 1.0, 1.0, 0.72));
     y += 16.0;
 
+    let task_min_space = if th.plan_steps.is_empty() { 0.0 } else if th.plan_steps.len() > 1 { 41.0 } else { 33.0 };
     let mut row2 = Vec::new();
     if !th.started_hhmm.is_empty() && !th.elapsed.is_empty() {
         row2.push(format!("{} {} · {}", tr_pick("Ativo desde", "Working since"), th.started_hhmm, th.elapsed));
@@ -5159,19 +5160,22 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
     if !th.branch.is_empty() {
         row2.push(th.branch.clone());
     }
-    if !row2.is_empty() {
+    if !row2.is_empty() && ca.bottom - y >= task_min_space + 18.0 {
         text(dc, br, &row2.join("  |  "), &fonte_painel(10.0, DWRITE_FONT_WEIGHT_NORMAL), rf(l, y, r, y + 15.0), GRAY);
         y += 18.0;
-    } else {
+    } else if task_min_space == 0.0 || ca.bottom - y >= task_min_space + 4.0 {
         y += 4.0;
     }
 
-    if !th.activity_feed.is_empty() && ca.bottom - y >= 36.0 {
+    let activity_bottom = ca.bottom - task_min_space;
+    let activity_rows = ((activity_bottom - (y + 20.0)) / 17.0).floor().max(0.0) as usize;
+    let feed_limit = activity_rows.min(if th.plan_steps.is_empty() { 4 } else { 2 });
+    if !th.activity_feed.is_empty() && feed_limit > 0 {
         text(dc, br, &tr_pick("Atividade", "Activity"), &fonte_painel(9.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, r, y + 14.0), col(1.0, 1.0, 1.0, 0.42));
         y += 16.0;
         let mono = ui::format_face("Consolas", 10.5, DWRITE_FONT_WEIGHT_NORMAL);
-        for e in th.activity_feed.iter().take(4) {
-            if y + 17.0 > ca.bottom {
+        for e in th.activity_feed.iter().take(feed_limit) {
+            if y + 17.0 > activity_bottom {
                 break;
             }
             let cyan = col(0.22, 0.78, 0.98, 1.0);
@@ -5207,35 +5211,63 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
         y += 4.0;
     }
 
-    if !th.plan_steps.is_empty() && ca.bottom - y >= 34.0 {
+    if !th.plan_steps.is_empty() && ca.bottom - y >= task_min_space {
+        let rows_without_pager = ((ca.bottom - (y + 16.0)) / 17.0).floor().max(1.0) as usize;
+        let has_pager = th.plan_steps.len() > rows_without_pager;
+        let header_h = if has_pager { 24.0 } else { 16.0 };
+        if ca.bottom - y < header_h + 17.0 {
+            return;
+        }
+        let header_top = y;
+        let rows_visible = ((ca.bottom - (y + header_h)) / 17.0).floor().max(1.0) as usize;
         let tasks_hdr = if th.plan_total > 0 {
             format!("{} ({}/{})", tr_pick("Tarefas", "Tasks"), th.plan_done, th.plan_total)
         } else {
             tr_pick("Tarefas", "Tasks")
         };
-        text(dc, br, &tasks_hdr, &fonte_painel(9.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, r, y + 14.0), col(1.0, 1.0, 1.0, 0.42));
-        y += 16.0;
+        let last_start = th.plan_steps.len().saturating_sub(rows_visible);
+        st.t3_task_scroll = st.t3_task_scroll.min(last_start);
+        st.t3_task_rows = rows_visible;
+        if st.t3_task_selected.is_some_and(|idx| idx >= th.plan_steps.len()) {
+            st.t3_task_selected = None;
+        }
+        let first = st.t3_task_scroll;
+        let end = (first + rows_visible).min(th.plan_steps.len());
+        let task_hdr_right = if th.plan_steps.len() > rows_visible { r - 54.0 } else { r };
+        text(dc, br, &tasks_hdr, &fonte_painel(9.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, task_hdr_right, y + 14.0), col(1.0, 1.0, 1.0, 0.42));
+        if th.plan_steps.len() > rows_visible {
+            draw_t3_task_pager(dc, br, rf(r - 47.0, header_top, r, header_top + 22.0), first > 0, end < th.plan_steps.len());
+        }
+        y += header_h;
+        add_hit(HitId::T3TaskList, rf(l, y, r, ca.bottom), 0);
+
         let tf_step = fonte_painel(10.5, DWRITE_FONT_WEIGHT_NORMAL);
-        for step in th.plan_steps.iter().take(4) {
+        for (idx, step) in th.plan_steps.iter().enumerate().skip(first).take(rows_visible) {
             if y + 17.0 > ca.bottom {
                 break;
             }
+            let row = rf(l, y, r, y + 17.0);
+            if st.t3_task_selected == Some(idx) {
+                br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08)));
+                dc.FillRoundedRectangle(&comum::rr(row, 5.0, 5.0), br);
+            }
             let cy_s = y + 8.0;
             let dot = pt(l + 8.5, cy_s);
+            let checkbox = rf(dot.x - 4.8, dot.y - 4.8, dot.x + 4.8, dot.y + 4.8);
             let done = step.status == "completed";
             let in_prog = step.status == "in_progress";
             if done {
                 br.SetColor(&tinta(&hexcor(0x22c55e, 1.0)));
-                dc.FillEllipse(&ell(dot, 5.5, 5.5), br);
+                dc.FillRoundedRectangle(&comum::rr(checkbox, 2.5, 2.5), br);
                 br.SetColor(&tinta(&hexcor(0x0a0d0a, 1.0)));
                 dc.DrawLine(pt(dot.x - 2.6, dot.y + 0.2), pt(dot.x - 0.6, dot.y + 2.2), br, 1.4, None);
                 dc.DrawLine(pt(dot.x - 0.6, dot.y + 2.2), pt(dot.x + 2.8, dot.y - 1.8), br, 1.4, None);
             } else if in_prog {
                 br.SetColor(&tinta(&col(0.22, 0.78, 0.98, 1.0)));
-                dc.DrawEllipse(&ell(dot, 4.8, 4.8), br, 1.4, None);
+                dc.DrawRoundedRectangle(&comum::rr(checkbox, 2.5, 2.5), br, 1.4, None);
             } else {
                 br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.28)));
-                dc.DrawEllipse(&ell(dot, 4.6, 4.6), br, 1.0, None);
+                dc.DrawRoundedRectangle(&comum::rr(checkbox, 2.5, 2.5), br, 1.0, None);
             }
             let tx0 = l + 21.0;
             let txt_c = if done { col(1.0, 1.0, 1.0, 0.42) } else { WHITE };
@@ -5247,7 +5279,25 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
                     dc.DrawLine(pt(tx0, cy_s), pt(tx0 + sw, cy_s), br, 1.0, None);
                 }
             }
+            add_hit(HitId::T3TaskRow, row, idx as i32);
             y += 17.0;
+        }
+    }
+}
+unsafe fn draw_t3_task_pager(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, can_back: bool, can_forward: bool) {
+    let mid = (r.left + r.right) * 0.5;
+    for (arg, enabled, cx, name) in [
+        (-1, can_back, (r.left + mid) * 0.5, "chevron.left"),
+        (1, can_forward, (mid + r.right) * 0.5, "chevron.right"),
+    ] {
+        let button = around(cx, (r.top + r.bottom) * 0.5, 20.0, 20.0);
+        let hot = enabled && hover(HitId::T3TaskPage, arg);
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if hot { 0.18 } else if enabled { 0.08 } else { 0.025 })));
+        dc.FillRoundedRectangle(&comum::rr(button, 6.0, 6.0), br);
+        let color = if enabled { WHITE } else { col(1.0, 1.0, 1.0, 0.22) };
+        sym(dc, br, name, around(cx, (r.top + r.bottom) * 0.5, 9.0, 9.0), color);
+        if enabled {
+            add_hit(HitId::T3TaskPage, button, arg);
         }
     }
 }
@@ -10497,6 +10547,17 @@ fn set_tab(t: usize) {
         update();
     }
 }
+fn scroll_t3_tasks(delta: i32) {
+    let st = s();
+    let Some(thread) = st.t3.threads.get(st.t3_sel.min(st.t3.threads.len().saturating_sub(1))) else { return };
+    let max = thread.plan_steps.len().saturating_sub(st.t3_task_rows.max(1));
+    let top = (st.t3_task_scroll.min(max) as i32 + delta).clamp(0, max as i32) as usize;
+    if top != st.t3_task_scroll {
+        st.t3_task_scroll = top;
+        st.t3_task_selected = None;
+        paint();
+    }
+}
 fn click_hit(h: Hit, p: Ponto) {
     let st = s();
     // a lista de IA/modelo aberta fecha com qualquer outro clique
@@ -10567,9 +10628,26 @@ fn click_hit(h: Hit, p: Ponto) {
                 t3code::focus_app();
             } else {
                 s().t3_sel = idx;
+                s().t3_task_scroll = 0;
+                s().t3_task_selected = None;
                 paint();
             }
         }
+        HitId::T3TaskRow => {
+            let idx = h.arg.max(0) as usize;
+            let st = s();
+            let count = st.t3.threads.get(st.t3_sel.min(st.t3.threads.len().saturating_sub(1))).map_or(0, |thread| thread.plan_steps.len());
+            if idx < count {
+                let rows = st.t3_task_rows.max(1);
+                st.t3_task_selected = Some(idx);
+                if idx < st.t3_task_scroll {
+                    st.t3_task_scroll = idx;
+                } else if idx >= st.t3_task_scroll + rows {
+                    st.t3_task_scroll = idx + 1 - rows;
+                }
+            }
+        }
+        HitId::T3TaskPage => scroll_t3_tasks(h.arg * s().t3_task_rows.max(1) as i32),
         HitId::T3Thread | HitId::T3Focus => {
             close();
             t3code::focus_app();
@@ -11891,6 +11969,18 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             if px_roda(wp, l) {
                 return LRESULT(0);
+            }
+            if st.mode == Mode::Open && st.tab == TAB_T3 && ia().grande {
+                let delta = -(((wp.0 >> 16) as u16 as i16) as i32 / 120);
+                if delta != 0 {
+                    let mut q = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
+                    let _ = comum::windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut q);
+                    let p = pt(q.x as f32 / sc(), q.y as f32 / sc());
+                    if hit_at(p).is_some_and(|hit| matches!(hit.id, HitId::T3TaskList | HitId::T3TaskRow | HitId::T3TaskPage)) {
+                        scroll_t3_tasks(delta);
+                        return LRESULT(0);
+                    }
+                }
             }
             if st.mode == Mode::Open && st.tab == TAB_IA {
                 let a = ia();
