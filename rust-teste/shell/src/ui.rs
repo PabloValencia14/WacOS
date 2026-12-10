@@ -1183,7 +1183,7 @@ fn lr(v: f32) -> u8 {
 }
 /// Transparente e Tingido: o ícone vira uma peça de Liquid Glass (corpo translúcido, desenho branco gravado, brilho
 /// especular na borda). Tudo nos pixels (BGRA pré-multiplicado).
-fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb: f32, dark: bool) {
+fn glass_icon_dark(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb: f32, dark: bool) {
     let (w_, h_) = (w as usize, h as usize);
     let n = w_ * h_;
     // 1) cor de fundo do ícone: a média numa faixa a ~14 % da borda do desenho
@@ -1269,18 +1269,6 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
     }
     let s = w as f32 / 128.0;
     let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
-    let body_a = if tinted {
-        if dark {
-            0.30
-        } else {
-            0.36
-        }
-    } else if dark {
-        0.10
-    } else {
-        0.16
-    };
-    let (b_r, b_g, b_b) = if tinted { (tr, tg, tb) } else { (1.0, 1.0, 1.0) };
     // o desenho: o quanto cada pixel foge da cor de fundo do ícone
     let mut fm = vec![0f32; n];
     let mut lm = vec![0f32; n];
@@ -1363,22 +1351,258 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
         }
         return;
     }
-    let sh = (2.0 * s).round().max(1.0) as usize; // sombra do desenho, 2 px (a 128) para baixo
+}
+fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb: f32, dark: bool) {
+    if dark {
+        glass_icon_dark(w, h, px, tinted, tr, tg, tb, dark);
+        return;
+    }
+    let (w_, h_) = (w as usize, h as usize);
+    let n = w_ * h_;
+    if n == 0 {
+        return;
+    }
+    // 1) Unpremultiply and extract perceptual luminance and tonal range.
+    let mut rgb = vec![[0f32; 3]; n];
+    let mut lm = vec![0f32; n];
+    let (mut l_min, mut l_max) = (1.0f32, 0.0f32);
+    for i in 0..n {
+        let p = &px[i * 4..i * 4 + 4];
+        let a = p[3] as f32 / 255.0;
+        if a <= 0.004 {
+            continue;
+        }
+        let r = (p[2] as f32 / 255.0 / a).clamp(0.0, 1.0);
+        let g = (p[1] as f32 / 255.0 / a).clamp(0.0, 1.0);
+        let b = (p[0] as f32 / 255.0 / a).clamp(0.0, 1.0);
+        rgb[i] = [r, g, b];
+        let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        lm[i] = l;
+        if a >= 0.78 {
+            l_min = l_min.min(l);
+            l_max = l_max.max(l);
+        }
+    }
+    let l_span = (l_max - l_min).max(0.18);
+
+    // 2) Sample the dominant background inside the icon border.
+    let (mut sr, mut sg, mut sb, mut cnt) = (0f64, 0f64, 0f64, 0usize);
+    let mut at = |x: usize, y: usize| {
+        let i = y * w_ + x;
+        if px[i * 4 + 3] < 200 {
+            return;
+        }
+        sr += rgb[i][0] as f64;
+        sg += rgb[i][1] as f64;
+        sb += rgb[i][2] as f64;
+        cnt += 1;
+    };
+    let m = (w_ * 13 / 100).max(2);
+    let mut k = m;
+    while k + m < w_ {
+        at(k, m);
+        at(k, h_ - 1 - m);
+        k += 1;
+    }
+    k = m;
+    while k + m < h_ {
+        at(m, k);
+        at(w_ - 1 - m, k);
+        k += 1;
+    }
+    let has_plate = cnt >= (w_ / 8).max(4);
+    let (br_, bg_, bb_) = if cnt > 0 { ((sr / cnt as f64) as f32, (sg / cnt as f64) as f32, (sb / cnt as f64) as f32) } else { (1.0, 1.0, 1.0) };
+    let bg_l = 0.2126 * br_ + 0.7152 * bg_ + 0.0722 * bb_;
+    let bg_sat = br_.max(bg_).max(bb_) - br_.min(bg_).min(bb_);
+    let dark_on_light = has_plate && bg_l > 0.65 && bg_sat < 0.18;
+
+    // 3) Compute the distance to the shape boundary in two passes.
+    let inf = 1e9f32;
+    let mut dist: Vec<f32> = (0..n).map(|i| if px[i * 4 + 3] >= 128 { inf } else { 0.0 }).collect();
+    for y in 0..h_ {
+        for x in 0..w_ {
+            let i = y * w_ + x;
+            if dist[i] == 0.0 {
+                continue;
+            }
+            let mut d = dist[i];
+            if x > 0 {
+                d = d.min(dist[i - 1] + 1.0);
+            }
+            if y > 0 {
+                d = d.min(dist[i - w_] + 1.0);
+            }
+            if x > 0 && y > 0 {
+                d = d.min(dist[i - w_ - 1] + 1.4142);
+            }
+            if x + 1 < w_ && y > 0 {
+                d = d.min(dist[i - w_ + 1] + 1.4142);
+            }
+            if x == 0 || y == 0 || x + 1 == w_ {
+                d = d.min(1.0);
+            }
+            dist[i] = d;
+        }
+    }
+    for y in (0..h_).rev() {
+        for x in (0..w_).rev() {
+            let i = y * w_ + x;
+            if dist[i] == 0.0 {
+                continue;
+            }
+            let mut d = dist[i];
+            if x + 1 < w_ {
+                d = d.min(dist[i + 1] + 1.0);
+            }
+            if y + 1 < h_ {
+                d = d.min(dist[i + w_] + 1.0);
+            }
+            if x + 1 < w_ && y + 1 < h_ {
+                d = d.min(dist[i + w_ + 1] + 1.4142);
+            }
+            if x > 0 && y + 1 < h_ {
+                d = d.min(dist[i + w_ - 1] + 1.4142);
+            }
+            if y + 1 == h_ || x == 0 {
+                d = d.min(1.0);
+            }
+            dist[i] = d;
+        }
+    }
+
+    // 4) Separate foreground from background, including equal-luminance color edges.
+    let mut fm = vec![0f32; n];
+    let mut edge_m = vec![0f32; n];
+    let mut tone_m = vec![0f32; n];
+    for y in 0..h_ {
+        for x in 0..w_ {
+            let i = y * w_ + x;
+            let a = px[i * 4 + 3] as f32 / 255.0;
+            if a <= 0.004 {
+                continue;
+            }
+            let [r, g, b] = rgb[i];
+            let l = lm[i];
+            let l_norm = ((l - l_min) / l_span).clamp(0.0, 1.0);
+            let mut grad = 0.0f32;
+            if x + 1 < w_ {
+                let j = i + 1;
+                grad = grad.max((r - rgb[j][0]).abs()).max((g - rgb[j][1]).abs()).max((b - rgb[j][2]).abs());
+            }
+            if y + 1 < h_ {
+                let j = i + w_;
+                grad = grad.max((r - rgb[j][0]).abs()).max((g - rgb[j][1]).abs()).max((b - rgb[j][2]).abs());
+            }
+            let edge = ((grad - 0.06) / 0.24).clamp(0.0, 1.0);
+            edge_m[i] = edge;
+
+            let mut f = if has_plate {
+                let dc = ((r - br_).powi(2) + (g - bg_).powi(2) + (b - bb_).powi(2)).sqrt();
+                let dl = (l - bg_l).abs();
+                let sep = ((dc - 0.08) / 0.26).clamp(0.0, 1.0).max(((dl - 0.08) / 0.24).clamp(0.0, 1.0));
+                if tinted && bg_l < 0.62 {
+                    sep.max(((l - 0.60) / 0.22).clamp(0.0, 1.0))
+                } else {
+                    sep
+                }
+            } else {
+                // Treat irregular silhouettes without a plate as glass relief.
+                (0.38 + 0.62 * l_norm).clamp(0.0, 1.0)
+            };
+            f = (f + edge * 0.22 * (1.0 - f)).clamp(0.0, 1.0);
+            fm[i] = f;
+            tone_m[i] = if dark_on_light {
+                (1.0 - l_norm * 0.85).clamp(0.15, 1.0)
+            } else {
+                l_norm
+            };
+        }
+    }
+
+    let s = (w as f32 / 128.0).max(0.5);
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let sh = (2.0 * s).round().max(1.0) as usize; // Glyph shadow on the glass.
+
+    // Light glass: map shadows, midtones and highlights with a directional specular rim.
+    let body_a = if tinted { 0.38 } else { 0.16 };
+    let (b_r, b_g, b_b) = if tinted { (tr, tg, tb) } else { (1.0, 1.0, 1.0) };
     for i in 0..n {
         let a = px[i * 4 + 3] as f32 / 255.0;
         if a <= 0.004 {
             continue;
         }
         if dist[i] == 0.0 {
-            let k = if a > 0.25 { a * 0.6 } else { 0.0 };
+            let k = if a > 0.25 { a * 0.55 } else { 0.0 };
             let v = lr(k);
             px[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, v]);
             continue;
         }
-        let (l, f) = (lm[i], fm[i]);
         let (x, y) = (i % w_, i / w_);
+        let (f, t, d, edge) = (fm[i], tone_m[i], dist[i], edge_m[i]);
         let shadow = if y >= sh { fm[i - sh * w_] * (1.0 - f) } else { 0.0 };
-        let d = dist[i];
+        let (xx, yy) = (x as f32 / w as f32, y as f32 / h as f32);
+
+        // Vertical gradient, diagonal reflection and edge depth.
+        let lift = if tinted { 0.28 * (1.0 - yy).powi(2) } else { 0.0 };
+        let shade = if tinted { 0.84 + 0.16 * (1.0 - yy) } else { 1.0 };
+        let mut o_r = (b_r * shade + (1.0 - b_r * shade) * lift).clamp(0.0, 1.0);
+        let mut o_g = (b_g * shade + (1.0 - b_g * shade) * lift).clamp(0.0, 1.0);
+        let mut o_b = (b_b * shade + (1.0 - b_b * shade) * lift).clamp(0.0, 1.0);
+        let sheen = (0.14 * ((1.0 - yy) * 0.70 + (1.0 - xx) * 0.30).powi(2)).clamp(0.0, 0.16);
+        o_r += (1.0 - o_r) * sheen;
+        o_g += (1.0 - o_g) * sheen;
+        o_b += (1.0 - o_b) * sheen;
+        let bezel_ao = (-((d - 3.0 * s).abs()) / (2.4 * s)).exp() * 0.12;
+        let mut oa = body_a + sheen * 0.75;
+
+        o_r *= (1.0 - bezel_ao) * (1.0 - 0.42 * shadow);
+        o_g *= (1.0 - bezel_ao) * (1.0 - 0.42 * shadow);
+        o_b *= (1.0 - bezel_ao) * (1.0 - 0.42 * shadow);
+        oa += 0.14 * shadow;
+
+        // Map the foreground glyph from deep tint through the accent to white.
+        let (g_r, g_g, g_b, ga) = if tinted {
+            let tc = (t + edge * 0.08).clamp(0.0, 1.0);
+            if tc < 0.42 {
+                let u = tc / 0.42;
+                let k = 0.28 + 0.64 * u;
+                (tr * k, tg * k, tb * k, 0.86)
+            } else if tc < 0.76 {
+                let u = (tc - 0.42) / 0.34;
+                let mid_r = tr * 0.92;
+                let mid_g = tg * 0.92;
+                let mid_b = tb * 0.92;
+                let hi_r = tr + (1.0 - tr) * 0.62;
+                let hi_g = tg + (1.0 - tg) * 0.62;
+                let hi_b = tb + (1.0 - tb) * 0.62;
+                (
+                    mid_r + (hi_r - mid_r) * u,
+                    mid_g + (hi_g - mid_g) * u,
+                    mid_b + (hi_b - mid_b) * u,
+                    0.92,
+                )
+            } else {
+                let u = (tc - 0.76) / 0.24;
+                let hi_r = tr + (1.0 - tr) * 0.62;
+                let hi_g = tg + (1.0 - tg) * 0.62;
+                let hi_b = tb + (1.0 - tb) * 0.62;
+                (
+                    hi_r + (1.0 - hi_r) * u,
+                    hi_g + (1.0 - hi_g) * u,
+                    hi_b + (1.0 - hi_b) * u,
+                    0.98,
+                )
+            }
+        } else {
+            let gv = (0.76 + 0.24 * t + edge * 0.08).clamp(0.0, 1.0);
+            (gv, gv, gv, 0.95)
+        };
+        o_r += (g_r - o_r) * f;
+        o_g += (g_g - o_g) * f;
+        o_b += (g_b - o_b) * f;
+        oa += (ga - oa) * f;
+
+        // Directional specular highlights from opposite corners.
         let (mut nx, mut ny) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
         let nl = (nx * nx + ny * ny).sqrt();
         if nl > 0.0 {
@@ -1386,27 +1610,16 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
             ny /= nl;
         }
         let key = (-(nx + ny) * 0.70711).max(0.0);
-        let fill = ((nx + ny) * 0.70711).max(0.0) * 0.5;
-        let edge = (-(d - 1.0).max(0.0) / (2.2 * s)).exp();
-        let rim = ((if d <= 1.3 * s { 0.70 } else { 0.0 }) + edge * (0.30 + 0.70 * (key + fill).powf(1.5))).clamp(0.0, 1.0);
-        let yy = y as f32 / h as f32;
-        let top = 0.16 * (1.0 - yy / 0.55).clamp(0.0, 1.0);
-        let mut oa = body_a + top;
-        let (mut o_r, mut o_g, mut o_b) = (b_r, b_g, b_b);
-        o_r *= 1.0 - 0.55 * shadow;
-        o_g *= 1.0 - 0.55 * shadow;
-        o_b *= 1.0 - 0.55 * shadow;
-        oa += 0.16 * shadow;
-        let gv = (0.92 + 0.16 * (l - 0.5)).clamp(0.0, 1.0);
-        let ga = if tinted { 1.0 } else { 0.96 };
-        o_r += (gv - o_r) * f;
-        o_g += (gv - o_g) * f;
-        o_b += (gv - o_b) * f;
-        oa += (ga - oa) * f;
+        let bounce = ((nx + ny) * 0.70711).max(0.0);
+        let lobe = key.powf(1.3) * 0.90 + bounce.powf(1.7) * 0.52;
+        let edge_falloff = (-(d - 1.0).max(0.0) / (2.2 * s)).exp();
+        let outer_bevel = if d <= 1.25 * s { 0.22 + 0.52 * lobe } else { 0.0 };
+        let rim = (outer_bevel + edge_falloff * (0.14 + 0.58 * lobe)).clamp(0.0, 0.92);
         o_r += (1.0 - o_r) * rim;
         o_g += (1.0 - o_g) * rim;
         o_b += (1.0 - o_b) * rim;
-        oa += (1.0 - oa) * rim * 0.9;
+        oa += (1.0 - oa) * rim * 0.85;
+
         let oa = oa.clamp(0.0, 1.0) * a;
         px[i * 4] = lr(o_b.clamp(0.0, 1.0) * oa);
         px[i * 4 + 1] = lr(o_g.clamp(0.0, 1.0) * oa);
