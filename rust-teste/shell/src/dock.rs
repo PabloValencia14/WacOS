@@ -519,6 +519,9 @@ fn art_win() -> f32 {
         0.80
     }
 }
+fn tile_art(a: &App) -> bool {
+    a.mac || (!a.finder && tahoe() && shell::setting("dock_icones_cinza", "1") == "1")
+}
 fn slot_factor(it: &It) -> f32 {
     let now = anim::now();
     let k = it.win.0 as isize;
@@ -753,7 +756,7 @@ fn build_items() {
     }
     // quem entrou e quem saiu desde a última vez
     let now0 = anim::now();
-    let cur: Vec<(String, bool)> = l.iter().map(|a| (a.id.clone(), a.mac || st.custom_icon.get(&a.id) == Some(&true))).collect();
+    let cur: Vec<(String, bool)> = l.iter().map(|a| (a.id.clone(), tile_art(a) || st.custom_icon.get(&a.id) == Some(&true))).collect();
     if st.built_once && !st.dragging {
         for (id, _) in &cur {
             if !st.prev_apps.iter().any(|p| &p.0 == id) {
@@ -1227,7 +1230,9 @@ pub fn is_tile_shaped(w: u32, h: u32, px: &[u8]) -> bool {
         let (x, y) = (x0 + (fx * (bw - 1.0)) as i32, y0 + (fy * (bh - 1.0)) as i32);
         px[((y as u32 * w + x as u32) * 4 + 3) as usize]
     };
-    [(0.5, 0.06), (0.06, 0.5), (0.94, 0.5), (0.5, 0.94), (0.5, 0.5)].iter().all(|q| a(q.0, q.1) >= 200)
+    [(0.5, 0.06), (0.06, 0.5), (0.94, 0.5), (0.5, 0.94), (0.5, 0.5), (0.11, 0.11), (0.89, 0.11), (0.11, 0.89), (0.89, 0.89)]
+        .iter()
+        .all(|q| a(q.0, q.1) >= 180)
 }
 /// Tahoe (issue #45): o ícone fora do formato vai para dentro do quadrado arredondado cinza (dock_icones_cinza)
 /// ícone quadrado cheio de cantos vivos (Buzz, Affinity, capas de jogos): passava como "já no formato" e aparecia como
@@ -1316,7 +1321,7 @@ fn fundo_da_cela(w: u32, h: u32, dark: bool) -> Vec<u8> {
                 continue;
             }
             let t = py / hh;
-            let c = if dark { 0.30 - 0.08 * t } else { 0.96 - 0.10 * t };
+            let c = if dark { 0.26 - 0.08 * t } else { 0.97 - 0.09 * t };
             let o = ((y * w + x) * 4) as usize;
             let v = (c * 255.0 * cov).round() as u8;
             out[o] = v;
@@ -1330,12 +1335,28 @@ fn fundo_da_cela(w: u32, h: u32, dark: bool) -> Vec<u8> {
 fn jail(w: u32, h: u32, src: &[u8], dark: bool) -> Vec<u8> {
     let mut out = fundo_da_cela(w, h, dark);
     let (ww, hh) = (w as f32, h as f32);
-    let s = 0.70f32;
-    let (ox, oy) = (ww * (1.0 - s) / 2.0, hh * (1.0 - s) / 2.0);
+    let (mut x0, mut y0, mut x1, mut y1) = (w as i32, h as i32, -1i32, -1i32);
     for y in 0..h {
         for x in 0..w {
-            let sx = (x as f32 + 0.5 - ox) / s - 0.5;
-            let sy = (y as f32 + 0.5 - oy) / s - 0.5;
+            if src[((y * w + x) * 4 + 3) as usize] > 24 {
+                x0 = x0.min(x as i32);
+                x1 = x1.max(x as i32);
+                y0 = y0.min(y as i32);
+                y1 = y1.max(y as i32);
+            }
+        }
+    }
+    if x1 < 0 {
+        return out;
+    }
+    let (bw, bh) = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
+    let (scx, scy) = (x0 as f32 + bw / 2.0, y0 as f32 + bh / 2.0);
+    let s = ((ww.min(hh) * 0.66) / bw.max(bh).max(1.0)).min(2.0);
+    let (dcx, dcy) = (ww / 2.0, hh / 2.0);
+    for y in 0..h {
+        for x in 0..w {
+            let sx = (x as f32 + 0.5 - dcx) / s + scx - 0.5;
+            let sy = (y as f32 + 0.5 - dcy) / s + scy - 0.5;
             if sx < -1.0 || sy < -1.0 || sx > ww || sy > hh {
                 continue;
             }
@@ -1481,15 +1502,21 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
             d().bmps.retain(|k, _| !k.ends_with(&format!(":{}", a.id))); // o bitmap do ícone pequeno sai do cache
         }
     }
-    let jail_on = tahoe() && !a.mac && !a.finder && shell::setting("dock_icones_cinza", "1") == "1";
+    let jail_on = !a.mac && tile_art(a);
     let st = ui::icon_style();
     let key = format!("{}{}{}", ui::icon_style_key(), if jail_on { "|j:" } else { ":" }, a.id);
     if let Some(b) = d().bmps.get(&key) {
         return b.clone();
     }
     let mut base = a.icon.clone();
-    if jail_on && !is_tile_shaped(a.iw, a.ih, &base) {
-        base = jail(a.iw, a.ih, &base, st == "escuro");
+    if jail_on {
+        if is_tile_shaped(a.iw, a.ih, &base) {
+            if a.iw >= 3 && a.ih >= 3 && base.len() >= (a.iw as usize).saturating_mul(a.ih as usize).saturating_mul(4) {
+                arredonda_cantos(a.iw, a.ih, &mut base);
+            }
+        } else {
+            base = jail(a.iw, a.ih, &base, st == "escuro");
+        }
     }
     if st != "padrao" {
         ui::style_icon(a.iw, a.ih, &mut base, &st);
@@ -2529,7 +2556,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             if a.finder {
                 ui::draw_folder(rt, br2, 0xE8B7);
             } else if let Some(b) = icon_bitmap(rt, a) {
-                let mac = a.mac || st.custom_icon.get(&a.id) == Some(&true);
+                let mac = tile_art(a) || st.custom_icon.get(&a.id) == Some(&true);
                 let art2 = (br2.right - br2.left) * if mac { art_pack() } else { art_win() };
                 let (cx2, cy2) = ((br2.left + br2.right) / 2.0, (br2.top + br2.bottom) / 2.0);
                 rt.DrawBitmap(&b, Some(&rf(cx2 - art2 / 2.0, cy2 - art2 / 2.0, cx2 + art2 / 2.0, cy2 + art2 / 2.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
@@ -2561,7 +2588,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         if it.kind == Kind::App {
             let a = &mut l[it.app as usize];
             b = icon_bitmap(rt, a);
-            mac = a.mac || st.custom_icon.get(&a.id) == Some(&true);
+            mac = tile_art(a) || st.custom_icon.get(&a.id) == Some(&true);
         } else if it.kind == Kind::Downloads && stack_mode() {
             // Downloads como Pilha: os arquivos mais novos empilhados
             refresh_stack((st.large * k).min(256.0).round() as i32);
@@ -2760,7 +2787,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             let mut c = POINT::default();
             let _ = GetCursorPos(&mut c);
             let (mx, my) = ((c.x - strip.left) as f32 / k, (c.y - strip.top) as f32 / k);
-            let mac = a.mac || st.custom_icon.get(&a.id) == Some(&true);
+            let mac = tile_art(a) || st.custom_icon.get(&a.id) == Some(&true);
             let art = tile * if mac { art_pack() } else { art_win() };
             let ir = rf(mx - art / 2.0, my - art / 2.0, mx + art / 2.0, my + art / 2.0);
             if a.finder {
