@@ -5,7 +5,9 @@ name: build
 
 on:
   push:
-    branches: [main, fix/flow-live-fancyzones-workarea]
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 jobs:
@@ -20,10 +22,41 @@ jobs:
           call build.cmd || exit /b 1
           call build.cmd janelas || exit /b 1
 
-  rust-check:
+  rust:
     runs-on: windows-2022
+    defaults:
+      run:
+        working-directory: rust-teste
     steps:
       - uses: actions/checkout@v4
-      - name: Check Rust shell, settings and reminders
-        shell: pwsh
-        run: cargo check --manifest-path rust-teste/Cargo.toml -p wacos-shell -p wacos-ajustes -p wacos-lembretes
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust-teste/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust-teste/Cargo.lock') }}
+
+      - name: Check workspace
+        run: cargo check --locked --workspace
+
+      - name: Build workspace
+        run: cargo build --locked --release --workspace
+
+      - name: Test core library
+        run: cargo test --locked -p wacos-comum
+
+      - name: Build DLLs (64-bit)
+        run: cargo build --locked --profile dll -p wacos-janelas -p wacos-dialogo
+
+      - name: Build DLLs (32-bit)
+        run: cargo build --locked --profile dll --target i686-pc-windows-msvc -p wacos-janelas -p wacos-dialogo

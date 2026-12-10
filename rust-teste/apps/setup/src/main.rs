@@ -1,4 +1,4 @@
-//! WacOSSetup (src\setup\main.cpp): instalar, atualizar, modificar e desinstalar o WacOS num programa só, no visual
+﻿//! WacOSSetup (src\setup\main.cpp): instalar, atualizar, modificar e desinstalar o WacOS num programa só, no visual
 //! do Instalador do macOS. Tudo nativo: arquivos, atalhos (IShellLink), tarefa de login (Agendador por COM), fontes,
 //! cursor, Música e QuickTime em "Abrir com", e o registro em Aplicativos instalados (HKCU).
 //!   --atualizar, --desinstalar, --foto <pasta> (cada tela num PNG, claro e escuro, sem instalar nada),
@@ -1603,28 +1603,10 @@ fn check_github() {
             r.notes.push(tt);
         }
     }
-    let mut p_ = j.find("\"assets\"").unwrap_or(j.len());
-    while p_ < j.len() {
-        let Some((url, at)) = json_str(&j, "browser_download_url", p_) else { break };
-        if url.to_lowercase().ends_with(".zip") {
-            r.url = url;
-            let obj = j[..at].rfind('{').unwrap_or(0);
-            if let Some((dg, _)) = json_str(&j, "digest", obj) {
-                if let Some(s) = dg.strip_prefix("sha256:") {
-                    r.sha = s.to_lowercase();
-                }
-            }
-            if let Some(sp) = j[obj..].find("\"size\"").map(|x| x + obj) {
-                let num: String = j[sp + 6..].chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
-                r.size = num.parse().unwrap_or(0);
-            }
-            break;
-        }
-        p_ = at + 1;
-    }
-    // o pacote só do próprio projeto (GitLab #3): a fonte não pode mandar baixar de outro lugar
-    if !r.url.starts_with(origem) {
-        r.url.clear();
+    if let Some((url, sha, size)) = select_release_zip(&j, origem) {
+        r.url = url;
+        r.sha = sha;
+        r.size = size;
     }
     if r.tag.is_empty() || r.url.is_empty() {
         err = t("A versão mais nova não tem o pacote .zip.", "The latest release has no .zip package.");
@@ -1670,6 +1652,90 @@ fn sha256_file(path: &str) -> String {
         let _ = BCryptCloseAlgorithmProvider(alg, 0);
         String::new()
     }
+}
+fn select_release_zip(j: &str, origem: &str) -> Option<(String, String, u64)> {
+    let bytes = j.as_bytes();
+    let mut pos = 0usize;
+    let array_start = loop {
+        let k = j[pos..].find("\"assets\"")? + pos;
+        let mut i = k + "\"assets\"".len();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b':' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'[' {
+                break i + 1;
+            }
+        }
+        pos = k + 1;
+    };
+
+    let mut fallback: Option<(String, String, u64)> = None;
+    let mut i = array_start;
+    let mut depth = 0usize;
+    let mut obj_start = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+        } else {
+            match c {
+                b'"' => in_str = true,
+                b'{' => {
+                    if depth == 0 {
+                        obj_start = i;
+                    }
+                    depth += 1;
+                }
+                b'}' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let obj = &j[obj_start..=i];
+                        if let Some((url, _)) = json_str(obj, "browser_download_url", 0) {
+                            if url.starts_with(origem) {
+                                let file = url.split('?').next().unwrap_or(&url).rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+                                if file.ends_with(".zip") && !file.starts_with("authux") {
+                                    let sha = json_str(obj, "digest", 0)
+                                        .and_then(|(dg, _)| dg.strip_prefix("sha256:").map(|s| s.to_lowercase()))
+                                        .unwrap_or_default();
+                                    let size = obj
+                                        .find("\"size\"")
+                                        .map(|sp| {
+                                            let num: String = obj[sp + 6..].chars().skip_while(|ch| !ch.is_ascii_digit()).take_while(|ch| ch.is_ascii_digit()).collect();
+                                            num.parse().unwrap_or(0)
+                                        })
+                                        .unwrap_or(0);
+                                    if file.starts_with("wacos") {
+                                        return Some((url, sha, size));
+                                    }
+                                    if fallback.is_none() {
+                                        fallback = Some((url, sha, size));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                b']' if depth == 0 => break,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    fallback
 }
 /// The package is installed only when the release published a SHA-256 and the download matches it. A missing or
 /// malformed digest fails closed: an empty one used to skip the check, so a release without a digest installed unchecked.
@@ -2219,8 +2285,11 @@ fn paint() {
     hit(rf(34.0, 10.0, 50.0, 30.0), B_MIN);
     circle(62.0, TB / 2.0, 6.5, off, true, 1.0);
     if over {
-        line(19.5, 17.5, 24.5, 22.5, hx(0x4D0000, 0.7), 1.2);
-        line(24.5, 17.5, 19.5, 22.5, hx(0x4D0000, 0.7), 1.2);
+        unsafe {
+            if let Some(b) = brush(&rt(), hx(0x4D0000, 0.7)) {
+                draw_strokes(&rt(), &b, &[(pt(19.5, 17.5), pt(24.5, 22.5)), (pt(24.5, 17.5), pt(19.5, 22.5))], 1.2, None);
+            }
+        }
         line(39.0, 20.0, 45.0, 20.0, hx(0x5A3A00, 0.7), 1.2);
     }
     let title = match flow {
@@ -2625,10 +2694,10 @@ fn next() {
                 if mode == Mode::Full || flow == Flow::Update {
                     let modo = lines(&read_text(&format!("{dest}\\modo.txt")));
                     let shell = format!("{dest}\\bin\\WacOSShell.exe");
-                    if exists(&shell) && (flow != Flow::Update || modo.first().map(|m| m.trim() == "completo").unwrap_or(true)) {
+                    if exists(&shell) && !running("WacOSShell.exe") && (flow != Flow::Update || modo.first().map(|m| m.trim() == "completo").unwrap_or(true)) {
                         launch(&shell, "");
                     }
-                } else if matches!(mode, Mode::Bars | Mode::AppsBars) {
+                } else if matches!(mode, Mode::Bars | Mode::AppsBars) && !running("WacOSTitleBars.exe") {
                     launch(&format!("{dest}\\bin\\WacOSTitleBars.exe"), "");
                 }
             }
