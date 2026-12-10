@@ -1173,7 +1173,7 @@ fn refresh_stack(px: i32) {
     });
 }
 /// a pilha no lugar do ícone (de trás para a frente: o mais novo por cima, um pouco girado cada um)
-unsafe fn draw_stack(rt: &ID2D1RenderTarget, ir: RectF, tint_amt: f32) -> bool {
+unsafe fn draw_stack(rt: &ID2D1RenderTarget, ir: RectF, tint_amt: f32, draw_backdrop: impl FnOnce()) -> bool {
     let st = format!("{}|{}", ui::icon_style_key(), if tint_idle_mode() { tinted_style_key() } else { String::new() });
     let k = ui::chave_alvo(rt);
     if d().stack_rt != k || st != d().stack_style {
@@ -1190,6 +1190,7 @@ unsafe fn draw_stack(rt: &ID2D1RenderTarget, ir: RectF, tint_amt: f32) -> bool {
     if d().stack.is_empty() {
         return false;
     }
+    draw_backdrop();
     let (cx, cy, side) = ((ir.left + ir.right) / 2.0, (ir.top + ir.bottom) / 2.0, (ir.right - ir.left) * 0.86);
     const ROT: [f32; 3] = [0.0, -7.0, 6.0];
     let mut old = Matrix3x2::default();
@@ -2691,6 +2692,19 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             continue;
         }
         let dy = if it.kind == Kind::App { bounce_offset(&l[it.app as usize]) } else { 0.0 };
+        let pressed = i as i32 == st.press && !st.dragging && GetKeyState(VK_LBUTTON.0 as i32) < 0;
+        let drop_hl = i as i32 == st.drop_hit;
+        let hover_lift = i as i32 == st.hover && !st.dragging && !pressed && !st.magnify;
+        let lift = dy + if hover_lift { -(s * 0.055).max(2.0) } else { 0.0 };
+        let press_scale = if pressed { 0.94 } else { 1.0 };
+        let draw_backdrop = |iw, mac| {
+            if !leo {
+                if pressed || hover_lift || drop_hl {
+                    draw_icon_glow(rt, iw, dark, pressed, drop_hl);
+                }
+                draw_contact_shadow(rt, iw, mac, dark, lift, tile);
+            }
+        };
         let mut b: Option<ID2D1Bitmap> = None;
         let mut tinted_b: Option<ID2D1Bitmap> = None;
         let mut mac = false;
@@ -2705,13 +2719,14 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             // Downloads como Pilha: os arquivos mais novos empilhados
             refresh_stack((st.large * k).min(256.0).round() as i32);
             let tint_amt = st.tint_amt;
-            let art = s * art_win();
-            let sr = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0, it.cx + art / 2.0, baseline - (s - art) / 2.0);
+            let art = s * art_win() * press_scale;
+            let sr = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0 + lift, it.cx + art / 2.0, baseline - (s - art) / 2.0 + lift);
             reflect(sr.bottom, &|| {
-                draw_stack(rt, sr, tint_amt);
+                draw_stack(rt, sr, tint_amt, || {});
             });
             rt.SetTransform(&base);
-            let drew = draw_stack(rt, up(sr), tint_amt);
+            let iw = up(sr);
+            let drew = draw_stack(rt, iw, tint_amt, || draw_backdrop(iw, false));
             rt.SetTransform(&dock_t);
             if drew {
                 continue;
@@ -2760,14 +2775,15 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             mac = b.is_some();
         }
         // ícones do pacote já têm a margem do Mac; os do Windows (recortados) ficam com o mesmo corpo visual
-        let art = s * if mac { art_pack() } else { art_win() };
-        let ir = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0 + dy, it.cx + art / 2.0, baseline - (s - art) / 2.0 + dy);
+        let art = s * if mac { art_pack() } else { art_win() } * press_scale;
+        let ir = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0 + lift, it.cx + art / 2.0, baseline - (s - art) / 2.0 + lift);
         if let Some(bb) = &b {
-            reflect(baseline + dy, &|| draw_dock_pair(rt, Some(bb), tinted_b.as_ref(), ir, st.tint_amt));
+            reflect(baseline + lift, &|| draw_dock_pair(rt, Some(bb), tinted_b.as_ref(), ir, st.tint_amt));
         }
         {
             let iw = up(ir);
             rt.SetTransform(&base);
+            draw_backdrop(iw, mac);
             if let Some(bb) = &b {
                 draw_dock_pair(rt, Some(bb), tinted_b.as_ref(), iw, st.tint_amt);
             } else if it.kind == Kind::App {
@@ -2793,8 +2809,8 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                     draw_badge(rt, &br, rf(iw.left + m, iw.top + m, iw.right - m, iw.bottom - m), n);
                 }
             }
-            if (i as i32 == st.press && !st.dragging && GetKeyState(VK_LBUTTON.0 as i32) < 0) || i as i32 == st.drop_hit {
-                br.SetColor(&col(0.0, 0.0, 0.0, if i as i32 == st.drop_hit { 0.25 } else { 0.35 }));
+            if leo && (pressed || drop_hl) {
+                br.SetColor(&col(0.0, 0.0, 0.0, if drop_hl { 0.25 } else { 0.35 }));
                 rt.FillRoundedRectangle(&comum::rr(iw, art * 0.22, art * 0.22), &br);
             }
             rt.SetTransform(&dock_t);

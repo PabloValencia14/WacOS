@@ -125,8 +125,8 @@ fn main() {
                     v.retain(|(a, _)| !novos.iter().any(|(n, _)| n == a));
                     v.extend(novos);
                 }
-                Err(e) if obrigatorio => panic!("{}: {e}", extra.display()),
-                Err(_) => {}
+                Err(e) if !obrigatorio && e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("{}: {e}", extra.display()),
             }
         }
         writeln!(gen, "pub static T_{}: &[(&str, &str)] = &[", l.to_uppercase()).unwrap();

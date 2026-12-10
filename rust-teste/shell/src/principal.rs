@@ -1488,7 +1488,6 @@ fn restore() {
         return;
     }
     tray::stop();
-    cantos_tela::stop();
     menus::stop();
     dialogs::stop();
     janelas::stop();
@@ -2012,7 +2011,6 @@ fn ajustes_mudaram() {
     crate::barraicones::icons_changed(); // PR #358: estilo dos ícones da barra de menus
     refresh_keyboard_flags(shell::so_dock());
     janelas::sincronizar_zen();
-    cantos_tela::settings_changed();
     backdrop::reload();
     anim::REDUCE_MOTION.store(shell::setting("reduzir_movimento", "0") == "1", Ordering::Relaxed);
     ilha::reload();
@@ -2489,13 +2487,6 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     if m == reload {
         ajustes_mudaram();
         return LRESULT(0);
-    }
-    if m == cantos_tela::refresh_message() {
-        cantos_tela::handle_refresh_message();
-        return LRESULT(0);
-    }
-    if m == WM_DISPLAYCHANGE || m == WM_DPICHANGED {
-        cantos_tela::request_refresh();
     }
     let shk = WM_SHELLHOOK.load(Ordering::Relaxed);
     if shk != 0 && m == shk {
@@ -3074,7 +3065,6 @@ pub fn rodar(args: &[String]) -> i32 {
         }
         sync_barra_secundaria(); // guarda o valor de agora (as mudanças depois vêm pelo Ajustes)
         apply_work_area();
-        cantos_tela::start();
         WM_SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::Relaxed);
         let _ = RegisterShellHookWindow(g_msg);
         let _ = RegisterHotKey(g_msg, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12.0 as u32);
