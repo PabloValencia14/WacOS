@@ -1160,6 +1160,8 @@ struct Record {
     audio_dir: std::path::PathBuf,
     audio: record_audio::AudioRecording,
     started: Instant,
+    paused_total: Duration,
+    paused_since: Option<Instant>,
     paused: bool,
 }
 static A: Global<Option<App>> = Global::new(None);
@@ -1752,7 +1754,7 @@ fn start_recording(rect: RECT) -> bool {
         notify_record(5, 0);
         return false;
     }
-    a().recording = Some(Record { child, path, video_path, audio_dir, audio, started: Instant::now(), paused: false });
+    a().recording = Some(Record { child, path, video_path, audio_dir, audio, started: Instant::now(), paused_total: Duration::ZERO, paused_since: None, paused: false });
     unsafe { SetTimer(a().msg, T_RECORD, 1000, None); }
     notify_record(1, 0);
     true
@@ -1762,8 +1764,11 @@ fn finish_recording(save: bool) {
     if !save { discard_recording(4); return; }
     let Some(rec) = a().recording.as_mut() else { return; };
     if rec.paused {
-        let _ = resume_child(&rec.child);
-        rec.audio.set_paused(false);
+        if resume_child(&rec.child) {
+            if let Some(at) = rec.paused_since.take() { rec.paused_total += at.elapsed(); }
+            rec.paused = false;
+            rec.audio.set_paused(false);
+        }
     }
     if let Some(mut stdin) = rec.child.stdin.take() { use std::io::Write; let _ = stdin.write_all(b"q\n"); }
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -1773,7 +1778,7 @@ fn finish_recording(save: bool) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let status = rec.child.wait().ok();
-    let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+    let elapsed = record_elapsed_seconds(rec);
     let video_path = rec.video_path.clone();
     let path = rec.path.clone();
     let audio_dir = rec.audio_dir.clone();
@@ -1787,8 +1792,12 @@ fn finish_recording(save: bool) {
             Err(_) => false,
         }
     } else { false };
-    let _ = std::fs::remove_file(&video_path);
-    let _ = std::fs::remove_dir_all(&audio_dir);
+    if ok {
+        let _ = std::fs::remove_file(&video_path);
+        let _ = std::fs::remove_dir_all(&audio_dir);
+    } else {
+        log!("screen capture: recording assembly failed; temporary video/audio kept at '{}' and '{}'", video_path, audio_dir.display());
+    }
     unsafe { let _ = KillTimer(a().msg, T_RECORD); }
     a().recording = None;
     notify_record(if ok { 3 } else { 5 }, elapsed);
@@ -1797,12 +1806,15 @@ fn finish_recording(save: bool) {
 fn discard_recording(result_status: usize) {
     let Some(rec) = a().recording.as_mut() else { return; };
     if rec.paused {
-        let _ = resume_child(&rec.child);
-        rec.audio.set_paused(false);
+        if resume_child(&rec.child) {
+            if let Some(at) = rec.paused_since.take() { rec.paused_total += at.elapsed(); }
+            rec.paused = false;
+            rec.audio.set_paused(false);
+        }
     }
     let _ = rec.child.kill();
     let _ = rec.child.wait();
-    let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+    let elapsed = record_elapsed_seconds(rec);
     let video_path = rec.video_path.clone();
     let audio_dir = rec.audio_dir.clone();
     let _ = rec.audio.stop();
@@ -1835,13 +1847,25 @@ fn mux_recording(video_path: &str, audio_paths: &[std::path::PathBuf], output_pa
 
 fn pause_recording() {
     let Some(rec) = a().recording.as_mut() else { return; };
-    let ok = if rec.paused { resume_child(&rec.child) } else { suspend_child(&rec.child) };
+    let was_paused = rec.paused;
+    let ok = if was_paused { resume_child(&rec.child) } else { suspend_child(&rec.child) };
     if ok {
-        rec.paused = !rec.paused;
+        if was_paused {
+            if let Some(at) = rec.paused_since.take() { rec.paused_total += at.elapsed(); }
+            rec.paused = false;
+        } else {
+            rec.paused = true;
+            rec.paused_since = Some(Instant::now());
+        }
         rec.audio.set_paused(rec.paused);
-        let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+        let elapsed = record_elapsed_seconds(rec);
         notify_record(if rec.paused { 2 } else { 1 }, elapsed);
     }
+}
+
+fn record_elapsed_seconds(rec: &Record) -> u32 {
+    let paused_now = rec.paused_since.map(|at| at.elapsed()).unwrap_or_default();
+    rec.started.elapsed().saturating_sub(rec.paused_total).saturating_sub(paused_now).as_secs().min(u32::MAX as u64) as u32
 }
 
 fn suspend_child(child: &Child) -> bool { suspend_resume(child, true) }
@@ -2781,7 +2805,7 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                             let path = rec.path.clone();
                             let video_path = rec.video_path.clone();
                             let audio_dir = rec.audio_dir.clone();
-                            let elapsed = rec.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+                            let elapsed = record_elapsed_seconds(rec);
                             let video_ok = status.success() && std::path::Path::new(&video_path).metadata().map(|m| m.len() > 1024).unwrap_or(false);
                             let audio_paths = rec.audio.stop();
                             let ok = if video_ok {
@@ -2791,8 +2815,12 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                                     Err(_) => false,
                                 }
                             } else { false };
-                            let _ = std::fs::remove_file(video_path);
-                            let _ = std::fs::remove_dir_all(audio_dir);
+                            if ok {
+                                let _ = std::fs::remove_file(video_path);
+                                let _ = std::fs::remove_dir_all(audio_dir);
+                            } else {
+                                log!("screen capture: recording assembly failed; temporary video/audio kept at '{}' and '{}'", video_path, audio_dir.display());
+                            }
                             a().recording = None;
                             let _ = KillTimer(h, T_RECORD);
                             notify_record(if ok { 3 } else { 5 }, elapsed);

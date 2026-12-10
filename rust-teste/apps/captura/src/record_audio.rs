@@ -100,7 +100,7 @@ impl AudioRecording {
         if errors.is_empty() { Ok(paths) } else { Err(errors.join(" ")) }
     }
 
-    /// Keeps the output timeline continuous while replacing paused input with silence.
+    /// Excludes paused samples so audio stays aligned with the paused video timeline.
     pub fn set_paused(&self, paused: bool) {
         for source in &self.sources {
             source.paused.store(paused, Ordering::Release);
@@ -231,8 +231,10 @@ unsafe fn capture_wasapi(
                         buffer_error = Some("La captura de audio superó el límite de tamaño WAV (4 GB).".to_owned());
                         break;
                     }
-                    let write_result = if paused.load(Ordering::Acquire)
-                        || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0
+                    let is_paused = paused.load(Ordering::Acquire);
+                    let write_result = if is_paused {
+                        Ok(())
+                    } else if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0
                         || data.is_null()
                     {
                         let zeros = vec![0u8; byte_count];
@@ -250,7 +252,9 @@ unsafe fn capture_wasapi(
                         buffer_error = Some(format!("No se pudo liberar el búfer de {}: {error}", kind.label()));
                         break;
                     }
-                    bytes_written += byte_count as u64;
+                    if !is_paused {
+                        bytes_written += byte_count as u64;
+                    }
                     if stop.load(Ordering::Acquire) { break; }
                     match capture.GetNextPacketSize() {
                         Ok(0) => break,
