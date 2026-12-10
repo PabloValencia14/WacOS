@@ -8582,9 +8582,9 @@ unsafe fn draw_idle_slot(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: 
     let kind = idle_slot_kind(left);
     let (icon, mut ink, label) = match kind.as_str() {
         "clima" => {
-            let Some((temp, code, day, _, _, _)) = widgets::clima_agora() else { return false };
+            let Some((temp, code, day, gust_kmh)) = widgets::clima_notch() else { return false };
             mark_menu_status(STATUS_WEATHER);
-            widgets::icone_clima_cor(dc, br, code, day, if left { b.left + 18.0 } else { b.right - 51.0 }, cy, 12.0, WHITE);
+            widgets::draw_notch_weather(dc, br, code, day, gust_kmh, if left { b.left + 18.0 } else { b.right - 51.0 }, cy, 12.0);
             let r = if left { rf(b.left + 29.0, cy - 8.0, b.left + 66.0, cy + 8.0) } else { rf(b.right - 43.0, cy - 8.0, b.right - 7.0, cy + 8.0) };
             text(dc, br, &format!("{temp:.0}°"), if left { &f.small } else { &f.small_r }, r, WHITE);
             return true;

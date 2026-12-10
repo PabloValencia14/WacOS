@@ -165,6 +165,7 @@ struct Hour {
 #[derive(Clone)]
 struct Weather {
     ok: bool,
+    gust_kmh: f32,
     temp: f32,
     code: i32,
     day: bool,
@@ -177,7 +178,7 @@ struct Weather {
 }
 impl Default for Weather {
     fn default() -> Self {
-        Weather { ok: false, temp: 0.0, code: 0, day: true, hi: 0.0, lo: 0.0, sunrise: [0.0; 2], sunset: [0.0; 2], utc_offset: -3 * 3600, hours: Vec::new() }
+        Weather { ok: false, gust_kmh: 0.0, temp: 0.0, code: 0, day: true, hi: 0.0, lo: 0.0, sunrise: [0.0; 2], sunset: [0.0; 2], utc_offset: -3 * 3600, hours: Vec::new() }
     }
 }
 static WX: Mutex<Option<Weather>> = Mutex::new(None);
@@ -272,6 +273,27 @@ fn tf_(c: f32) -> f32 {
 pub fn clima_agora() -> Option<(f32, i32, bool, f32, f32, String)> {
     let w = wx();
     w.ok.then(|| (tf_(w.temp), w.code, w.day, tf_(w.hi), tf_(w.lo), city()))
+}
+/// Weather data for the notch, reusing the existing cache and request.
+pub fn clima_notch() -> Option<(f32, i32, bool, f32)> {
+    let w = wx();
+    w.ok.then(|| (tf_(w.temp), w.code, w.day, w.gust_kmh))
+}
+
+pub unsafe fn draw_notch_weather(dc: &Dc, br: &Br, code: i32, day: bool, gust_kmh: f32, cx: f32, cy: f32, size: f32) {
+    let icon = icon_of(code, day);
+    if gust_kmh >= 60.0 && !matches!(icon, Icon::Thunder | Icon::Snow) {
+        let caps = round_caps();
+        br.SetColor(&WHITE);
+        for (dy, end) in [(-0.22, 0.38), (0.0, 0.26), (0.22, 0.34)] {
+            let y = cy + size * dy;
+            let x = cx + size * end;
+            dc.DrawLine(pt(cx - 0.43 * size, y), pt(x - 0.12 * size, y), br, 1.15, caps.as_ref());
+            dc.DrawLine(pt(x - 0.12 * size, y), pt(x, y - 0.11 * size), br, 1.15, caps.as_ref());
+        }
+    } else {
+        draw_icon(dc, br, icon, cx, cy, size, true);
+    }
 }
 /// uma hora da previsão no painel do Tempo da barra de menus
 pub struct HoraPainel {
@@ -416,6 +438,7 @@ fn parse(j: &str) -> Option<Weather> {
         w.utc_offset = off as i32;
     }
     w.temp = number(&cur, "temperature_2m") as f32;
+    w.gust_kmh = number(&cur, "wind_gusts_10m") as f32;
     w.code = number(&cur, "weather_code") as i32;
     w.day = number(&cur, "is_day") > 0.5;
     let (t, tp, c, d) = (array(&hr, "time"), array(&hr, "temperature_2m"), array(&hr, "weather_code"), array(&hr, "is_day"));
@@ -448,7 +471,7 @@ fn fetch() {
     let (lat, lon) = (shell::setting("tempoLat", &dlat), shell::setting("tempoLon", &dlon));
     let timer = s().timer.0 as isize;
     std::thread::spawn(move || {
-        let path = format!("/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code,is_day&hourly=temperature_2m,weather_code,is_day,precipitation_probability&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset&timezone=auto&forecast_days=3&timeformat=unixtime");
+        let path = format!("/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code,is_day,wind_gusts_10m&hourly=temperature_2m,weather_code,is_day,precipitation_probability&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset&timezone=auto&forecast_days=3&timeformat=unixtime");
         let body = comum::rede::get("api.open-meteo.com", &path, "ShellProprio/1.0", 256 * 1024).unwrap_or_default();
         let txt = String::from_utf8_lossy(&body).to_string();
         match parse(&txt) {
@@ -479,7 +502,7 @@ fn tempo_exemplo() -> Weather {
             Hour { t, temp, code: if day && i % 7 == 3 { 1 } else { 0 }, day, chuva: 0 }
         })
         .collect();
-    Weather { ok: true, temp: 23.0, code: 0, day: true, hi: 26.0, lo: 14.0, sunrise: [dia0 + 6.6 * 3600.0, dia0 + 86400.0 + 6.6 * 3600.0], sunset: [dia0 + 19.4 * 3600.0, dia0 + 86400.0 + 19.4 * 3600.0], utc_offset: off, hours }
+    Weather { ok: true, gust_kmh: 0.0, temp: 23.0, code: 0, day: true, hi: 26.0, lo: 14.0, sunrise: [dia0 + 6.6 * 3600.0, dia0 + 86400.0 + 6.6 * 3600.0], sunset: [dia0 + 19.4 * 3600.0, dia0 + 86400.0 + 19.4 * 3600.0], utc_offset: off, hours }
 }
 fn load_cache() {
     if let Ok(b) = std::fs::read(cache_path()) {
