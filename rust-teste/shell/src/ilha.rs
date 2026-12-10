@@ -2065,6 +2065,18 @@ pub(crate) fn capture_recording_changed(status: u8, elapsed_seconds: u32) {
         unsafe { SetTimer(s().wnd, TM_CAPTURE_RECORDING, 2600, None); }
     }
 }
+pub(crate) fn can_redirect_native_snip() -> bool {
+    let st = s();
+    st.on && st.open_on && st.tab == TAB_CAPTURE && notch() && !st.full && st.foto.is_none() && !crate::bloqueio::active()
+}
+pub(crate) fn recover_capture_toolbar() {
+    if can_redirect_native_snip() {
+        s().tab = TAB_CAPTURE;
+        s().open_on = true;
+        update();
+        paint();
+    }
+}
 fn want() -> Mode {
     let st = s();
     if st.overview {
