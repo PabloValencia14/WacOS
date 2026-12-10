@@ -275,6 +275,25 @@ fn request_close_pids(pids: &[u32]) {
         let _ = EnumWindows(Some(close_pid_window), LPARAM(&ids as *const Vec<u32> as isize));
     }
 }
+/// Envia WM_QUIT às filas de mensagem do processo: permite executar a limpeza do app mesmo se perder a janela oculta.
+fn request_quit_threads(exe: &str) {
+    let ids = pids(exe);
+    if ids.is_empty() {
+        return;
+    }
+    unsafe {
+        let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return };
+        let mut e = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut ok = Thread32First(s, &mut e).is_ok();
+        while ok {
+            if ids.contains(&e.th32OwnerProcessID) {
+                let _ = PostThreadMessageW(e.th32ThreadID, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            ok = Thread32Next(s, &mut e).is_ok();
+        }
+        let _ = CloseHandle(s);
+    }
+}
 fn wait_our_apps_gone(ms: u32) -> bool {
     let mut waited = 0;
     while waited < ms {
@@ -815,7 +834,11 @@ fn close_everything() -> bool {
     if running("WacOSScreenshot.exe") {
         let captura = format!("{}\\bin\\WacOSScreenshot.exe", p().dest);
         if exists(&captura) {
-            run_wait(&captura, "/sair", 10000, true);
+            run_wait(&captura, "/sair", 5000, true);
+        }
+        if !wait_gone("WacOSScreenshot.exe", 5000) {
+            // Uma tentativa anterior pode ter fechado a janela de mensagem sem encerrar o processo.
+            request_quit_threads("WacOSScreenshot.exe");
         }
         if !wait_gone("WacOSScreenshot.exe", 10000) {
             fail(&t("Feche a Captura de Tela do WacOS e tente novamente.", "Close WacOS Screenshot and try again."));

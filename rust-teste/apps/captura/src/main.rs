@@ -2921,6 +2921,8 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             return LRESULT(0);
         }
         match m {
+            // The updater may close the hidden message window; quit the resident loop instead of orphaning it.
+            WM_CLOSE => PostQuitMessage(0),
             WM_APP_KEY => on_key(w_.0 as u16, l.0 != 0),
             WM_TIMER if w_.0 == T_COUNT => tick_count(),
             WM_TIMER if w_.0 == T_RECORD => {
