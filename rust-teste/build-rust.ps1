@@ -75,10 +75,17 @@ Copy-Item (Join-Path $d64 'DialogoMac.dll') $bin -Force
 Copy-Item (Join-Path $t32 'WacOSWindow.dll') (Join-Path $bin 'WacOSWindow32.dll') -Force
 # o Abrir/Salvar do Mac nos programas de 32 bits (WOW6432Node), como a DialogoMac32.dll do C++
 Copy-Item (Join-Path $t32 'DialogoMac.dll') (Join-Path $bin 'DialogoMac32.dll') -Force
-# ferramentas de teste à parte (não vão para a instalação)
+# ferramentas de teste à parte (não vão para a instalação; só copia se existirem no checkout)
 $ferr = Join-Path $dist 'ferramentas'
 New-Item -ItemType Directory -Force $ferr | Out-Null
-foreach ($n in 'DialogoTeste', 'BandejaTeste', 'MenuTeste', 'perfil', 'svg2png') { Copy-Item (Join-Path $t64 "$n.exe") $ferr -Force }
+if (Test-Path (Join-Path $aqui 'ferramentas\src\bin\dialogo_teste.rs')) {
+    & cargo build @perfil --manifest-path (Join-Path $aqui 'ferramentas\Cargo.toml')
+    if ($LASTEXITCODE) { throw 'cargo build das ferramentas falhou' }
+    foreach ($n in 'DialogoTeste', 'BandejaTeste', 'MenuTeste', 'perfil', 'svg2png') {
+        $exe = Join-Path $t64 "$n.exe"
+        if (Test-Path $exe) { Copy-Item $exe $ferr -Force }
+    }
+}
 # a carregadora do gancho fica a do C++ (determinística, ver memória dll-janelas-build): só é copiada se existir
 # (num worktree o bin\ fica só no checkout principal: procura nele também)
 $principal = Split-Path (git -C $repo rev-parse --path-format=absolute --git-common-dir) -Parent

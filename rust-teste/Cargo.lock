@@ -912,13 +912,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wacos-ferramentas"
-version = "0.1.0"
-dependencies = [
- "wacos-comum",
-]
-
-[[package]]
 name = "wacos-finder"
 version = "0.1.0"
 dependencies = [

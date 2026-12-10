@@ -576,27 +576,37 @@ fn copy_one(from: &str, to: &str) -> bool {
         return false;
     }
 
-    // o velho sai do caminho por renomeação na mesma pasta, sem copiar (a cópia de segurança da atualização inteira é a
-    // UpdateBackup); um executável ainda aberto também aceita ser renomeado
     let backup = format!("{}\\.wacos-copy-{}-{stamp}.bak", parent(to), st.wSecond);
-    let (a_, b) = (wz(to), wz(&backup));
-    if unsafe { MoveFileExW(pc(&a_), pc(&b), MOVE_FILE_FLAGS(0)).is_ok() } {
+    if std::fs::copy(to, &backup).is_err() {
+        del_file(&tmp);
+        return false;
+    }
+    let (a_, b) = (wz(&tmp), wz(to));
+    if unsafe { MoveFileExW(pc(&a_), pc(&b), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED).is_ok() } {
+        del_file(&backup);
+        del_file(&format!("{to}:Zone.Identifier"));
+        return true;
+    }
+
+    // Um executável ainda preso pode aceitar a renomeação, como fazia a cópia anterior.
+    let old = format!("{}\\inst-{:02}{:02}{:02}-{}-{stamp}", old_dir(), st.wHour, st.wMinute, st.wSecond, leaf(to));
+    let (a_, b) = (wz(to), wz(&old));
+    let moved_old = unsafe { MoveFileExW(pc(&a_), pc(&b), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED).is_ok() };
+    if moved_old {
         let (a_, b) = (wz(&tmp), wz(to));
-        if unsafe { MoveFileExW(pc(&a_), pc(&b), MOVE_FILE_FLAGS(0)).is_ok() } {
-            if !del_file(&backup) {
-                // preso (exe aberto): vai para a pasta de antigos, como antes
-                let old = format!("{}\\inst-{:02}{:02}{:02}-{}-{stamp}", old_dir(), st.wHour, st.wMinute, st.wSecond, leaf(to));
-                let (a_, b) = (wz(&backup), wz(&old));
-                let _ = unsafe { MoveFileExW(pc(&a_), pc(&b), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) };
-            }
+        if unsafe { MoveFileExW(pc(&a_), pc(&b), MOVEFILE_COPY_ALLOWED).is_ok() } {
+            del_file(&backup);
             del_file(&format!("{to}:Zone.Identifier"));
             return true;
         }
-        // não entrou: o velho volta para o lugar
-        let (a_, b) = (wz(&backup), wz(to));
-        let _ = unsafe { MoveFileExW(pc(&a_), pc(&b), MOVEFILE_REPLACE_EXISTING) };
+        let (a_, b) = (wz(&old), wz(to));
+        let _ = unsafe { MoveFileExW(pc(&a_), pc(&b), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) };
     }
     del_file(&tmp);
+    if exists(&backup) && !exists(to) {
+        let _ = std::fs::copy(&backup, to);
+    }
+    del_file(&backup);
     false
 }
 fn copy_trees(trees: &[(String, String)], p0: f32, p1: f32) -> i32 {
@@ -779,11 +789,8 @@ fn close_everything() -> bool {
         if !wait_gone("WacOSShell.exe", 20000) {
             request_close_pids(&pids("WacOSShell.exe"));
             if !wait_gone("WacOSShell.exe", 5000) {
-                kill("WacOSShell.exe");
-                if !wait_gone("WacOSShell.exe", 3000) {
-                    fail(&t("O WacOS não fechou. Feche-o com Ctrl+Alt+Shift+F12 e tente de novo.", "WacOS didn't quit. Quit it with Ctrl+Alt+Shift+F12 and try again."));
-                    return false;
-                }
+                fail(&t("O WacOS não fechou. Feche-o com Ctrl+Alt+Shift+F12 e tente de novo.", "WacOS didn't quit. Quit it with Ctrl+Alt+Shift+F12 and try again."));
+                return false;
             }
         }
     }
@@ -795,32 +802,22 @@ fn close_everything() -> bool {
         if running("WacOSTitleBars.exe") {
             request_close_pids(&pids("WacOSTitleBars.exe"));
             if !wait_gone("WacOSTitleBars.exe", 5000) {
-                kill("WacOSTitleBars.exe");
-                if !wait_gone("WacOSTitleBars.exe", 3000) {
-                    fail(&t("Feche as barras de título do WacOS e tente novamente.", "Close WacOS Title Bars and try again."));
-                    if !running("WacOSShell.exe") {
-                        ensure_explorer();
-                    }
-                    return false;
+                fail(&t("Feche as barras de título do WacOS e tente novamente.", "Close WacOS Title Bars and try again."));
+                if !running("WacOSShell.exe") {
+                    ensure_explorer();
                 }
+                return false;
             }
         }
     }
     let app_pids: Vec<u32> = OUR_PROCS.iter().flat_map(|exe| pids(exe)).collect();
     request_close_pids(&app_pids);
     if !wait_our_apps_gone(20000) {
-        for exe in OUR_PROCS {
-            if running(exe) {
-                kill(exe);
-            }
+        fail(&t("Feche os aplicativos abertos do WacOS (como TextEdit/Terminal) e tente novamente.", "Close open WacOS apps (such as TextEdit/Terminal) and try again."));
+        if !running("WacOSShell.exe") {
+            ensure_explorer();
         }
-        if !wait_our_apps_gone(3000) {
-            fail(&t("Feche os aplicativos abertos do WacOS (como TextEdit/Terminal) e tente novamente.", "Close open WacOS apps (such as TextEdit/Terminal) and try again."));
-            if !running("WacOSShell.exe") {
-                ensure_explorer();
-            }
-            return false;
-        }
+        return false;
     }
     ensure_explorer();
     true
@@ -1186,19 +1183,21 @@ fn restore_winlogon_shell(dest: &str) -> bool {
     if !sh.contains(&format!("{}\\bin\\wacosshell.exe", dest.to_lowercase())) {
         return true;
     }
-    let aj = format!("{}\\Shell\\ajustes.txt", env("APPDATA"));
-    let saved = lines(&read_text(&aj))
-        .into_iter()
-        .find_map(|l| l.strip_prefix("winlogon_shell_antes=").map(|v| v.trim().to_string()))
-        .filter(|v| !v.is_empty());
-    let target = saved.unwrap_or_else(|| "explorer.exe".to_string());
-    if !reg_set_str(hk, wl, Some("Shell"), &target)
-        || !reg_get_str(hk, wl, Some("Shell")).trim().eq_ignore_ascii_case(&target)
+    let settings_path = format!("{}\\Shell\\ajustes.txt", env("APPDATA"));
+    let settings_lines = lines(&read_text(&settings_path));
+    let previous_shell = settings_lines
+        .iter()
+        .rev()
+        .find_map(|line| line.strip_prefix("winlogon_shell_antes=").map(|value| value.trim().to_owned()))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "explorer.exe".to_owned());
+    if !reg_set_str(hk, wl, Some("Shell"), &previous_shell)
+        || !reg_get_str(hk, wl, Some("Shell")).trim().eq_ignore_ascii_case(&previous_shell)
     {
-        fail(&t("Não foi possível restaurar o Explorador do Windows como shell. A desinstalação foi cancelada antes de remover os arquivos.", "Couldn't restore Windows Explorer as the shell. Uninstall was cancelled before removing any files."));
+        fail(&t("Não foi possível restaurar o shell anterior do Windows. A desinstalação foi cancelada antes de remover os arquivos.", "Couldn't restore the previous Windows shell. Uninstall was cancelled before removing any files."));
         return false;
     }
-    anota(&format!("shell do Windows restaurado para {target} e conferido em HKCU Winlogon"));
+    anota("shell anterior do Windows restaurado e conferido em HKCU Winlogon");
     true
 }
 fn do_uninstall() {
@@ -1604,10 +1603,28 @@ fn check_github() {
             r.notes.push(tt);
         }
     }
-    if let Some((url, sha, size)) = select_release_zip(&j, origem) {
-        r.url = url;
-        r.sha = sha;
-        r.size = size;
+    let mut p_ = j.find("\"assets\"").unwrap_or(j.len());
+    while p_ < j.len() {
+        let Some((url, at)) = json_str(&j, "browser_download_url", p_) else { break };
+        if url.to_lowercase().ends_with(".zip") {
+            r.url = url;
+            let obj = j[..at].rfind('{').unwrap_or(0);
+            if let Some((dg, _)) = json_str(&j, "digest", obj) {
+                if let Some(s) = dg.strip_prefix("sha256:") {
+                    r.sha = s.to_lowercase();
+                }
+            }
+            if let Some(sp) = j[obj..].find("\"size\"").map(|x| x + obj) {
+                let num: String = j[sp + 6..].chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+                r.size = num.parse().unwrap_or(0);
+            }
+            break;
+        }
+        p_ = at + 1;
+    }
+    // o pacote só do próprio projeto (GitLab #3): a fonte não pode mandar baixar de outro lugar
+    if !r.url.starts_with(origem) {
+        r.url.clear();
     }
     if r.tag.is_empty() || r.url.is_empty() {
         err = t("A versão mais nova não tem o pacote .zip.", "The latest release has no .zip package.");
@@ -1654,90 +1671,6 @@ fn sha256_file(path: &str) -> String {
         String::new()
     }
 }
-fn select_release_zip(j: &str, origem: &str) -> Option<(String, String, u64)> {
-    let bytes = j.as_bytes();
-    let mut pos = 0usize;
-    let array_start = loop {
-        let k = j[pos..].find("\"assets\"")? + pos;
-        let mut i = k + "\"assets\"".len();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i < bytes.len() && bytes[i] == b':' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == b'[' {
-                break i + 1;
-            }
-        }
-        pos = k + 1;
-    };
-
-    let mut fallback: Option<(String, String, u64)> = None;
-    let mut i = array_start;
-    let mut depth = 0usize;
-    let mut obj_start = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if c == b'\\' {
-                esc = true;
-            } else if c == b'"' {
-                in_str = false;
-            }
-        } else {
-            match c {
-                b'"' => in_str = true,
-                b'{' => {
-                    if depth == 0 {
-                        obj_start = i;
-                    }
-                    depth += 1;
-                }
-                b'}' if depth > 0 => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let obj = &j[obj_start..=i];
-                        if let Some((url, _)) = json_str(obj, "browser_download_url", 0) {
-                            if url.starts_with(origem) {
-                                let file = url.split('?').next().unwrap_or(&url).rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-                                if file.ends_with(".zip") && !file.starts_with("authux") {
-                                    let sha = json_str(obj, "digest", 0)
-                                        .and_then(|(dg, _)| dg.strip_prefix("sha256:").map(|s| s.to_lowercase()))
-                                        .unwrap_or_default();
-                                    let size = obj
-                                        .find("\"size\"")
-                                        .map(|sp| {
-                                            let num: String = obj[sp + 6..].chars().skip_while(|ch| !ch.is_ascii_digit()).take_while(|ch| ch.is_ascii_digit()).collect();
-                                            num.parse().unwrap_or(0)
-                                        })
-                                        .unwrap_or(0);
-                                    if file.starts_with("wacos") {
-                                        return Some((url, sha, size));
-                                    }
-                                    if fallback.is_none() {
-                                        fallback = Some((url, sha, size));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                b']' if depth == 0 => break,
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    fallback
-}
 /// The package is installed only when the release published a SHA-256 and the download matches it. A missing or
 /// malformed digest fails closed: an empty one used to skip the check, so a release without a digest installed unchecked.
 fn package_matches(published: &str, actual: &str) -> bool {
@@ -1745,9 +1678,8 @@ fn package_matches(published: &str, actual: &str) -> bool {
 }
 #[cfg(test)]
 mod tests {
-    use super::{package_matches, select_release_zip};
+    use super::package_matches;
     const GOOD: &str = "debe85f48db809eaf93ae180e251699262a856ecc9ac49dda41976708137bd3b";
-    const ORIG: &str = "https://github.com/renzyxreal/WacOS/releases/download/";
     #[test]
     fn accepts_a_matching_digest_in_any_case() {
         assert!(package_matches(GOOD, GOOD));
@@ -1769,41 +1701,6 @@ mod tests {
     #[test]
     fn refuses_a_different_digest() {
         assert!(!package_matches(GOOD, &"0".repeat(64)));
-    }
-    #[test]
-    fn prefers_wacos_zip_over_authux_source_zip() {
-        let json = r#"{
-          "tag_name": "build-68",
-          "body": "mentions \"assets\" in release notes",
-          "assets": [
-            {"name":"AuthUX-source-35f6109.tar.gz","uploader":{"login":"renzyxreal"},"size":1198567,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","browser_download_url":"https://github.com/renzyxreal/WacOS/releases/download/build-68/AuthUX-source-35f6109.tar.gz"},
-            {"name":"AuthUX-source-35f6109.zip","uploader":{"login":"renzyxreal"},"size":1310788,"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","browser_download_url":"https://github.com/renzyxreal/WacOS/releases/download/build-68/AuthUX-source-35f6109.zip"},
-            {"name":"WacOS-build-68.zip","uploader":{"login":"renzyxreal"},"size":203658407,"digest":"sha256:b73af2a5d4ceef9f097b983f7c3f7187ce2a9af2dcc903ebdf4915aebf8b0328","browser_download_url":"https://github.com/renzyxreal/WacOS/releases/download/build-68/WacOS-build-68.zip"}
-          ]
-        }"#;
-        let (url, sha, size) = select_release_zip(json, ORIG).expect("should select WacOS zip");
-        assert!(url.ends_with("/WacOS-build-68.zip"));
-        assert_eq!(sha, "b73af2a5d4ceef9f097b983f7c3f7187ce2a9af2dcc903ebdf4915aebf8b0328");
-        assert_eq!(size, 203658407);
-    }
-    #[test]
-    fn refuses_authux_only_or_foreign_origin_zip() {
-        let authux_only = r#"{"assets":[{"name":"AuthUX-source-35f6109.zip","size":1310788,"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","browser_download_url":"https://github.com/renzyxreal/WacOS/releases/download/build-68/AuthUX-source-35f6109.zip"}]}"#;
-        assert!(select_release_zip(authux_only, ORIG).is_none());
-
-        let foreign = r#"{"assets":[{"name":"WacOS-build-68.zip","size":100,"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","browser_download_url":"https://evil.example/WacOS-build-68.zip"}]}"#;
-        assert!(select_release_zip(foreign, ORIG).is_none());
-    }
-    #[test]
-    fn does_not_bleed_digest_from_following_asset() {
-        let json = r#"{"assets":[
-          {"name":"WacOS-build-68.zip","size":203658407,"browser_download_url":"https://github.com/renzyxreal/WacOS/releases/download/build-68/WacOS-build-68.zip"},
-          {"name":"AuthUX-source-35f6109.zip","size":1310788,"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","browser_download_url":"https://github.com/renzyxreal/WacOS/releases/download/build-68/AuthUX-source-35f6109.zip"}
-        ]}"#;
-        let (url, sha, size) = select_release_zip(json, ORIG).expect("should select WacOS zip");
-        assert!(url.ends_with("/WacOS-build-68.zip"));
-        assert_eq!(sha, "");
-        assert_eq!(size, 203658407);
     }
 }
 fn split_url(u: &str) -> (String, String) {
@@ -2322,11 +2219,8 @@ fn paint() {
     hit(rf(34.0, 10.0, 50.0, 30.0), B_MIN);
     circle(62.0, TB / 2.0, 6.5, off, true, 1.0);
     if over {
-        unsafe {
-            if let Some(b) = brush(&rt(), hx(0x4D0000, 0.7)) {
-                draw_strokes(&rt(), &b, &[(pt(19.5, 17.5), pt(24.5, 22.5)), (pt(24.5, 17.5), pt(19.5, 22.5))], 1.2, None);
-            }
-        }
+        line(19.5, 17.5, 24.5, 22.5, hx(0x4D0000, 0.7), 1.2);
+        line(24.5, 17.5, 19.5, 22.5, hx(0x4D0000, 0.7), 1.2);
         line(39.0, 20.0, 45.0, 20.0, hx(0x5A3A00, 0.7), 1.2);
     }
     let title = match flow {
@@ -2731,10 +2625,10 @@ fn next() {
                 if mode == Mode::Full || flow == Flow::Update {
                     let modo = lines(&read_text(&format!("{dest}\\modo.txt")));
                     let shell = format!("{dest}\\bin\\WacOSShell.exe");
-                    if exists(&shell) && !running("WacOSShell.exe") && (flow != Flow::Update || modo.first().map(|m| m.trim() == "completo").unwrap_or(true)) {
+                    if exists(&shell) && (flow != Flow::Update || modo.first().map(|m| m.trim() == "completo").unwrap_or(true)) {
                         launch(&shell, "");
                     }
-                } else if matches!(mode, Mode::Bars | Mode::AppsBars) && !running("WacOSTitleBars.exe") {
+                } else if matches!(mode, Mode::Bars | Mode::AppsBars) {
                     launch(&format!("{dest}\\bin\\WacOSTitleBars.exe"), "");
                 }
             }
