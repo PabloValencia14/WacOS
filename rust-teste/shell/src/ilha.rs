@@ -463,6 +463,9 @@ enum HitId {
     T3PromptInput,
     T3PromptSend,
     T3PromptClose,
+    T3TaskList,
+    T3TaskRow,
+    T3TaskPage,
     SimpItem,
 }
 #[derive(Clone, Copy)]
@@ -602,6 +605,9 @@ struct S {
     flow: flow::Snapshot,
     t3: t3code::Snapshot,
     t3_sel: usize,
+    t3_task_scroll: usize,
+    t3_task_rows: usize,
+    t3_task_selected: Option<usize>,
     t3_reply: String,
     t3_reply_focus: bool,
     t3_prompt_hidden: String,
@@ -718,6 +724,9 @@ fn s() -> &'static mut S {
         flow: flow::Snapshot::default(),
         t3: t3code::Snapshot::default(),
         t3_sel: 0,
+        t3_task_scroll: 0,
+        t3_task_rows: 0,
+        t3_task_selected: None,
         t3_reply: String::new(),
         t3_reply_focus: false,
         t3_prompt_hidden: String::new(),
@@ -4735,42 +4744,37 @@ unsafe fn draw_svg_logo(
     true
 }
 
-unsafe fn draw_provider_logo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, provider: &str, model: &str) {
-    let p = provider.to_ascii_lowercase();
-    let m = model.to_ascii_lowercase();
-    if p.contains("antigravity") || (!p.contains("codex") && !p.contains("claude") && !p.contains("opencode") && !p.contains("cursor") && !p.contains("grok") && m.contains("gemini")) {
-        if draw_svg_logo(dc, br, "antigravity", ANTIGRAVITY_SVG, 24.0, 24.0, true, r, WHITE) {
-            return;
-        }
+unsafe fn draw_provider_logo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, provider: &str) {
+    // The run provider identifies the primary agent; model names can be shared by providers.
+    let provider = provider.trim().to_ascii_lowercase().replace('_', "-");
+    let drawn = if provider == "antigravity" || provider.starts_with("antigravity-") {
+        draw_svg_logo(dc, br, "antigravity", ANTIGRAVITY_SVG, 24.0, 24.0, true, r, WHITE)
+    } else if provider == "codex" || provider.starts_with("codex-") || matches!(provider.as_str(), "openai" | "openai-codex") {
+        draw_svg_logo(dc, br, "codex", CODEX_SVG, 256.0, 260.0, false, r, WHITE)
+    } else if matches!(provider.as_str(), "claudeagent" | "claude-agent" | "claude" | "claude-code" | "anthropic") {
+        draw_svg_logo(dc, br, "claude", CLAUDE_SVG, 256.0, 257.0, false, r, hexcor(0xd97757, 1.0))
+    } else if matches!(provider.as_str(), "opencode" | "open-code") {
+        let a = draw_svg_logo(dc, br, "opencode_inner", OPENCODE_INNER_SVG, 32.0, 40.0, false, r, hexcor(0x4b4646, 1.0));
+        let b = draw_svg_logo(dc, br, "opencode_frame", OPENCODE_FRAME_SVG, 32.0, 40.0, false, r, hexcor(0xf1ecec, 1.0));
+        a && b
+    } else if provider == "cursor" {
+        draw_svg_logo(dc, br, "cursor", CURSOR_SVG, 466.73, 532.09, false, r, hexcor(0xedecec, 1.0))
+    } else if matches!(provider.as_str(), "grok" | "xai" | "x-ai") {
+        draw_svg_logo(dc, br, "grok", GROK_SVG, 24.0, 24.0, false, r, hexcor(0xf5f5f5, 1.0))
+    } else { false };
+    if !drawn {
+        sym(dc, br, "sparkles", r, col(1.0, 1.0, 1.0, 0.90));
     }
-    if p.contains("codex") || p.contains("openai") || m.starts_with("gpt") {
-        if draw_svg_logo(dc, br, "codex", CODEX_SVG, 256.0, 260.0, false, r, WHITE) {
-            return;
-        }
-    }
-    if p.contains("claude") || p.contains("anthropic") || m.contains("claude") {
-        if draw_svg_logo(dc, br, "claude", CLAUDE_SVG, 256.0, 257.0, false, r, hexcor(0xd97757, 1.0)) {
-            return;
-        }
-    }
-    if p.contains("opencode") {
-        let ok1 = draw_svg_logo(dc, br, "opencode_inner", OPENCODE_INNER_SVG, 32.0, 40.0, false, r, hexcor(0x4b4646, 1.0));
-        let ok2 = draw_svg_logo(dc, br, "opencode_frame", OPENCODE_FRAME_SVG, 32.0, 40.0, false, r, hexcor(0xf1ecec, 1.0));
-        if ok1 && ok2 {
-            return;
-        }
-    }
-    if p.contains("cursor") {
-        if draw_svg_logo(dc, br, "cursor", CURSOR_SVG, 466.73, 532.09, false, r, hexcor(0xedecec, 1.0)) {
-            return;
-        }
-    }
-    if p.contains("grok") || p.contains("xai") {
-        if draw_svg_logo(dc, br, "grok", GROK_SVG, 24.0, 24.0, false, r, hexcor(0xf5f5f5, 1.0)) {
-            return;
-        }
-    }
-    sym(dc, br, "sparkles", r, col(1.0, 1.0, 1.0, 0.90));
+}
+fn provider_label(provider: &str) -> &'static str {
+    let provider = provider.trim().to_ascii_lowercase().replace('_', "-");
+    if provider == "antigravity" || provider.starts_with("antigravity-") { "Antigravity" }
+    else if provider == "codex" || provider.starts_with("codex-") || matches!(provider.as_str(), "openai" | "openai-codex") { "Codex" }
+    else if matches!(provider.as_str(), "claudeagent" | "claude-agent" | "claude" | "claude-code" | "anthropic") { "Claude" }
+    else if matches!(provider.as_str(), "opencode" | "open-code") { "OpenCode" }
+    else if provider == "cursor" { "Cursor" }
+    else if matches!(provider.as_str(), "grok" | "xai" | "x-ai") { "Grok" }
+    else { "" }
 }
 
 unsafe fn draw_t3_prompt(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
@@ -4781,11 +4785,10 @@ unsafe fn draw_t3_prompt(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: 
     let (l, r) = (b.left + 14.0, b.right - 14.0);
     let cy_top = b.top + top_bar / 2.0;
 
-    let th = st.t3.threads.iter().find(|t| t.thread_id == p.thread_id);
-    let (prov, modl, elapsed) = th
-        .map(|t| (t.provider.as_str(), t.model.as_str(), t.elapsed.as_str()))
-        .unwrap_or(("", "", ""));
-    draw_provider_logo(dc, br, around(l + 6.0, cy_top, 12.0, 12.0), prov, modl);
+    let prompt_root_id = if p.root_thread_id.is_empty() { &p.thread_id } else { &p.root_thread_id };
+    let th = st.t3.threads.iter().find(|t| t.thread_id == *prompt_root_id);
+    let (prov, elapsed) = th.map(|t| (t.provider.as_str(), t.elapsed.as_str())).unwrap_or(("", ""));
+    draw_provider_logo(dc, br, around(l + 6.0, cy_top, 12.0, 12.0), prov);
     let top_lbl = if st.t3_sending.as_deref() == Some(p.request_id.as_str()) {
         tr_pick("Enviando…", "Sending…")
     } else if st.t3_reply_error.as_deref() == Some(p.request_id.as_str()) {
@@ -4901,25 +4904,25 @@ unsafe fn draw_t3_idle_strip(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let c = if amber { ORANGE } else { col(0.22, 0.78, 0.98, 1.0) };
     let pulse = t3_pulse();
 
-    let sel = st.t3_sel.min(st.t3.threads.len().saturating_sub(1));
-    let (prov, modl, elapsed) = st.t3.threads.get(sel)
-        .map(|t| (t.provider.as_str(), t.model.as_str(), t.elapsed.as_str()))
-        .unwrap_or(("", "", ""));
+    let active_root = st.t3.threads.iter().find(|t| t.thread_id == st.t3.active_root_thread_id);
+    let (prov, elapsed) = active_root.map(|t| (t.provider.as_str(), t.elapsed.as_str())).unwrap_or(("", ""));
 
     let ix = left_x + 2.0;
-    draw_provider_logo(dc, br, around(ix + 6.0, cy, 12.0, 12.0), prov, modl);
-    let dot = pt(ix + 11.0, cy + 4.0);
+    draw_provider_logo(dc, br, around(ix + 6.0, cy, 12.0, 12.0), prov);
+    let dot = pt(ix + 18.0, cy + 4.0);
     br.SetColor(&tinta(&col(c.r, c.g, c.b, 0.35 * pulse)));
     dc.FillEllipse(&ell(dot, 3.6, 3.6), br);
     br.SetColor(&tinta(&c));
     dc.FillEllipse(&ell(dot, 2.2, 2.2), br);
 
-    let lbl = if amber {
+    let state = if amber {
         tr_pick("Aprovação", "Approval")
     } else {
         tr_pick("Working", "Working")
     };
-    text(dc, br, &lbl, &fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(ix + 17.0, cy - 8.0, right_x - 48.0, cy + 8.0), col(1.0, 1.0, 1.0, 0.92));
+    let agent = provider_label(prov);
+    let lbl = if agent.is_empty() { state.to_string() } else { format!("{agent} · {state}") };
+    text(dc, br, &lbl, &fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(ix + 26.0, cy - 8.0, right_x - 48.0, cy + 8.0), col(1.0, 1.0, 1.0, 0.92));
 
     if !elapsed.is_empty() {
         let mono = ui::format_face("Consolas", 11.0, DWRITE_FONT_WEIGHT_MEDIUM);
@@ -5133,7 +5136,7 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
     text(dc, br, &th.title, &fonte_painel(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y + 13.0, pill.left - 8.0, y + 34.0), WHITE);
     y += 38.0;
 
-    draw_provider_logo(dc, br, around(l + 6.0, y + 7.5, 11.0, 11.0), &th.provider, &th.model);
+    draw_provider_logo(dc, br, around(l + 6.0, y + 7.5, 11.0, 11.0), &th.provider);
     let mut row1 = Vec::new();
     if !th.model.is_empty() {
         row1.push(th.model.clone());
