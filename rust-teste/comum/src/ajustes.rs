@@ -17,6 +17,7 @@ use crate::windows::Win32::Foundation::{CloseHandle, HANDLE};
 use crate::windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 const BOM: char = '\u{feff}';
+/// A gravação falha se não conseguir obter a trava; nunca continua sem serialização.
 const TEMPO_TRAVA_MS: u32 = 5000;
 static CONTADOR_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -33,6 +34,7 @@ impl Drop for TravaAjustes {
 
 /// A trava abandonada também é adquirida: como a gravação troca um arquivo completo de uma vez,
 /// ler de novo depois de obter a trava recupera o estado anterior ou o estado novo, sem aceitar um parcial.
+/// Falha em vez de gravar sem a trava quando a espera se esgota.
 fn travar_ajustes() -> io::Result<TravaAjustes> {
     let nome: Vec<u16> = "Local\\WacOS_Ajustes_Lock\0".encode_utf16().collect();
     let h = unsafe { CreateMutexW(None, false, PCWSTR(nome.as_ptr())) }
@@ -96,13 +98,16 @@ pub fn serializar(m: &BTreeMap<String, String>) -> String {
     s
 }
 
-/// Gravação atômica (porte do ajarq::Gravar / GravarTexto), protegida contra gravações simultâneas.
-
-pub fn gravar(caminho: &Path, m: &BTreeMap<String, String>) -> io::Result<()> {
+/// Executa `f` sob a trava entre processos dos arquivos de ajustes/configuração.
+pub fn com_trava<T, F: FnOnce() -> T>(f: F) -> io::Result<T> {
     let _trava = travar_ajustes()?;
+    Ok(f())
+}
+
+/// Gravação atômica genérica sem trava entre processos: arquivo temporário único + sync + troca com novas tentativas.
+pub fn gravar_texto_atomico_sem_trava(caminho: &Path, dados: &[u8]) -> io::Result<()> {
     let nome = caminho.file_name().unwrap_or_else(|| OsStr::new("ajustes.txt"));
     let pasta = caminho.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let dados = serializar(m);
     let (tmp, mut arquivo) = loop {
         let mut nome_tmp = nome.to_os_string();
         let seq = CONTADOR_TEMP.fetch_add(1, Ordering::Relaxed);
@@ -114,7 +119,7 @@ pub fn gravar(caminho: &Path, m: &BTreeMap<String, String>) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    if let Err(e) = arquivo.write_all(dados.as_bytes()).and_then(|_| arquivo.sync_all()) {
+    if let Err(e) = arquivo.write_all(dados).and_then(|_| arquivo.sync_all()) {
         drop(arquivo);
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -134,6 +139,19 @@ pub fn gravar(caminho: &Path, m: &BTreeMap<String, String>) -> io::Result<()> {
     Err(ultimo.unwrap())
 }
 
+/// Gravação atômica sob `WacOS_Ajustes_Lock` (para `ajustes.txt` e `Abrir Com`).
+pub fn gravar_texto_atomico(caminho: &Path, dados: &[u8]) -> io::Result<()> {
+    let _trava = travar_ajustes()?;
+    gravar_texto_atomico_sem_trava(caminho, dados)
+}
+
+/// Gravação atômica (porte do ajarq::Gravar / GravarTexto), protegida contra gravações simultâneas.
+
+pub fn gravar(caminho: &Path, m: &BTreeMap<String, String>) -> io::Result<()> {
+    let dados = serializar(m);
+    gravar_texto_atomico(caminho, dados.as_bytes())
+}
+
 /// Lê, altera e grava sob uma única trava entre processos.
 pub fn atualizar<F: FnOnce(&mut BTreeMap<String, String>)>(caminho: &Path, f: F) -> io::Result<()> {
     let _trava = travar_ajustes()?;
@@ -144,6 +162,18 @@ pub fn atualizar<F: FnOnce(&mut BTreeMap<String, String>)>(caminho: &Path, f: F)
     };
     f(&mut m);
     // O mutex do Windows é recursivo: gravar mantém o mesmo contrato para quem o chama diretamente.
+    gravar(caminho, &m)
+}
+
+/// Como `atualizar`, mas usa `fallback` se a leitura do disco falhar (ex.: arquivo em uso momentâneo).
+pub fn atualizar_ou<F: FnOnce(&mut BTreeMap<String, String>), G: FnOnce() -> BTreeMap<String, String>>(
+    caminho: &Path,
+    fallback: G,
+    f: F,
+) -> io::Result<()> {
+    let _trava = travar_ajustes()?;
+    let mut m = ler(caminho).unwrap_or_else(|_| fallback());
+    f(&mut m);
     gravar(caminho, &m)
 }
 
@@ -218,6 +248,46 @@ mod testes {
             assert_eq!(m[&format!("chave_{i}")], i.to_string());
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+pub const BARRA_BATERIA_ESTILO: &str = "barra_bateria_estilo";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EstiloBateria {
+    Interno,
+    Separado,
+    Icone,
+}
+
+impl EstiloBateria {
+    pub const OPCOES: [Self; 3] = [Self::Interno, Self::Separado, Self::Icone];
+
+    /// sem escolha guardada fica o visual de antes: a porcentagem dentro no Golden Gate, só o ícone nos outros temas
+    pub fn ler(valor: &str, golden: bool) -> Self {
+        match valor {
+            "interno" => Self::Interno,
+            "separado" => Self::Separado,
+            "icone" => Self::Icone,
+            _ if golden => Self::Interno,
+            _ => Self::Icone,
+        }
+    }
+
+    pub fn valor(self) -> &'static str {
+        match self {
+            Self::Interno => "interno",
+            Self::Separado => "separado",
+            Self::Icone => "icone",
+        }
+    }
+
+    pub fn indice(self) -> i32 {
+        match self {
+            Self::Interno => 0,
+            Self::Separado => 1,
+            Self::Icone => 2,
+        }
     }
 }
 

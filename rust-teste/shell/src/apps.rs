@@ -59,9 +59,9 @@ pub struct App {
     pub icon: Vec<u8>,
     /// ícone do pacote do Mac (já tem a margem: desenha no tamanho cheio)
     pub mac: bool,
-    pub launched_at: u32,
+    pub launched_at: f64,
     pub aberto_em: u32,
-    pub attention_at: u32,
+    pub attention_at: f64,
     pub last_active: u32,
 }
 unsafe impl Send for App {}
@@ -208,8 +208,8 @@ fn aumid_of_window(h: HWND) -> String {
     // vale por 3 s: o LibreOffice usa a mesma janela da Central Inicial para o Writer, o Calc ou o Impress e troca
     // o AUMID dela; guardado para sempre, o Impress ficava no ícone do Writer (#421)
     let agora = unsafe { GetTickCount64() };
-    if !d.aumid.is_empty() && agora - d.aumid_em < 3000 {
-        return d.aumid;
+    if d.aumid_em != 0 && agora.saturating_sub(d.aumid_em) < 3000 {
+        return if !d.aumid.is_empty() { d.aumid } else { d.aumid_proc };
     }
     let mut out = String::new();
     unsafe {
@@ -217,7 +217,6 @@ fn aumid_of_window(h: HWND) -> String {
             out = prop_text(&ps, &PKEY_AppUserModel_ID);
         }
         if !out.is_empty() {
-            // o da janela pode chegar ou mudar logo depois de ela abrir: só fica guardado depois de 10 s
             if agora - d.desde > 10000 {
                 guarda(h, &d, |g| {
                     g.aumid = out.clone();
@@ -226,8 +225,13 @@ fn aumid_of_window(h: HWND) -> String {
             }
             return out;
         }
-        // app da Loja cuja janela não traz o AUMID (WhatsApp, WinUI/WebView2): o do processo
         if d.tem_aumid_proc {
+            if agora - d.desde > 10000 {
+                guarda(h, &d, |g| {
+                    g.aumid.clear();
+                    g.aumid_em = agora;
+                });
+            }
             return d.aumid_proc;
         }
         if let Ok(hp) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, d.pid) {
@@ -240,6 +244,10 @@ fn aumid_of_window(h: HWND) -> String {
             guarda(h, &d, |g| {
                 g.aumid_proc = out.clone();
                 g.tem_aumid_proc = true;
+                if agora - d.desde > 10000 {
+                    g.aumid.clear();
+                    g.aumid_em = agora;
+                }
             });
         }
     }
@@ -468,7 +476,9 @@ pub fn id_of_window(h: HWND) -> String {
         return fe;
     }
     let cls = shell::class_name(h);
-    if (cls == "CabinetWClass" || cls == "ArquivosJanela") && !fe.is_empty() {
+    // "Só o Dock e a barra de menus": o Explorador continua sendo o gerenciador de arquivos e aparece como ele mesmo; só as
+    // janelas do próprio Finder contam para o ícone do Finder
+    if (cls == "ArquivosJanela" || (cls == "CabinetWClass" && !shell::so_dock())) && !fe.is_empty() {
         return fe; // janela do Explorador conta como do Finder
     }
     let a = aumid_of_window(h);
@@ -755,9 +765,9 @@ pub fn refresh() -> bool {
         exe_of.insert(id, exe);
     }
     let before = assinatura();
-    let (mut chrome_mudou, mut salvar_perfis) = (false, false);
-    // PR #355: o ícone do perfil do Chrome (a janela traz o "Google Profile.ico")
-    let chrome_icone = |a: &mut App, chrome_mudou: &mut bool, salvar: &mut bool| {
+    let mut dirty_icons: Vec<String> = Vec::new();
+    let mut salvar_perfis = false;
+    let chrome_icone = |a: &mut App, dirty: &mut Vec<String>, salvar: &mut bool| {
         if a.wins.is_empty() || !a.chrome_icon.is_empty() || !chrome_browser(&a.id, &a.exe) {
             return;
         }
@@ -766,34 +776,36 @@ pub fn refresh() -> bool {
             a.chrome_icon = icon;
             a.icon.clear();
             a.mac = false;
-            *chrome_mudou = true;
+            if !dirty.contains(&a.id) {
+                dirty.push(a.id.clone());
+            }
             *salvar |= a.pinned;
         }
     };
     for a in list().iter_mut() {
-        // PR #498 (shawn89890916): o app reabriu, ou mostrou a janela principal depois de uma auxiliar: a janela nova
-        // pode anunciar outro ícone mesmo com o mesmo id e o mesmo número de janelas: o ícone automático é relido
         if !a.icon.is_empty() && !a.mac {
             if let Some(novas) = found.get(&a.id) {
                 if novas.iter().any(|w| !a.wins.iter().any(|v| v.hwnd == w.hwnd)) {
                     a.icon.clear();
-                    chrome_mudou = true;
+                    if !dirty_icons.contains(&a.id) {
+                        dirty_icons.push(a.id.clone());
+                    }
                 }
             }
         }
         a.wins = found.get(&a.id).cloned().unwrap_or_default();
         if !a.wins.is_empty() {
-            a.launched_at = 0;
+            a.launched_at = 0.0;
             a.recent = false;
         }
-        chrome_icone(a, &mut chrome_mudou, &mut salvar_perfis);
+        chrome_icone(a, &mut dirty_icons, &mut salvar_perfis);
     }
     for id in &order {
         if list().iter().any(|a| &a.id == id) {
             continue;
         }
         let mut x = App { id: id.clone(), exe: exe_of.get(id).cloned().unwrap_or_default(), wins: found[id].clone(), ..Default::default() };
-        chrome_icone(&mut x, &mut chrome_mudou, &mut salvar_perfis);
+        chrome_icone(&mut x, &mut dirty_icons, &mut salvar_perfis);
         let pacote = id.starts_with("aumid:");
         x.launch = if pacote { format!("shell:AppsFolder\\{}", aumid_of_window(x.wins[0].hwnd)) } else { exe_of_window(x.wins[0].hwnd) };
         let mut arq = our_name(if pacote { &x.exe } else { &x.launch });
@@ -844,17 +856,17 @@ pub fn refresh() -> bool {
             });
         }
         log!("dock: aberto {} ({})", x.name, x.id);
+        let new_id = x.id.clone();
         list().push(x);
-        chrome_mudou = true; // PR #498: um id que saiu do Dock ainda pode ter um bitmap em cache
+        if !dirty_icons.contains(&new_id) {
+            dirty_icons.push(new_id);
+        }
     }
-    // sem seção de recentes: o app que não está fixo sai do Dock assim que fecha (só fica enquanto abre)
     recent().clear();
-    let now = unsafe { GetTickCount() };
-    list().retain(|a| a.pinned || !a.wins.is_empty() || (a.launched_at != 0 && now.wrapping_sub(a.launched_at) <= 20000));
-    // ordem: fixos (na ordem do usuário), depois abertos
+    let now_anim = crate::anim::now();
+    list().retain(|a| a.pinned || !a.wins.is_empty() || (a.launched_at > 0.0 && now_anim - a.launched_at <= 20000.0));
     let (p, o): (Vec<App>, Vec<App>) = std::mem::take(list()).into_iter().partition(|a| a.pinned);
     *list() = p.into_iter().chain(o).collect();
-    // issue #368: entrou ou saiu um perfil do Chrome (um só <-> dois ou mais): os ícones do Chrome trocam de estilo
     static PERFIS_ANTES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
     let perfis = chrome_perfis() as i32;
     let antes = PERFIS_ANTES.swap(perfis, Ordering::Relaxed);
@@ -862,15 +874,17 @@ pub fn refresh() -> bool {
         for a in list().iter_mut().filter(|a| chrome_browser(&a.id, &a.exe)) {
             a.icon.clear();
             a.mac = false;
+            if !dirty_icons.contains(&a.id) {
+                dirty_icons.push(a.id.clone());
+            }
         }
-        chrome_mudou = true;
     }
     if salvar_perfis {
         save();
     }
-    let changed = chrome_mudou || before != assinatura();
+    let changed = !dirty_icons.is_empty() || before != assinatura();
     if changed {
-        crate::dock::apps_changed(chrome_mudou);
+        crate::dock::apps_changed(&dirty_icons);
     }
     changed
 }
@@ -1021,6 +1035,15 @@ pub fn set_uses_app_icon(name: &str, exe: &str, on: bool) {
     log!("ícone: {name} usa o ícone {}", if on { "do próprio app" } else { "do tema" });
     avisar_icone_mudou();
 }
+pub fn is_custom_icon_path(path: &str) -> bool {
+    let dir = custom_icon_dir();
+    !dir.is_empty() && path.len() >= dir.len() && path.as_bytes()[..dir.len()].eq_ignore_ascii_case(dir.as_bytes())
+}
+pub fn load_custom_icon(path: &str) -> Option<ui::Img> {
+    let mut img = ui::load_png(path)?;
+    ui::normalize_mac_icon(&mut img);
+    Some(img)
+}
 /// PNG (BGRA pré-multiplicado na memória; o arquivo vai com alfa normal)
 pub fn save_png(path: &str, w_: u32, h: u32, pbgra: &[u8]) -> bool {
     let mut px = pbgra.to_vec();
@@ -1064,7 +1087,7 @@ pub fn save_png(path: &str, w_: u32, h: u32, pbgra: &[u8]) -> bool {
     ok
 }
 /// lê a imagem escolhida, deixa quadrada (centrada), no máximo 512 px, e grava nos nomes do app
-fn save_custom_icon(name: &str, exe: &str, src: &str) -> bool {
+pub(crate) fn save_custom_icon(name: &str, exe: &str, src: &str) -> bool {
     let ext = src.to_lowercase();
     let icon = [".ico", ".exe", ".dll", ".lnk"].iter().any(|e| ext.ends_with(e));
     let icns = ext.ends_with(".icns"); // ícone do macOS: a maior imagem de dentro (icns.rs)
@@ -1079,18 +1102,8 @@ fn save_custom_icon(name: &str, exe: &str, src: &str) -> bool {
     if icon {
         ui::trim_to_square(&mut img);
     }
-    if img.w != img.h {
-        let s_ = img.w.max(img.h);
-        let mut sq = vec![0u8; (s_ * s_ * 4) as usize];
-        let (ox, oy) = ((s_ - img.w) / 2, (s_ - img.h) / 2);
-        for y in 0..img.h {
-            let d = (((y + oy) * s_ + ox) * 4) as usize;
-            let o = (y * img.w * 4) as usize;
-            sq[d..d + (img.w * 4) as usize].copy_from_slice(&img.px[o..o + (img.w * 4) as usize]);
-        }
-        img = ui::Img { w: s_, h: s_, px: sq };
-    }
     ui::downscale(&mut img, 512);
+    ui::normalize_mac_icon(&mut img);
     let dir = custom_icon_dir();
     if dir.is_empty() {
         return false;
@@ -1160,13 +1173,19 @@ pub fn pick_file(name: &str, tipos: &str) -> Option<String> {
         out
     }
 }
-/// Dock/Launchpad > Alterar Ícone…: o Finder em modo escolher (ou a janela de Abrir do Windows), numa thread
+/// Dock/Launchpad > Alterar Ícone…: abre o seletor nativo (local primeiro; catálogo online opcional).
 pub fn choose_icon(name: &str, exe: &str) {
     if shell::foto() {
         return;
     }
+    if crate::iconpicker::show(name, exe) {
+        return;
+    }
     let (name, exe) = (name.to_string(), exe.to_string());
-    std::thread::spawn(move || unsafe {
+    std::thread::spawn(move || pick_local_icon(name, exe));
+}
+pub(crate) fn pick_local_icon(name: String, exe: String) {
+    unsafe {
         let finder = format!("{}\\{}", shell::dir(), nomes::EXE_FINDER);
         if std::path::Path::new(&finder).exists() {
             let res = std::env::temp_dir().join(format!("ico{}.tmp", GetTickCount()));
@@ -1219,7 +1238,7 @@ pub fn choose_icon(name: &str, exe: &str) {
             }
         }
         CoUninitialize();
-    });
+    }
 }
 pub fn restore_icon(name: &str, exe: &str) {
     let dir = custom_icon_dir();
@@ -1359,7 +1378,10 @@ pub fn ensure_icon(a: &mut App, px: i32) {
     }
     let png = pack_icon_for(a);
     if !png.is_empty() {
-        if let Some(i) = ui::load_png(&png) {
+        if let Some(mut i) = ui::load_png(&png) {
+            if is_custom_icon_path(&png) {
+                ui::normalize_mac_icon(&mut i);
+            }
             (a.iw, a.ih, a.icon, a.mac) = (i.w, i.h, i.px, true);
             return;
         }
@@ -1845,9 +1867,8 @@ pub fn launch(a: &mut App, args: &str) {
         return;
     }
     espera_abrir();
-    let now = unsafe { GetTickCount() };
-    a.launched_at = now;
-    a.aberto_em = now;
+    a.launched_at = crate::anim::now();
+    a.aberto_em = unsafe { GetTickCount() };
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
@@ -1971,6 +1992,8 @@ pub fn activate(a: &mut App) {
         launch(a, "");
         return;
     }
+    // jogo em tela cheia no mesmo monitor (Fortnite, 07/12/2026): sai da frente antes (seletor, Dock, Launchpad)
+    crate::jogo::minimizar_para(a.wins[0].hwnd);
     unsafe {
         let back: Vec<HWND> = a.wins.iter().filter(|w_| is_hidden(w_.hwnd)).map(|w_| w_.hwnd).collect();
         if !back.is_empty() {
@@ -2135,7 +2158,7 @@ pub fn pin_path(path: &str, at: i32) -> bool {
     if let Some(a) = list().iter().find(|a| !a.finder && (a.id == id || (!t.is_empty() && !chrome_exe(&t) && lower(&a.exe) == t))) {
         if !a.pinned {
             let i = a.id.clone();
-            set_pinned(&i, true);
+            fixa_em(&i, at);
         }
         return true;
     }
@@ -2152,11 +2175,22 @@ pub fn pin_path(path: &str, at: i32) -> bool {
     save();
     true
 }
+/// app aberto (ou recente) que passa a ficar fixo: vai para o fim dos fixos e, com `at` (índice em list(), -1 = no
+/// fim), para antes do app desse índice. Quem já estava fixo não sai do lugar.
+fn fixa_em(id: &str, at: i32) {
+    set_pinned(id, true);
+    if let Some(idx) = list().iter().position(|a| a.id == id) {
+        if at >= 1 && (at as usize) < idx {
+            move_app(idx, at as usize);
+        }
+    }
+}
 /// issue #556: um app do Launchpad (item de shell:AppsFolder) fica fixo no Dock sem precisar abrir. Programa com .exe
-/// vai pelo pin_path; app da Loja/AUMID entra pelo id "aumid:" (o mesmo de um atalho com AUMID solto no Dock)
-pub fn pin_apps_folder(parsing: &str, name: &str) -> bool {
+/// vai pelo pin_path; app da Loja/AUMID entra pelo id "aumid:" (o mesmo de um atalho com AUMID solto no Dock). `at`:
+/// antes do app desse índice em list() (arrastado do Launchpad para o Dock); -1 = no fim dos fixos
+pub fn pin_apps_folder(parsing: &str, name: &str, at: i32) -> bool {
     if parsing.to_lowercase().ends_with(".exe") && std::path::Path::new(parsing).exists() {
-        return pin_path(parsing, -1);
+        return pin_path(parsing, at);
     }
     if parsing.is_empty() {
         return false;
@@ -2165,13 +2199,14 @@ pub fn pin_apps_folder(parsing: &str, name: &str) -> bool {
     if let Some(a) = list().iter().find(|a| !a.finder && a.id == id) {
         if !a.pinned {
             let i = a.id.clone();
-            set_pinned(&i, true);
+            fixa_em(&i, at);
         }
         return true;
     }
     let x = App { id, launch: format!("shell:AppsFolder\\{parsing}"), name: name.to_string(), pinned: true, ..Default::default() };
     let pinned_end = list().iter().rposition(|a| a.finder || a.pinned).map(|i| i + 1).unwrap_or(0);
-    list().insert(pinned_end, x);
+    let pos = if at < 1 || at as usize > pinned_end { pinned_end } else { at as usize };
+    list().insert(pos, x);
     save();
     true
 }
