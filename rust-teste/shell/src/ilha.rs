@@ -2103,10 +2103,10 @@ fn want() -> Mode {
     }
     if !st.on || st.full {
         Mode::Hidden
-    } else if st.flow.live.state != flow::LiveState::Idle && !st.open_on {
-        Mode::FlowLive
     } else if !st.open_on && t3_active_prompt().is_some() {
         Mode::T3Prompt
+    } else if st.flow.live.state != flow::LiveState::Idle && !st.open_on {
+        Mode::FlowLive
     } else if st.peek_on {
         Mode::Peek
     } else if st.hud_on && !(notch() && st.open_on && matches!(st.hud, Hud::Vol | Hud::Bri)) {
