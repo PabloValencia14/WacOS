@@ -1727,22 +1727,28 @@ fn window_over_dock() -> bool {
         c.hit
     }
 }
-/// esconder agora? sempre (ocultação comum) ou só com janela por cima (inteligente); o mouse na borda mostra
+/// Hide automatically or only when covered; the edge pixel reveals the Dock,
+/// and the Dock stays visible while the pointer is over its input region.
 fn want_hidden() -> bool {
     let mut c = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut c);
     }
     let mon = monitor();
-    let k = sc();
     let along = if vert() { c.y >= mon.top && c.y < mon.bottom } else { c.x >= mon.left && c.x < mon.right };
     let dist = match pos() {
         1 => c.x - mon.left,
         2 => mon.right - 1 - c.x,
         _ => mon.bottom - 1 - c.y,
     };
-    let bg = d().bg;
-    let near_edge = along && dist >= 0 && (dist <= 1 || (d().reveal > 0.5 && dist < ((bg.bottom - bg.top + 30.0) * k) as i32));
+    let dock = d().icons;
+    let over_dock = if dock.0.is_null() {
+        false
+    } else {
+        let hit = unsafe { WindowFromPoint(c) };
+        hit == dock || unsafe { GetAncestor(hit, GA_ROOT) } == dock
+    };
+    let near_edge = (along && dist == 0) || over_dock;
     let now = unsafe { GetTickCount() };
     if d().smart && now.wrapping_sub(d().cover_at) >= 100 {
         d().cover_at = now;
@@ -2360,10 +2366,18 @@ fn paint_v() {
     if let Some(p) = barra_rect() {
         // a barrinha também é desenhada (e recebe o mouse, que já mostra o Dock)
         let pw_ = rect_to_win(p);
-        want.left = want.left.min((pw_.left * k).floor() as i32 - 1);
-        want.top = want.top.min((pw_.top * k).floor() as i32 - 1);
-        want.right = want.right.max((pw_.right * k).ceil() as i32 + 1);
-        want.bottom = want.bottom.max((pw_.bottom * k).ceil() as i32 + 1);
+        want.left = want.left.min((pw_.left * k).floor() as i32);
+        want.top = want.top.min((pw_.top * k).floor() as i32);
+        want.right = want.right.max((pw_.right * k).ceil() as i32);
+        want.bottom = want.bottom.max((pw_.bottom * k).ceil() as i32);
+    }
+    if st.autohide && st.reveal <= 0.01 && !active {
+        // While fully hidden, only the final physical pixel at the configured edge receives input.
+        match pos() {
+            1 => { want.left = 0; want.right = 1; }
+            2 => { want.left = w - 1; want.right = w; }
+            _ => { want.top = h - 1; want.bottom = h; }
+        }
     }
     want.left = want.left.max(0);
     want.right = want.right.min(w);
@@ -2414,16 +2428,16 @@ fn paint_v() {
     paint_back();
     update_thumbs(st.bg.top + pad_top() + st.tile);
 }
-/// a barrinha da borda com o Dock oculto (ocultar automático ou inteligente): 1/3 da tela, centrada, a 4 pt da borda,
-/// cinza clara translúcida; some enquanto o Dock aparece. Em coordenadas do Dock (de lado, vira vertical sozinha)
+/// The hidden Dock's translucent edge indicator occupies one physical pixel.
+/// Dock coordinates rotate automatically for vertical positions.
 fn barra_rect() -> Option<RectF> {
     let st = d();
     if !st.autohide || !st.barra_oculto || st.desligado || st.reveal > 0.98 {
         return None;
     }
     let (ax, h) = (axis_len(), win_h());
-    let (bw, bh) = ((ax / 3.0).max(80.0), 5.0);
-    Some(rf((ax - bw) / 2.0, h - 4.0 - bh, (ax + bw) / 2.0, h - 4.0))
+    let (bw, edge_px) = ((ax / 3.0).max(80.0), 1.0 / sc());
+    Some(rf((ax - bw) / 2.0, h - edge_px, (ax + bw) / 2.0, h))
 }
 #[allow(unused_assignments)]
 unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
