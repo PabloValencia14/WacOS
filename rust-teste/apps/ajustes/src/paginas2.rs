@@ -427,6 +427,20 @@ fn with_icon(mut r: Row, icon: u16, color: u32) -> Row {
     r.icon_color = color;
     r
 }
+pub(crate) fn estilo_bateria() -> Row {
+    use comum::ajustes::{EstiloBateria, BARRA_BATERIA_ESTILO};
+
+    popup(
+        "Estilo da bateria na barra de menus",
+        &["Ícone com porcentagem dentro", "Ícone com porcentagem ao lado", "Só o ícone"],
+        || EstiloBateria::ler(&setting(BARRA_BATERIA_ESTILO, ""), crate::golden()).indice(),
+        |i| {
+            if let Some(estilo) = EstiloBateria::OPCOES.get(i as usize) {
+                set_setting(BARRA_BATERIA_ESTILO, estilo.valor());
+            }
+        },
+    )
+}
 pub fn central_controle() -> Page {
     let mut p = Page::default();
     // som e Bluetooth: fora da barra por padrão, como no Mac; a Siri no canto da barra
@@ -459,6 +473,10 @@ fn barra_menus() -> Page {
         p.groups.push(g(barra, "Barra de Menus", ""));
         return p;
     }
+    p.groups.push(g(vec![
+        show_hide("Bateria", "barra_bateria", "1", 0xE83F, C_GREEN),
+        estilo_bateria(),
+    ], "Bateria", ""));
     let clock = with_icon(popup("Relógio", &["Dia, data e hora", "Só a hora"], || (setting("relogio_curto", "0") == "1") as i32, |i| set_setting("relogio_curto", if i == 1 { "1" } else { "0" })), 0xE787, C_GRAY);
     // issue #43: 24 horas ou 12 horas (AM/PM); Automático segue o formato de hora do Windows
     let formato = with_icon(popup("Formato da hora", &["Automático", "24 horas", "12 horas (AM/PM)"], || match setting("relogio_formato", "auto").as_str() {
@@ -555,6 +573,24 @@ fn barra_menus() -> Page {
     p.groups.push(g(vec![uso("CPU", "barra_cpu", 0xE950), uso("GPU", "barra_gpu", 0xE7F4), uso("Memória", "barra_memoria", 0xE964), uso("Disco", "barra_disco", 0xEDA2)], "Uso do Sistema", "Mostra o uso em porcentagem na barra de menus, atualizado a cada segundo. O disco é o espaço ocupado no disco do Windows. Clique para abrir o Monitor de Atividade."));
     // o tempo na barra de menus (pedido do Discord; desligado por padrão), com os dados do widget Tempo
     p.groups.push(g(vec![with_icon(toggle("Tempo", is1("barra_clima", "0"), flag_set("barra_clima"), ""), 0xE753, C_BLUE), with_icon(toggle("Ícones coloridos no painel", not0("clima_painel_cor", "1"), flag_set("clima_painel_cor"), ""), 0xE790, C_GRAY)], "Tempo na Barra de Menus", "Mostra o tempo e a temperatura de agora na barra de menus, no local do app Tempo. Clique para abrir o Tempo."));
+    // uso do Claude Code e do Codex, lido dos logs deles no PC; desligado por padrão. As outras opções só valem com ele
+    let ia_on = setting("barra_ia", "0") == "1";
+    let ia_estilo = with_icon(popup("Rótulo na barra de menus", &["Texto e porcentagem", "Só as porcentagens", "Só o ícone"], || match setting("barra_ia_estilo", "nomes").as_str() {
+        "porcentagens" => 1,
+        "icone" => 2,
+        _ => 0,
+    }, |i| set_setting("barra_ia_estilo", match i {
+        1 => "porcentagens",
+        2 => "icone",
+        _ => "nomes",
+    })), 0xE8C1, C_GRAY);
+    let ia_5h = with_icon(toggle("Mostrar a cota de 5 horas", not0("barra_ia_5h", "1"), flag_set("barra_ia_5h"), ""), 0xE916, C_GRAY);
+    let ia_semana = with_icon(toggle("Mostrar a cota semanal", not0("barra_ia_semana", "1"), flag_set("barra_ia_semana"), ""), 0xE787, C_GRAY);
+    let mut ia_rows = vec![with_icon(toggle("Uso de IA", is1("barra_ia", "0"), flag_set_rb("barra_ia"), ""), 0xE945, C_PURPLE), ia_estilo, ia_5h, ia_semana];
+    for r in ia_rows.iter_mut().skip(1) {
+        r.enabled = ia_on;
+    }
+    p.groups.push(g(ia_rows, "Uso de IA na Barra de Menus", "Mostra quanto o Claude Code e o Codex estão gastando: tokens por segundo, as últimas 24 horas, as sessões e os limites. Lido só dos arquivos deles neste PC; nada é enviado pela rede. O Codex informa os próprios limites; o Claude Code não, então o Claude aparece só com os tokens."));
     p
 }
 
