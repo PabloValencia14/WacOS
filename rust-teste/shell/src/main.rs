@@ -76,6 +76,7 @@ mod cantos;
 mod cantos_tela; // cantos arredondados na tela (Discord), cantos_tela
 mod central;
 mod realme_battery;
+mod perifericos;
 mod composicao;
 mod leve;
 mod ia_uso; // o uso do Claude Code e do Codex na barra de menus (barra_ia=1)

@@ -108,6 +108,7 @@ const TM_PALAVRA: usize = 146;
 const WM_IL_FLOW: u32 = WM_APP + 80;
 const WM_IL_T3: u32 = WM_APP + 79;
 const WM_IL_T3_REPLY: u32 = WM_APP + 82;
+const WM_IL_PERIPH: u32 = WM_APP + 83;
 const TM_T3: usize = 150;
 /// a pessoa falou por cima da resposta (voz::vigia_interrupcao): a Ilha já se calou e a gravação segue
 const WM_IL_INTERROMPE: u32 = WM_APP + 31;
@@ -743,6 +744,9 @@ static WND: AtomicIsize = AtomicIsize::new(0);
 fn post(m: u32, w: usize, l: isize) -> bool {
     let h = WND.load(Ordering::Relaxed);
     h != 0 && unsafe { PostMessageW(HWND(h as *mut _), m, WPARAM(w), LPARAM(l)).is_ok() }
+}
+pub fn notify_peripherals() {
+    post(WM_IL_PERIPH, 0, 0);
 }
 const WHITE: Cor = Cor { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 const GRAY: Cor = Cor { r: 1.0, g: 1.0, b: 1.0, a: 0.55 };
@@ -8543,6 +8547,11 @@ mod menu_status_tests {
 fn idle_weather() -> bool {
     shell::setting("ilha_idle_weather", "1") != "0"
 }
+fn periph_in_notch() -> bool {
+    shell::setting("ilha", "0") == "1"
+        && notch()
+        && shell::setting("ilha_perifericos", "0") == "1"
+}
 fn idle_pc_battery() -> bool {
     shell::setting("ilha_idle_pc_battery", "1") != "0" && s().has_battery && (0..=100).contains(&s().bat_pct)
 }
@@ -8633,7 +8642,36 @@ unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let mut slot_box = b;
     slot_box.right -= if st.priv_ != 0 { 14.0 } else { 0.0 };
     let _ = draw_idle_slot(dc, br, slot_box, cy, true);
-    let _ = draw_idle_slot(dc, br, slot_box, cy, false);
+    let right_used = draw_idle_slot(dc, br, slot_box, cy, false);
+    if periph_in_notch() && !right_used {
+        crate::perifericos::refresh();
+        let f = fonts();
+        let mut px = slot_box.right - 4.0;
+        for p in crate::perifericos::list().into_iter().take(3) {
+            let ink = if p.battery <= 20 { ORANGE } else { WHITE };
+            let pct = format!("{}%", p.battery);
+            let tw = ui::text_width(&f.small_r, &pct);
+            text(dc, br, &pct, &f.small_r, rf(px - tw, cy - 8.0, px, cy + 8.0), ink);
+            let ibox = around(px - tw - 5.0 - 7.5, cy, 15.0, 12.0);
+            match p.kind {
+                crate::perifericos::Kind::Mouse => sym(dc, br, "computermouse.fill", ibox, ink),
+                crate::perifericos::Kind::Keyboard => sym(dc, br, "keyboard.fill", ibox, ink),
+                crate::perifericos::Kind::Headphones => sym(dc, br, "headphones", ibox, ink),
+                crate::perifericos::Kind::Earbuds => match p.ear_side {
+                    crate::perifericos::EarSide::Both => sym(dc, br, "airpods.gen3", ibox, ink),
+                    crate::perifericos::EarSide::Left => {
+                        let _ = br.SetColor(&ink);
+                        let _ = comum::simbolo::draw_camadas(dc, "airpods.gen3", ibox, br, &[4, 5, 6, 7], 0.25);
+                    }
+                    crate::perifericos::EarSide::Right => {
+                        let _ = br.SetColor(&ink);
+                        let _ = comum::simbolo::draw_camadas(dc, "airpods.gen3", ibox, br, &[0, 1, 2, 3], 0.25);
+                    }
+                },
+            }
+            px -= tw + 5.0 + 15.0 + 9.0;
+        }
+    }
 }
 
 static BORING_BATTERY_DETAILS: AtomicBool = AtomicBool::new(false);
@@ -11454,6 +11492,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
             }
             return LRESULT(0);
+        }
+        WM_IL_PERIPH => {
+            update();
+            return LRESULT(0);
+        }
+        0x0219 => {
+            // Invalidate connected-device batteries after PnP arrival or removal.
+            if (wp.0 == 0x8000 || wp.0 == 0x8004) && periph_in_notch() {
+                crate::perifericos::invalidate();
+                crate::perifericos::refresh();
+            }
         }
         WM_POWERBROADCAST => {
             if wp.0 == PBT_APMPOWERSTATUSCHANGE as usize && st.on {

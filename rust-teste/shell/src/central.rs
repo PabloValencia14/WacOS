@@ -2101,6 +2101,9 @@ static BT_CHANGE_FOLLOWUP: AtomicBool = AtomicBool::new(false);
 fn bt_loading() -> bool {
     BT_ACTIVE.load(Ordering::Relaxed) > 0
 }
+pub fn is_bt_loading() -> bool {
+    bt_loading()
+}
 fn should_poll_bt(detail: Option<Det>, radio_bt: i32, now: u64, last_read: u64) -> bool {
     radio_bt == 1
         && (detail.is_none() || detail == Some(Det::Bt))
