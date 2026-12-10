@@ -98,6 +98,7 @@ const TM_CONT: usize = 145;
 const TM_PALAVRA: usize = 146;
 const TM_T3: usize = 147;
 const WM_IL_T3: u32 = WM_APP + 79;
+const WM_IL_T3_REPLY: u32 = WM_APP + 82;
 /// a pessoa falou por cima da resposta (voz::vigia_interrupcao): a Ilha já se calou e a gravação segue
 const WM_IL_INTERROMPE: u32 = WM_APP + 31;
 static SEM_OUVIR: AtomicBool = AtomicBool::new(false);
@@ -516,6 +517,8 @@ struct S {
     t3_reply: String,
     t3_reply_focus: bool,
     t3_prompt_hidden: String,
+    t3_sending: Option<String>,
+    t3_reply_error: Option<String>,
     /// modo foto: onde a janela estaria (px)
     foto: Option<(f32, f32)>,
 }
@@ -620,6 +623,8 @@ fn s() -> &'static mut S {
         t3_reply: String::new(),
         t3_reply_focus: false,
         t3_prompt_hidden: String::new(),
+        t3_sending: None,
+        t3_reply_error: None,
         foto: None,
     })
 }
@@ -1628,6 +1633,20 @@ fn t3_active_prompt() -> Option<t3code::PendingPrompt> {
         .iter()
         .find(|p| p.request_id != st.t3_prompt_hidden)
         .cloned()
+}
+fn send_t3_prompt(p: &t3code::PendingPrompt, answer: &str, approval: bool) {
+    if s().t3_sending.is_some() {
+        return;
+    }
+    s().t3_sending = Some(p.request_id.clone());
+    s().t3_reply_error = None;
+    let done = |ok| { post(WM_IL_T3_REPLY, usize::from(ok), 0); };
+    if approval {
+        t3code::respond_approval(&p.thread_id, &p.request_id, answer, done);
+    } else {
+        t3code::respond_user_input(&p.thread_id, &p.request_id, &p.question_id, answer, done);
+    }
+    paint();
 }
 fn t3_measure_h(t: &str, tf: &IDWriteTextFormat, max_w: f32) -> f32 {
     if t.trim().is_empty() {
@@ -3857,6 +3876,13 @@ unsafe fn draw_t3_prompt(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: 
         tr_pick("Aprovação pendente", "Needs approval")
     } else {
         tr_pick("Pergunta do agente", "Needs input")
+    };
+    let top_lbl = if st.t3_sending.as_deref() == Some(p.request_id.as_str()) {
+        if comum::idioma::code() == "es" { "Enviando…".to_string() } else { tr_pick("Enviando…", "Sending…") }
+    } else if st.t3_reply_error.as_deref() == Some(p.request_id.as_str()) {
+        if comum::idioma::code() == "es" { "No se envió. Vuelve a intentarlo.".to_string() } else { tr_pick("Não enviado. Tente de novo.", "Not sent. Try again.") }
+    } else {
+        top_lbl
     };
     text(dc, br, &top_lbl, &fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l + 18.0, cy_top - 8.0, r - 76.0, cy_top + 8.0), ORANGE);
     if !elapsed.is_empty() {
@@ -8099,11 +8125,7 @@ fn click_hit(h: Hit, p: Ponto) {
         HitId::T3PromptOpt => {
             if let Some(p) = t3_active_prompt() {
                 if let Some(opt) = p.options.get(h.arg.max(0) as usize) {
-                    t3code::respond_user_input(&p.thread_id, &p.request_id, &p.question_id, &opt.label);
-                    s().t3_prompt_hidden = p.request_id;
-                    s().t3_reply.clear();
-                    t3_reply_focus_set(false);
-                    update();
+                    send_t3_prompt(&p, &opt.label, false);
                 }
             }
         }
@@ -8115,10 +8137,7 @@ fn click_hit(h: Hit, p: Ponto) {
                     2 => "decline",
                     _ => "cancel",
                 };
-                t3code::respond_approval(&p.thread_id, &p.request_id, dec);
-                s().t3_prompt_hidden = p.request_id;
-                t3_reply_focus_set(false);
-                update();
+                send_t3_prompt(&p, dec, true);
             }
         }
         HitId::T3PromptInput => {
@@ -8129,11 +8148,7 @@ fn click_hit(h: Hit, p: Ponto) {
             if let Some(p) = t3_active_prompt() {
                 let ans = s().t3_reply.trim().to_string();
                 if !ans.is_empty() {
-                    t3code::respond_user_input(&p.thread_id, &p.request_id, &p.question_id, &ans);
-                    s().t3_prompt_hidden = p.request_id;
-                    s().t3_reply.clear();
-                    t3_reply_focus_set(false);
-                    update();
+                    send_t3_prompt(&p, &ans, false);
                 }
             }
         }
@@ -8298,6 +8313,22 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     },
                     4000,
                 );
+            }
+            return LRESULT(0);
+        }
+        WM_IL_T3_REPLY => {
+            if let Some(request) = st.t3_sending.take() {
+                if wp.0 != 0 {
+                    st.t3_prompt_hidden = request;
+                    st.t3_reply.clear();
+                    t3_reply_focus_set(false);
+                    update();
+                } else {
+                    st.t3_reply_error = Some(request);
+                }
+                if !st.running {
+                    paint();
+                }
             }
             return LRESULT(0);
         }
@@ -8859,11 +8890,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     if let Some(p) = t3_active_prompt() {
                         let ans = st.t3_reply.trim().to_string();
                         if !ans.is_empty() {
-                            t3code::respond_user_input(&p.thread_id, &p.request_id, &p.question_id, &ans);
-                            st.t3_prompt_hidden = p.request_id;
-                            st.t3_reply.clear();
-                            t3_reply_focus_set(false);
-                            update();
+                            send_t3_prompt(&p, &ans, false);
                         }
                     }
                     return LRESULT(0);
