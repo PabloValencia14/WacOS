@@ -617,7 +617,7 @@ pub fn ilha_dinamica() -> Page {
         }, |i| set_setting("ilha_bateria_local", match i { 1 => "notch", 2 => "barra", _ => "auto" })));
         if setting("ilha_estilo", "notch") == "notch" {
             let idle_contents = ["Off", "Weather", "Battery", "Sound", "Brightness", "CPU"];
-            ilha.push(popup("Idle content on the left", &idle_contents, || match setting("ilha_repouso_esquerda", if is1("ilha_idle_weather", "1") { "clima" } else { "off" }).as_str() {
+            ilha.push(popup("Idle content on the left", &idle_contents, || match setting("ilha_repouso_esquerda", if is1("ilha_idle_weather", "1")() { "clima" } else { "off" }).as_str() {
                 "clima" | "tempo" => 1,
                 "bateria" => 2,
                 "som" => 3,
@@ -625,7 +625,7 @@ pub fn ilha_dinamica() -> Page {
                 "cpu" => 5,
                 _ => 0,
             }, |i| set_setting("ilha_repouso_esquerda", match i { 1 => "clima", 2 => "bateria", 3 => "som", 4 => "brilho", 5 => "cpu", _ => "off" })));
-            ilha.push(popup("Idle content on the right", &idle_contents, || match setting("ilha_repouso_direita", if is1("ilha_idle_pc_battery", "1") { "bateria" } else { "off" }).as_str() {
+            ilha.push(popup("Idle content on the right", &idle_contents, || match setting("ilha_repouso_direita", if is1("ilha_idle_pc_battery", "1")() { "bateria" } else { "off" }).as_str() {
                 "clima" | "tempo" => 1,
                 "bateria" => 2,
                 "som" => 3,
