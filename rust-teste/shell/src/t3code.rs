@@ -763,6 +763,18 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
         );
     };
 
+    // Keep requests and the event cursor on the same SQLite snapshot. Otherwise a
+    // request inserted between those reads could have its event consumed before
+    // it appears in pending_prompts. Closing the read-only connection ends the
+    // transaction after all statements have been finalized.
+    let Some(begin) = db.prepare("BEGIN") else {
+        return (snapshot(), Vec::new());
+    };
+    if unsafe { (api.step)(begin.raw) } != SQLITE_DONE {
+        return (snapshot(), Vec::new());
+    }
+    drop(begin);
+
 fn parse_iso_utc_epoch_secs(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' {
@@ -1198,8 +1210,10 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, root_thread_id: 
          FROM orchestration_v2_projection_runtime_requests q \
          LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = q.thread_id \
          LEFT JOIN projection_projects p ON p.project_id = t.project_id \
-         LEFT JOIN orchestration_v2_projection_turn_items ti ON ti.node_id = q.node_id \
+         JOIN orchestration_v2_projection_turn_items ti ON ti.node_id = q.node_id AND ti.thread_id = q.thread_id \
+         JOIN orchestration_v2_projection_runs r ON r.run_id = ti.run_id AND r.thread_id = q.thread_id \
          WHERE q.status = 'pending' AND t.deleted_at IS NULL \
+           AND r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting') \
          ORDER BY q.created_at DESC",
     ) {
         while st.step_row() {
@@ -1392,7 +1406,9 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, root_thread_id: 
                             });
                         }
                     }
-                } else if et == "runtime-request.updated" && status == "pending" {
+                } else if et == "runtime-request.updated" && status == "pending"
+                    && pending_prompts.iter().any(|prompt| prompt.request_id == obj_id)
+                {
                     let kind = json_object_field(&payload, "kind").unwrap_or_default();
                     let nk = if kind == "user_input" {
                         NoticeKind::UserInput
