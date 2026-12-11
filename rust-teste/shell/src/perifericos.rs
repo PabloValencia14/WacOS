@@ -2,13 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, TryLockError};
 
 use comum::windows::core::{GUID, PCWSTR};
 use comum::windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use comum::windows::Win32::Devices::Properties::*;
-use comum::windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use comum::windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use comum::windows::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use comum::windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use comum::windows::Win32::System::SystemInformation::GetTickCount64;
@@ -41,13 +41,28 @@ pub struct Peripheral {
 
 static LIST: Mutex<Vec<Peripheral>> = Mutex::new(Vec::new());
 static HID_CACHE: Mutex<Option<HashMap<String, (Peripheral, u64, String)>>> = Mutex::new(None);
-static LOADING: AtomicBool = AtomicBool::new(false);
+// Serializes worker ownership, invalidation, and publication without holding it during disk I/O.
+static REFRESH_STATE: Mutex<bool> = Mutex::new(false);
+static INVALIDATION: AtomicU64 = AtomicU64::new(0);
+static PUBLISHED_GENERATION: AtomicU64 = AtomicU64::new(0);
+static HID_MISSING_SINCE: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 static READ_AT: AtomicU64 = AtomicU64::new(0);
-static INVALIDATE_AT: AtomicU64 = AtomicU64::new(0);
+
+struct RefreshGuard(bool);
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            let mut state = REFRESH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *state = false;
+            READ_AT.store(0, Ordering::Relaxed);
+        }
+    }
+}
 
 pub fn list() -> Vec<Peripheral> {
     let ocultos = crate::shell::setting("ilha_perifericos_ocultos", "");
-    let guard = LIST.lock().unwrap();
+    let guard = LIST.lock().unwrap_or_else(|e| e.into_inner());
     if ocultos.is_empty() {
         return guard.clone();
     }
@@ -58,14 +73,14 @@ pub fn list() -> Vec<Peripheral> {
         .collect()
 }
 
-fn save_known(items: &[Peripheral]) {
+fn save_known(items: &[Peripheral]) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     if items.is_empty() {
-        return;
+        return None;
     }
     let Some(path) = comum::ajustes::caminho_padrao()
         .and_then(|p| p.parent().map(|d| d.join("perifericos_conhecidos.txt")))
     else {
-        return;
+        return None;
     };
     let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     if let Ok(prev) = std::fs::read_to_string(&path) {
@@ -93,52 +108,134 @@ fn save_known(items: &[Peripheral]) {
     if std::fs::read_to_string(&path).ok().as_deref() != Some(body.as_str()) {
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, &body).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+            return Some((tmp, path));
         }
+        let _ = std::fs::remove_file(tmp);
     }
+    None
 }
 
 pub fn invalidate() {
-    let now = unsafe { GetTickCount64() };
-    let prev = INVALIDATE_AT.load(Ordering::Relaxed);
-    if now.saturating_sub(prev) >= 2_000 {
-        INVALIDATE_AT.store(now, Ordering::Relaxed);
-        READ_AT.store(0, Ordering::Relaxed);
-    }
+    // Serialize invalidation with the worker's final check and notification.
+    let _state = REFRESH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    INVALIDATION.fetch_add(1, Ordering::SeqCst);
+    READ_AT.store(0, Ordering::SeqCst);
 }
 
 pub fn refresh() {
     crate::central::refresh_bluetooth_batteries();
     let now = unsafe { GetTickCount64() };
+    let mut state = match REFRESH_STATE.try_lock() {
+        Ok(state) => state,
+        Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    if *state {
+        return;
+    }
     let at = READ_AT.load(Ordering::Relaxed);
-    if at != 0 && now.saturating_sub(at) < 20_000 {
+    let missing = match HID_MISSING_SINCE.try_lock() {
+        Ok(missing) => missing,
+        Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    let has_missing = missing.as_ref().is_some_and(|missing| !missing.is_empty());
+    drop(missing);
+    let interval = if has_missing { 5_000 } else { 20_000 };
+    if INVALIDATION.load(Ordering::SeqCst) == PUBLISHED_GENERATION.load(Ordering::SeqCst)
+        && at != 0 && now.saturating_sub(at) < interval
+    {
         return;
     }
-    if LOADING.swap(true, Ordering::Relaxed) {
-        return;
-    }
+    *state = true;
     READ_AT.store(now, Ordering::Relaxed);
-    std::thread::spawn(|| {
-        // Esperar brevemente si central.rs está terminando de leer Bluetooth
-        let t0 = unsafe { GetTickCount64() };
-        while crate::central::is_bt_loading() && unsafe { GetTickCount64() }.saturating_sub(t0) < 3_000 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let items = collect_all();
-        save_known(&items);
-        let changed = {
-            let mut guard = LIST.lock().unwrap();
-            let diff = *guard != items;
-            if diff {
-                *guard = items;
+    drop(state);
+    let spawn = std::thread::Builder::new().spawn(|| {
+        let mut refresh_guard = RefreshGuard(true);
+        loop {
+            let generation = INVALIDATION.load(Ordering::SeqCst);
+            // Wait briefly for the Bluetooth collector to finish.
+            let t0 = unsafe { GetTickCount64() };
+            while crate::central::is_bt_loading() && unsafe { GetTickCount64() }.saturating_sub(t0) < 3_000 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            diff
-        };
-        LOADING.store(false, Ordering::Relaxed);
-        if changed {
-            crate::ilha::notify_peripherals();
+            let (items, cache, missing) = collect_all();
+            if INVALIDATION.load(Ordering::SeqCst) != generation {
+                continue;
+            }
+
+            // Stage file contents without holding any publication locks.
+            let provisional = save_known(&items);
+            let mut state = REFRESH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut list = LIST.lock().unwrap_or_else(|e| e.into_inner());
+            let mut old_cache = HID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut old_missing = HID_MISSING_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+            if INVALIDATION.load(Ordering::SeqCst) != generation {
+                drop(old_missing);
+                drop(old_cache);
+                drop(list);
+                drop(state);
+                if let Some((tmp, _)) = provisional { let _ = std::fs::remove_file(tmp); }
+                continue;
+            }
+            let changed = *list != items;
+            let previous_list = std::mem::replace(&mut *list, items);
+            let previous_cache = std::mem::replace(&mut *old_cache, Some(cache));
+            let previous_missing = std::mem::replace(&mut *old_missing, Some(missing));
+            READ_AT.store(unsafe { GetTickCount64() }, Ordering::SeqCst);
+            // Invalidation cannot cross this check and the notification while state is locked.
+            if INVALIDATION.load(Ordering::SeqCst) != generation {
+                *list = previous_list;
+                *old_cache = previous_cache;
+                *old_missing = previous_missing;
+                READ_AT.store(0, Ordering::SeqCst);
+                drop(old_missing);
+                drop(old_cache);
+                drop(list);
+                drop(state);
+                if let Some((tmp, _)) = provisional { let _ = std::fs::remove_file(tmp); }
+                continue;
+            }
+            PUBLISHED_GENERATION.store(generation, Ordering::SeqCst);
+            if changed { crate::ilha::notify_peripherals(); }
+            drop(old_missing);
+            drop(old_cache);
+            drop(list);
+            drop(state);
+
+            // Keep worker ownership during file I/O so no other scan overlaps it.
+            if let Some((tmp, path)) = provisional {
+                if std::fs::rename(&tmp, &path).is_err() { let _ = std::fs::remove_file(tmp); }
+            }
+            let mut state = REFRESH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if INVALIDATION.load(Ordering::SeqCst) != generation {
+                READ_AT.store(0, Ordering::SeqCst);
+                drop(state);
+                continue;
+            }
+            *state = false;
+            refresh_guard.0 = false;
+            drop(state);
+            // Reclaim the slot if invalidation arrived after it was released, unless
+            // another refresh has already started a worker.
+            if INVALIDATION.load(Ordering::SeqCst) != generation {
+                let mut state = REFRESH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                if *state {
+                    break;
+                }
+                *state = true;
+                refresh_guard.0 = true;
+                READ_AT.store(0, Ordering::SeqCst);
+                drop(state);
+                continue;
+            }
+            break;
         }
     });
+    if spawn.is_err() {
+        // No worker exists to release the scan slot or retry an invalidation.
+        drop(RefreshGuard(true));
+    }
 }
 
 fn from_w(buf: &[u16]) -> String {
@@ -586,31 +683,38 @@ unsafe fn scan_logitech_hidpp(h: HANDLE, pid: u16, receiver_id: &str, caps: &HID
     }
 }
 
-fn scan_24g_hid(seen_names: &mut HashSet<String>) -> (Vec<(Peripheral, String)>, HashSet<String>) {
+fn scan_24g_hid(seen_names: &mut HashSet<String>) -> (Vec<(Peripheral, String)>, HashSet<String>, bool) {
     let mut out = Vec::new();
     let mut present_interfaces = HashSet::new();
+    let mut complete = true;
     unsafe {
         let mut hid_guid = GUID::zeroed();
         HidD_GetHidGuid(&mut hid_guid);
         let Ok(dev_info) = SetupDiGetClassDevsW(Some(&hid_guid), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) else {
-            return (out, present_interfaces);
+            return (out, present_interfaces, false);
         };
         let mut idx = 0u32;
         let mut did = SP_DEVICE_INTERFACE_DATA {
             cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
             ..Default::default()
         };
-        while SetupDiEnumDeviceInterfaces(dev_info, None, &hid_guid, idx, &mut did).is_ok() {
+        loop {
+            if SetupDiEnumDeviceInterfaces(dev_info, None, &hid_guid, idx, &mut did).is_err() {
+                if GetLastError() != ERROR_NO_MORE_ITEMS { complete = false; }
+                break;
+            }
             idx += 1;
             let mut req = 0u32;
             let _ = SetupDiGetDeviceInterfaceDetailW(dev_info, &did, None, 0, Some(&mut req), None);
             if req < 8 {
+                complete = false;
                 continue;
             }
             let mut buf = vec![0u8; req as usize];
             let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
             if SetupDiGetDeviceInterfaceDetailW(dev_info, &did, Some(detail), req, None, None).is_err() {
+                complete = false;
                 continue;
             }
             let path_ptr = (*detail).DevicePath.as_ptr();
@@ -660,10 +764,10 @@ fn scan_24g_hid(seen_names: &mut HashSet<String>) -> (Vec<(Peripheral, String)>,
         }
         let _ = SetupDiDestroyDeviceInfoList(dev_info);
     }
-    (out, present_interfaces)
+    (out, present_interfaces, complete)
 }
 
-fn collect_all() -> Vec<Peripheral> {
+fn collect_all() -> (Vec<Peripheral>, HashMap<String, (Peripheral, u64, String)>, HashMap<String, u64>) {
     let pnp = build_pnp_index();
     let mut out = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
@@ -697,14 +801,17 @@ fn collect_all() -> Vec<Peripheral> {
     }
 
     // 2. 2.4 GHz USB (Logitech Bolt/Lightspeed/Unifying HID++) con retención breve ante timeouts puntuales
+    let (scanned_24g, present_interfaces, complete) = scan_24g_hid(&mut seen_names);
     let now = unsafe { GetTickCount64() };
-    let (scanned_24g, present_interfaces) = scan_24g_hid(&mut seen_names);
-    let mut guard = HID_CACHE.lock().unwrap();
-    let cache = guard.get_or_insert_with(HashMap::new);
+    let mut missing = HID_MISSING_SINCE.lock().unwrap_or_else(|e| e.into_inner())
+        .clone().unwrap_or_default();
+    let mut cache = HID_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+        .clone().unwrap_or_default();
     let mut active_ids = HashSet::new();
     for (p, receiver_id) in scanned_24g {
         let cache_id = format!("{receiver_id}|{}", p.id);
         active_ids.insert(cache_id.clone());
+        missing.remove(&receiver_id);
         cache.insert(cache_id, (p.clone(), now, receiver_id));
         out.push(p);
     }
@@ -712,10 +819,21 @@ fn collect_all() -> Vec<Peripheral> {
         if active_ids.contains(id) {
             return true;
         }
-        if !present_interfaces.contains(receiver_id) {
-            return false;
+        let present = present_interfaces.contains(receiver_id);
+        if present {
+            missing.remove(receiver_id);
         }
-        if now.saturating_sub(*ts) < 45_000 {
+        let keep = if present {
+            // A present receiver with failing HID++ reads retains the original 45-second limit.
+            now.saturating_sub(*ts) < 45_000
+        } else if !complete {
+            // Incomplete enumeration cannot establish absence, but stale reads must expire.
+            now.saturating_sub(*ts) < 45_000
+        } else {
+            let since = missing.entry(receiver_id.clone()).or_insert(now);
+            now.saturating_sub(*since) < 10_000
+        };
+        if keep {
             let key = p.name.to_lowercase();
             if seen_names.insert(key) {
                 out.push(p.clone());
@@ -726,6 +844,8 @@ fn collect_all() -> Vec<Peripheral> {
         }
     });
 
+    missing.retain(|receiver_id, _| cache.values().any(|(_, _, id)| id == receiver_id));
+
     // Orden consistente: auriculares -> ratón -> teclado
     out.sort_by_key(|p| match p.kind {
         Kind::Earbuds => 0,
@@ -733,5 +853,5 @@ fn collect_all() -> Vec<Peripheral> {
         Kind::Mouse => 2,
         Kind::Keyboard => 3,
     });
-    out
+    (out, cache, missing)
 }
