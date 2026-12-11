@@ -74,6 +74,9 @@ struct WorkAreaRollback { monitor: isize, bounds: RECT, previous: RECT, written:
 struct WorkAreaState { owned: Vec<WorkAreaOwned>, pending: Vec<WorkAreaRollback>, attempts: u32, retry_at: u32 }
 static WORK_AREA_OPERATION: Mutex<()> = Mutex::new(());
 static WORK_AREA_STATE: Mutex<WorkAreaState> = Mutex::new(WorkAreaState { owned: Vec::new(), pending: Vec::new(), attempts: 0, retry_at: 0 });
+#[derive(Default)]
+struct FancyZonesNotificationState { window: isize, process: u32, notified: bool, retry_at: u32 }
+static FANCY_ZONES_NOTIFICATION: Mutex<FancyZonesNotificationState> = Mutex::new(FancyZonesNotificationState { window: 0, process: 0, notified: false, retry_at: 0 });
 static HIDDEN_BARS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static WM_SHELLHOOK: AtomicU32 = AtomicU32::new(0);
 // estado do gancho do teclado (só a thread do gancho mexe)
@@ -1504,7 +1507,12 @@ pub fn apply_work_area() {
         if !state.pending.is_empty() {
             drop(state);
             drop(_operation);
-            if restored > 0 { notify_fancyzones_work_area(); notify_work_area_windows(); }
+            if restored > 0 {
+                notify_fancyzones_work_area(true);
+                notify_work_area_windows();
+            } else {
+                notify_fancyzones_work_area(false);
+            }
             return;
         }
     }
@@ -1560,24 +1568,64 @@ pub fn apply_work_area() {
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut changed as *mut _ as isize));
     }
-    if changed.is_empty() && restored == 0 { return; }
+    if changed.is_empty() && restored == 0 {
+        drop(_operation);
+        // FancyZones may start after WacOS. Notify once for each window/process
+        // pair even when the effective work area already matches the desired one.
+        notify_fancyzones_work_area(false);
+        return;
+    }
     drop(_operation);
-    notify_fancyzones_work_area();
+    notify_fancyzones_work_area(true);
     notify_work_area_windows();
 }
-fn notify_fancyzones_work_area() {
+fn notify_fancyzones_work_area(force: bool) {
     unsafe {
-        if let Ok(window) = FindWindowW(w!("SuperFancyZones"), None) {
-            // This hidden window is excluded from the visible maximized-window pass.
-            // Clear the error first because a timeout need not set it.
-            SetLastError(WIN32_ERROR(0));
-            if SendMessageTimeoutW(window, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0), SMTO_ABORTIFHUNG, 200, None).0 == 0 {
-                let error = GetLastError();
-                if error == ERROR_ACCESS_DENIED {
-                    log!("work area: FancyZones notification denied (possible UIPI integrity-level restriction): {:?}", error);
+        let window = match FindWindowW(w!("SuperFancyZones"), None) {
+            Ok(window) => window,
+            Err(_) => {
+                *FANCY_ZONES_NOTIFICATION.lock().unwrap() = FancyZonesNotificationState::default();
+                return;
+            }
+        };
+        let mut process = 0;
+        GetWindowThreadProcessId(window, Some(&mut process));
+        let now = GetTickCount();
+        {
+            let mut state = FANCY_ZONES_NOTIFICATION.lock().unwrap();
+            if state.window != window.0 as isize || state.process != process {
+                *state = FancyZonesNotificationState { window: window.0 as isize, process, notified: false, retry_at: 0 };
+            }
+            if !force {
+                if state.notified { return; }
+                if state.retry_at != 0 && (now.wrapping_sub(state.retry_at) as i32) < 0 { return; }
+            }
+            // Reserve a short retry interval before sending so periodic no-op
+            // work-area checks cannot flood FancyZones or the log on UIPI denial.
+            state.retry_at = now.wrapping_add(5000);
+        }
+        // This hidden window is excluded from the visible maximized-window pass.
+        // Clear the error first because a timeout need not set it.
+        SetLastError(WIN32_ERROR(0));
+        let sent = SendMessageTimeoutW(window, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0), SMTO_ABORTIFHUNG, 200, None).0 != 0;
+        let error = GetLastError();
+        {
+            let mut state = FANCY_ZONES_NOTIFICATION.lock().unwrap();
+            if state.window == window.0 as isize && state.process == process {
+                if sent {
+                    state.notified = true;
+                    state.retry_at = 0;
                 } else {
-                    log!("work area: FancyZones notification failed or timed out: {:?}", error);
+                    state.notified = false;
+                    state.retry_at = GetTickCount().wrapping_add(5000);
                 }
+            }
+        }
+        if !sent {
+            if error == ERROR_ACCESS_DENIED {
+                log!("work area: FancyZones notification denied (possible UIPI integrity-level restriction): {:?}", error);
+            } else {
+                log!("work area: FancyZones notification failed or timed out: {:?}", error);
             }
         }
     }
@@ -1717,7 +1765,7 @@ fn restore() {
     let explorer = secondary_taskbars_restore();
     if restored {
         wait_for_taskbar_work_areas(explorer);
-        notify_fancyzones_work_area();
+        notify_fancyzones_work_area(true);
         notify_work_area_windows();
     }
     log!("saindo: barra do Windows devolvida; áreas próprias de trabalho restauradas quando possível");
