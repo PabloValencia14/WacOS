@@ -257,7 +257,9 @@ const HUB_DETAIL_TOTAL_H: f32 = HUB_DETAIL_BAR_H + HUB_DETAIL_BODY_H;
 const PANEL_CONTENT_TOP_INSET: f32 = 48.0;
 /// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; o painel respeita o limite de área disponível
 fn wmax() -> f32 {
-    if notch() && ia().grande { 880.0f32.max(panel_w() + 78.0) } else if ia().grande { WMAX0.max(panel_w() + 78.0) } else { WMAX0 }
+    let panel_max = if notch() && ia().grande { 880.0f32.max(panel_w() + 78.0) } else if ia().grande { WMAX0.max(panel_w() + 78.0) } else { WMAX0 };
+    let peripherals = idle_peripheral_width();
+    if peripherals > 0.0 { panel_max.max(496.0 + 2.0 * peripherals) } else { panel_max }
 }
 fn hmax() -> f32 {
     if ia().grande {
@@ -2340,7 +2342,9 @@ fn size_of(m: Mode) -> Size {
         let h = st.bar_pt;
         if m == Mode::Idle {
             let left_wing = if t3_active() { 162.0 } else { idle_slot_width(true) };
-            let wings = left_wing + idle_slot_width(false);
+            // The window is centered, so each peripheral needs room on both sides
+            // to extend the right wing without covering the fixed center notch.
+            let wings = left_wing + idle_slot_width(false) + 2.0 * idle_peripheral_width();
             return sz(NOTCH_W + wings + pv + t3w, h, 6.0, 14.0);
         }
         if m == Mode::Media {
@@ -8723,6 +8727,15 @@ fn periph_in_notch() -> bool {
         && notch()
         && shell::setting("ilha_perifericos", "0") == "1"
 }
+const IDLE_PERIPHERAL_WIDTH: f32 = 64.0;
+const IDLE_PERIPHERAL_LIMIT: usize = 3;
+fn idle_peripheral_width() -> f32 {
+    if periph_in_notch() {
+        crate::perifericos::list().len().min(IDLE_PERIPHERAL_LIMIT) as f32 * IDLE_PERIPHERAL_WIDTH
+    } else {
+        0.0
+    }
+}
 fn idle_pc_battery() -> bool {
     shell::setting("ilha_idle_pc_battery", "1") != "0" && s().has_battery && (0..=100).contains(&s().bat_pct)
 }
@@ -8819,12 +8832,14 @@ unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     if !t3_active() {
         let _ = draw_idle_slot(dc, br, slot_box, cy, true);
     }
-    let right_used = draw_idle_slot(dc, br, slot_box, cy, false);
-    if periph_in_notch() && !right_used {
+    let _ = draw_idle_slot(dc, br, slot_box, cy, false);
+    if periph_in_notch() {
         crate::perifericos::refresh();
         let f = fonts();
-        let mut px = slot_box.right - 4.0;
-        for p in crate::perifericos::list().into_iter().take(3) {
+        let mut px = slot_box.right - idle_slot_width(false) - 4.0;
+        let mut peripherals = crate::perifericos::list();
+        peripherals.sort_by_key(|p| p.kind != crate::perifericos::Kind::Mouse);
+        for p in peripherals.into_iter().take(IDLE_PERIPHERAL_LIMIT) {
             let ink = if p.battery <= 20 { ORANGE } else { WHITE };
             let pct = format!("{}%", p.battery);
             let tw = ui::text_width(&f.small_r, &pct);
@@ -8846,7 +8861,7 @@ unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
                     }
                 },
             }
-            px -= tw + 5.0 + 15.0 + 9.0;
+            px -= IDLE_PERIPHERAL_WIDTH;
         }
     }
 }
@@ -9134,7 +9149,20 @@ fn boring_battery_tiles() -> Vec<BoringBatteryTile> {
     }
     crate::perifericos::refresh();
     let peripherals = crate::perifericos::list();
-    for device in central::bluetooth_batteries() {
+    let bluetooth = central::bluetooth_batteries();
+    for p in peripherals.iter().filter(|p| p.is_24g) {
+        // A device can be paired over Bluetooth and a receiver. Avoid showing
+        // it twice when both reports describe the same named device.
+        if bluetooth.iter().any(|d| d.name.trim().eq_ignore_ascii_case(p.name.trim())) { continue; }
+        let icon = match p.kind {
+            crate::perifericos::Kind::Keyboard => "tabler.keyboard",
+            crate::perifericos::Kind::Mouse => "tabler.mouse",
+            crate::perifericos::Kind::Headphones => "tabler.headphones",
+            crate::perifericos::Kind::Earbuds => "tabler.device-airpods",
+        };
+        tiles.push(BoringBatteryTile { name: p.name.clone(), part: String::new(), level: p.battery as i32, icon: Some(icon), right_level: None, ear: 0 });
+    }
+    for device in bluetooth {
         // Reuse the PnP-backed classification, including model names such as BT5.0 KB.
         let id = format!("bt:{:012x}", device.address);
         let icon = match peripherals.iter().find(|p| p.id == id).map(|p| p.kind) {
@@ -11828,7 +11856,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             return LRESULT(0);
         }
         WM_IL_PERIPH => {
+            // The backing window follows the current peripheral count. Its
+            // region remains limited to the visible island by set_region().
+            place();
             update();
+            if st.shown && !st.running { paint(); }
             return LRESULT(0);
         }
         0x0219 => {
