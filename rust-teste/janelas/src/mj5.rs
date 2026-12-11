@@ -57,6 +57,11 @@ pub fn refaz_barra(h: HWND) {
 }
 /// arrastando: a janela não sobe por cima da barra de menus (como no Mac)
 pub unsafe fn clamp_top_drag(h: HWND, r: *mut RECT) -> bool {
+    // FancyZones assigns its window property only after a drop, so do not
+    // constrain even the first drag while its controller window exists.
+    if FindWindowW(w!("SuperFancyZones"), None).is_ok() {
+        return false;
+    }
     let rr_ = &mut *r;
     // o monitor do PONTEIRO (Giloca, zuno: o Brave e as outras janelas não passavam para um monitor em cima do outro).
     // Pelo retângulo, enquanto a janela estava presa embaixo da barra de menus a maior parte dela continuava no monitor

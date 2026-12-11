@@ -67,6 +67,14 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 static CRASHED: AtomicBool = AtomicBool::new(false);
 static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
 static ORIG_WORK: Mutex<RECT> = Mutex::new(RECT { left: 0, top: 0, right: 0, bottom: 0 });
+#[derive(Clone, Copy)]
+struct WorkAreaOwned { monitor: isize, bounds: RECT, baseline: RECT, last: RECT }
+#[derive(Clone, Copy)]
+struct WorkAreaRollback { monitor: isize, bounds: RECT, previous: RECT, written: RECT, prior_owner: Option<WorkAreaOwned> }
+struct WorkAreaState { owned: Vec<WorkAreaOwned>, pending: Vec<WorkAreaRollback>, attempts: u32, retry_at: u32 }
+static WORK_AREA_OPERATION: Mutex<()> = Mutex::new(());
+static WORK_AREA_STATE: Mutex<WorkAreaState> = Mutex::new(WorkAreaState { owned: Vec::new(), pending: Vec::new(), attempts: 0, retry_at: 0 });
+static WORK_AREA_DEGRADED: AtomicBool = AtomicBool::new(false);
 static HIDDEN_BARS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static WM_SHELLHOOK: AtomicU32 = AtomicU32::new(0);
 // estado do gancho do teclado (só a thread do gancho mexe)
@@ -1268,8 +1276,9 @@ fn show_taskbars() {
         let _ = EnumWindows(Some(cb), LPARAM(0));
     }
 }
-fn tell_explorer_tray() {
-    std::thread::spawn(|| unsafe {
+fn tell_explorer_tray() -> std::sync::mpsc::Receiver<()> {
+    let (done, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
         unsafe extern "system" fn cb(h: HWND, _: LPARAM) -> BOOL {
             if shell::class_name(h) == "Shell_TrayWnd" && !apps::is_shell_window(h) {
                 let _ = SendMessageTimeoutW(h, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("TraySettings").0 as isize), SMTO_ABORTIFHUNG, 1000, None);
@@ -1277,7 +1286,9 @@ fn tell_explorer_tray() {
             TRUE
         }
         let _ = EnumWindows(Some(cb), LPARAM(0));
+        let _ = done.send(());
     });
+    receiver
 }
 fn estado_da_barra(set: bool, estado: usize) -> usize {
     let mut d = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, lParam: LPARAM(estado as isize), ..Default::default() };
@@ -1331,7 +1342,7 @@ fn secondary_taskbars_off() {
     }
     if set_reg_dword(MM_KEY, "MMTaskbarEnabled", 0) {
         log!("registro: MMTaskbarEnabled = 0 (antes: {:?}) - barra do Windows só no monitor principal", had);
-        tell_explorer_tray();
+        let _ = tell_explorer_tray();
     }
 }
 /// GitHub #14: com barra_windows_secundaria, "Mostrar a barra de tarefas em todos os monitores" fica ligado enquanto o
@@ -1347,14 +1358,14 @@ fn secondary_taskbars_on() {
     }
     if set_reg_dword(MM_KEY, "MMTaskbarEnabled", 1) {
         log!("registro: MMTaskbarEnabled = 1 (antes: {:?}) - barra do Windows nos outros monitores (GitHub #14)", had);
-        tell_explorer_tray();
+        let _ = tell_explorer_tray();
     }
 }
-fn secondary_taskbars_restore() {
+fn secondary_taskbars_restore() -> Option<std::sync::mpsc::Receiver<()>> {
     ocultar_automatico_restore();
     let before = shell::setting("barra_windows_monitores_antes", "");
     if before.is_empty() {
-        return;
+        return None;
     }
     if before == "x" {
         let (k, n) = (wz(MM_KEY), wz("MMTaskbarEnabled"));
@@ -1366,10 +1377,19 @@ fn secondary_taskbars_restore() {
     }
     shell::set_setting("barra_windows_monitores_antes", "");
     log!("registro: MMTaskbarEnabled devolvido ({before})");
-    tell_explorer_tray();
+    Some(tell_explorer_tray())
 }
 /// a área de trabalho de um monitor: a barra de menus em cima e o Dock na borda dele
 pub fn work_area_for(hm: HMONITOR) -> RECT {
+    if WORK_AREA_DEGRADED.load(Ordering::Acquire) || fancyzones_active() {
+        unsafe {
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(hm, &mut mi).as_bool() { return mi.rcWork; }
+        }
+    }
+    desired_work_area_for(hm)
+}
+fn desired_work_area_for(hm: HMONITOR) -> RECT {
     unsafe {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(hm, &mut mi).as_bool() {
@@ -1424,47 +1444,208 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
         want
     }
 }
+// Revert only values that are still ours. Retain failures for later retries.
+unsafe fn retry_work_area_rollback(state: &mut WorkAreaState) -> usize {
+    let mut restored = 0;
+    let pending = std::mem::take(&mut state.pending);
+    for mut item in pending {
+        let hm = HMONITOR(item.monitor as *mut _);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(hm, &mut mi).as_bool() {
+            // A disconnected monitor must not block recovery on other monitors.
+            state.owned.retain(|entry| entry.monitor != item.monitor);
+            log!("área de trabalho: monitor {} indisponível; área {},{}-{},{} não recuperável sem sobrescrever outro monitor", item.monitor, item.written.left, item.written.top, item.written.right, item.written.bottom);
+        } else if mi.rcMonitor != item.bounds || mi.rcWork != item.written {
+            state.owned.retain(|entry| entry.monitor != item.monitor);
+            log!("área de trabalho: reversão ignorada: monitor ou área mudou");
+        } else {
+            let result = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut item.previous as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+            // Another process can still write between this read and our write, or
+            // immediately after this verification; Windows provides no atomic CAS.
+            let mut after = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !GetMonitorInfoW(hm, &mut after).as_bool() {
+                log!("área de trabalho: monitor {} indisponível após reversão; resultado não verificável", item.monitor);
+                state.owned.retain(|entry| entry.monitor != item.monitor);
+            } else if after.rcMonitor == item.bounds && after.rcWork == item.previous {
+                state.owned.retain(|entry| entry.monitor != item.monitor);
+                if let Some(owner) = item.prior_owner { state.owned.push(owner); }
+                restored += 1;
+            } else if after.rcMonitor == item.bounds && after.rcWork == item.written {
+                log!("área de trabalho: reversão não aplicada no monitor {}: {:?}", item.monitor, result.err());
+                state.pending.push(item);
+            } else {
+                state.owned.retain(|entry| entry.monitor != item.monitor);
+                log!("área de trabalho: área mudou durante reversão no monitor {}; propriedade abandonada", item.monitor);
+            }
+        }
+    }
+    state.attempts = state.attempts.saturating_add(1);
+    state.retry_at = GetTickCount().wrapping_add(1000u32.saturating_mul(state.attempts.min(5)));
+    restored
+}
+fn fancyzones_active() -> bool {
+    unsafe { FindWindowW(w!("SuperFancyZones"), None).is_ok() }
+}
 pub fn apply_work_area() {
     if QUITTING.load(Ordering::Relaxed) || shell::foto() {
         return;
     }
-    let mut changed = false;
+    // A nonblocking acquisition avoids reentrant window-message deadlocks.
+    let _operation = match WORK_AREA_OPERATION.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    if QUITTING.load(Ordering::Acquire) { return; }
+    let mut restored = 0;
+    {
+        let mut state = WORK_AREA_STATE.lock().unwrap();
+        let compatible = fancyzones_active();
+        if compatible { WORK_AREA_DEGRADED.store(true, Ordering::Release); }
+        if !state.pending.is_empty() {
+            if unsafe { (GetTickCount().wrapping_sub(state.retry_at) as i32) >= 0 } {
+                restored += unsafe { retry_work_area_rollback(&mut state) };
+            }
+        }
+        if compatible {
+            // Rollbacks must finish first: they may reinstate a prior owner.
+            // Restore only areas that still match our last write and monitor.
+            let pending_monitors: Vec<isize> = state.pending.iter().map(|item| item.monitor).collect();
+            let owned = std::mem::take(&mut state.owned);
+            for entry in owned {
+                if pending_monitors.contains(&entry.monitor) { state.owned.push(entry); }
+                else { state.pending.push(WorkAreaRollback {
+                    monitor: entry.monitor, bounds: entry.bounds, previous: entry.baseline,
+                    written: entry.last, prior_owner: None,
+                }); }
+            }
+            if !state.pending.is_empty() {
+                state.attempts = 0;
+                restored += unsafe { retry_work_area_rollback(&mut state) };
+            }
+            drop(state);
+            drop(_operation);
+            if restored > 0 { notify_fancyzones_work_area(); notify_work_area_windows(); }
+            return;
+        }
+        if !state.pending.is_empty() {
+            drop(state);
+            drop(_operation);
+            if restored > 0 { notify_fancyzones_work_area(); notify_work_area_windows(); }
+            return;
+        }
+        WORK_AREA_DEGRADED.store(false, Ordering::Release);
+    }
+    // Keep each previous area so a race with FancyZones can be rolled back
+    // without overwriting a subsequent change made by another program.
+    let mut changed: Vec<WorkAreaRollback> = Vec::new();
     unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
+        // Stop enumeration if FancyZones starts during this pass. Check again
+        // immediately before writing to narrow the remaining race.
+        if fancyzones_active() {
+            WORK_AREA_DEGRADED.store(true, Ordering::Release);
+            return FALSE;
+        }
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(hm, &mut mi).as_bool() {
             return TRUE;
         }
-        let mut want = work_area_for(hm);
+        let mut want = desired_work_area_for(hm);
         let cur = mi.rcWork;
         if want == cur {
             return TRUE;
         }
+        if QUITTING.load(Ordering::Acquire) || fancyzones_active() {
+            WORK_AREA_DEGRADED.store(true, Ordering::Release);
+            return FALSE;
+        }
         log!("área de trabalho estava {},{}-{},{}; agora {},{}-{},{}", cur.left, cur.top, cur.right, cur.bottom, want.left, want.top, want.right, want.bottom);
+        // Recheck immediately before the write to avoid overwriting a change
+        // observed since enumeration. External writers can still race the call.
+        let mut before = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(hm, &mut before).as_bool() || before.rcMonitor != mi.rcMonitor || before.rcWork != cur {
+            log!("área de trabalho: alteração concorrente antes da escrita; ignorada");
+            return TRUE;
+        }
         // sem SPIF_SENDCHANGE: o aviso geral fazia o Explorador recalcular e desfazer
-        if SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut want as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok() {
-            *(l.0 as *mut bool) = true;
+        let result = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut want as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        // External writers can still race the call or change the area after this read;
+        // Windows does not provide an atomic compare-and-set operation here.
+        let mut after = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let verified = GetMonitorInfoW(hm, &mut after).as_bool() && after.rcMonitor == mi.rcMonitor;
+        if result.is_ok() && verified && after.rcWork == want {
+            let monitor = hm.0 as isize;
+            let mut state = WORK_AREA_STATE.lock().unwrap();
+            let prior_owner = state.owned.iter().find(|entry| entry.monitor == monitor && entry.bounds == mi.rcMonitor && entry.last == cur).copied();
+            state.owned.retain(|entry| entry.monitor != monitor);
+            state.owned.push(WorkAreaOwned { monitor, bounds: mi.rcMonitor, baseline: prior_owner.map_or(cur, |entry| entry.baseline), last: want });
+            (*(l.0 as *mut Vec<WorkAreaRollback>)).push(WorkAreaRollback { monitor, bounds: mi.rcMonitor, previous: cur, written: want, prior_owner });
         } else {
-            log!("área de trabalho: SPI_SETWORKAREA falhou");
+            let mut state = WORK_AREA_STATE.lock().unwrap();
+            state.owned.retain(|entry| entry.monitor != hm.0 as isize
+                || (verified && after.rcWork == cur && entry.bounds == mi.rcMonitor && entry.last == cur));
+            log!("área de trabalho: escrita não verificável ou alterada por outro processo: {:?}", result.err());
         }
         TRUE
     }
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut changed as *mut _ as isize));
     }
-    if !changed {
+    // FancyZones can appear after the last pre-write check. Roll back this
+    // pass before restoring any older reservations on the next invocation.
+    if WORK_AREA_DEGRADED.load(Ordering::Acquire) || fancyzones_active() {
+        WORK_AREA_DEGRADED.store(true, Ordering::Release);
+        let mut state = WORK_AREA_STATE.lock().unwrap();
+        let written_this_pass = changed.clone();
+        state.pending = changed;
+        state.attempts = 0;
+        if !state.pending.is_empty() { restored += unsafe { retry_work_area_rollback(&mut state) }; }
+        {
+            let pending_monitors: Vec<isize> = state.pending.iter().map(|item| item.monitor).collect();
+            let owned = std::mem::take(&mut state.owned);
+            for entry in owned {
+                if pending_monitors.contains(&entry.monitor) { state.owned.push(entry); }
+                else { state.pending.push(WorkAreaRollback {
+                    monitor: entry.monitor, bounds: entry.bounds, previous: entry.baseline,
+                    written: entry.last, prior_owner: None,
+                }); }
+            }
+            if !state.pending.is_empty() { restored += unsafe { retry_work_area_rollback(&mut state) }; }
+        }
+        // Notify once for this pass if a write survived failed rollback.
+        let still_written = written_this_pass.iter().any(|item| unsafe {
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            GetMonitorInfoW(HMONITOR(item.monitor as *mut _), &mut mi).as_bool()
+                && mi.rcMonitor == item.bounds && mi.rcWork == item.written
+        });
+        drop(state);
+        drop(_operation);
+        if restored > 0 { notify_fancyzones_work_area(); }
+        if restored > 0 || still_written { notify_work_area_windows(); }
         return;
     }
-    // FancyZones caches work areas and invalidates them on WM_SETTINGCHANGE / SPI_SETWORKAREA.
-    // Its SuperFancyZones tool window is hidden, so the visible/maximized window pass below
-    // never reaches it. Notify it once, after all monitors have been updated, without broadcasting
-    // to Explorer (which would recalculate and undo our reservations).
+    if changed.is_empty() && restored == 0 { return; }
+    drop(_operation);
+    if restored > 0 { notify_fancyzones_work_area(); }
+    notify_work_area_windows();
+}
+fn notify_fancyzones_work_area() {
     unsafe {
-        if let Ok(h) = FindWindowW(w!("SuperFancyZones"), None) {
-            if PostMessageW(h, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0)).is_err() {
-                log!("área de trabalho: aviso ao FancyZones falhou");
+        if let Ok(window) = FindWindowW(w!("SuperFancyZones"), None) {
+            // This hidden window is excluded from the visible maximized-window pass.
+            // Clear the error first because a timeout need not set it.
+            SetLastError(WIN32_ERROR(0));
+            if SendMessageTimeoutW(window, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0), SMTO_ABORTIFHUNG, 200, None).0 == 0 {
+                let error = GetLastError();
+                if error == ERROR_ACCESS_DENIED {
+                    log!("work area: FancyZones notification denied (possible UIPI integrity-level restriction): {:?}", error);
+                } else {
+                    log!("work area: FancyZones notification failed or timed out: {:?}", error);
+                }
             }
         }
     }
+}
+fn notify_work_area_windows() {
     // avisa só as janelas dos apps: o DefWindowProc reencaixa as maximizadas na área nova
     unsafe extern "system" fn cb2(h: HWND, _: LPARAM) -> BOOL {
         if !IsWindowVisible(h).as_bool() || apps::is_shell_window(h) {
@@ -1475,7 +1656,9 @@ pub fn apply_work_area() {
             return TRUE;
         }
         if IsZoomed(h).as_bool() && !palco::estacionada(h) {
-            let _ = SendMessageTimeoutW(h, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0), SMTO_ABORTIFHUNG, 200, None);
+            if SendMessageTimeoutW(h, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0), SMTO_ABORTIFHUNG, 200, None).0 == 0 {
+                log!("área de trabalho: não foi possível notificar janela {:?}", h);
+            }
         }
         TRUE
     }
@@ -1483,8 +1666,94 @@ pub fn apply_work_area() {
         let _ = EnumWindows(Some(cb2), LPARAM(0));
     }
 }
+fn restore_owned_work_areas() -> bool {
+    let operation = if CRASHED.load(Ordering::Relaxed) {
+        match WORK_AREA_OPERATION.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                log!("work area: skipping crash restoration because the operation lock is unavailable");
+                return false;
+            }
+        }
+    } else {
+        WORK_AREA_OPERATION.lock().unwrap()
+    };
+    let mut restored = false;
+    for pass in 0..8 {
+        {
+            let mut state = WORK_AREA_STATE.lock().unwrap();
+            // Pending rollbacks can reinstate prior ownership, so resolve them first.
+            if !state.pending.is_empty() {
+                restored |= unsafe { retry_work_area_rollback(&mut state) } > 0;
+            }
+            {
+                let pending_monitors: Vec<isize> = state.pending.iter().map(|item| item.monitor).collect();
+                let owned = std::mem::take(&mut state.owned);
+                for entry in owned {
+                    if pending_monitors.contains(&entry.monitor) { state.owned.push(entry); }
+                    else { state.pending.push(WorkAreaRollback {
+                        monitor: entry.monitor, bounds: entry.bounds, previous: entry.baseline,
+                        written: entry.last, prior_owner: None,
+                    }); }
+                }
+                if !state.pending.is_empty() {
+                    restored |= unsafe { retry_work_area_rollback(&mut state) } > 0;
+                }
+            }
+            if state.pending.is_empty() && state.owned.is_empty() { break; }
+            if pass == 7 {
+                for item in &state.pending {
+                    log!("área de trabalho: reversão pendente no monitor {}: {},{}-{},{}", item.monitor, item.written.left, item.written.top, item.written.right, item.written.bottom);
+                }
+                for item in &state.owned {
+                    log!("área de trabalho: restauração pendente no monitor {}: {},{}-{},{}", item.monitor, item.last.left, item.last.top, item.last.right, item.last.bottom);
+                }
+            }
+        }
+        if pass < 7 { std::thread::sleep(std::time::Duration::from_millis(100 * (pass + 1))); }
+    }
+    drop(operation);
+    restored
+}
+// Explorer and ShowWindowAsync can update rcWork after restoration returns.
+// Require a quiet interval after Explorer responds, with a fixed deadline.
+fn wait_for_taskbar_work_areas(explorer: Option<std::sync::mpsc::Receiver<()>>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    let explorer_ready = match explorer {
+        Some(done) => match done.recv_timeout(std::time::Duration::from_millis(700)) {
+            Ok(()) => true,
+            Err(_) => {
+                log!("work area: timed out waiting for Explorer taskbar notification");
+                false
+            }
+        },
+        None => true,
+    };
+    unsafe extern "system" fn collect(hm: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let areas = &mut *(data.0 as *mut Vec<(isize, RECT, RECT)>);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(hm, &mut info).as_bool() { return FALSE; }
+        areas.push((hm.0 as isize, info.rcMonitor, info.rcWork));
+        TRUE
+    }
+    let mut previous = Vec::new();
+    let mut stable_since = std::time::Instant::now();
+    while std::time::Instant::now() < deadline {
+        let mut areas = Vec::new();
+        let ok = unsafe { EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut areas as *mut _ as isize)).as_bool() };
+        areas.sort_by_key(|area| area.0);
+        if !ok || areas.is_empty() || areas != previous {
+            stable_since = std::time::Instant::now();
+            previous = if ok { areas } else { Vec::new() };
+        } else if explorer_ready && stable_since.elapsed() >= std::time::Duration::from_millis(300) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    log!("work area: timed out waiting for taskbar work areas to stabilize");
+}
 fn restore() {
-    if QUITTING.swap(true, Ordering::Relaxed) {
+    if QUITTING.swap(true, Ordering::AcqRel) {
         return;
     }
     tray::stop();
@@ -1506,22 +1775,15 @@ fn restore() {
     palco::stop();
     genio::stop();
     notificacoes::stop();
+    let restored = restore_owned_work_areas();
     show_taskbars();
-    secondary_taskbars_restore();
-    unsafe {
-        // os outros monitores voltam inteiros
-        unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, _: LPARAM) -> BOOL {
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if GetMonitorInfoW(hm, &mut mi).as_bool() && mi.dwFlags & MONITORINFOF_PRIMARY == 0 {
-                let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut mi.rcMonitor as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-            }
-            TRUE
-        }
-        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(0));
-        let mut ow = *ORIG_WORK.lock().unwrap();
-        let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut ow as *mut _ as *mut _), SPIF_SENDCHANGE);
+    let explorer = secondary_taskbars_restore();
+    if restored {
+        wait_for_taskbar_work_areas(explorer);
+        notify_fancyzones_work_area();
+        notify_work_area_windows();
     }
-    log!("saindo: barra do Windows e área de trabalho devolvidas");
+    log!("saindo: barra do Windows devolvida; áreas próprias de trabalho restauradas quando possível");
 }
 /// saindo de verdade (não o reiniciar): a Captura residente e o Finder reserva fecham; as pastas voltam ao Explorador
 fn sai_por_inteiro() {
