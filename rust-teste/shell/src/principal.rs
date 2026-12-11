@@ -1739,7 +1739,7 @@ fn wait_for_taskbar_work_areas(explorer: Option<std::sync::mpsc::Receiver<()>>) 
     let mut previous = Vec::new();
     let mut stable_since = std::time::Instant::now();
     while std::time::Instant::now() < deadline {
-        let mut areas = Vec::new();
+        let mut areas: Vec<(isize, RECT, RECT)> = Vec::new();
         let ok = unsafe { EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut areas as *mut _ as isize)).as_bool() };
         areas.sort_by_key(|area| area.0);
         if !ok || areas.is_empty() || areas != previous {
