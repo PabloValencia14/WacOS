@@ -74,7 +74,6 @@ struct WorkAreaRollback { monitor: isize, bounds: RECT, previous: RECT, written:
 struct WorkAreaState { owned: Vec<WorkAreaOwned>, pending: Vec<WorkAreaRollback>, attempts: u32, retry_at: u32 }
 static WORK_AREA_OPERATION: Mutex<()> = Mutex::new(());
 static WORK_AREA_STATE: Mutex<WorkAreaState> = Mutex::new(WorkAreaState { owned: Vec::new(), pending: Vec::new(), attempts: 0, retry_at: 0 });
-static WORK_AREA_DEGRADED: AtomicBool = AtomicBool::new(false);
 static HIDDEN_BARS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static WM_SHELLHOOK: AtomicU32 = AtomicU32::new(0);
 // estado do gancho do teclado (só a thread do gancho mexe)
@@ -1381,10 +1380,11 @@ fn secondary_taskbars_restore() -> Option<std::sync::mpsc::Receiver<()>> {
 }
 /// a área de trabalho de um monitor: a barra de menus em cima e o Dock na borda dele
 pub fn work_area_for(hm: HMONITOR) -> RECT {
-    if WORK_AREA_DEGRADED.load(Ordering::Acquire) || fancyzones_active() {
-        unsafe {
+    unsafe {
+        if FindWindowW(w!("SuperFancyZones"), None).is_ok() {
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             if GetMonitorInfoW(hm, &mut mi).as_bool() { return mi.rcWork; }
+            return RECT::default();
         }
     }
     desired_work_area_for(hm)
@@ -1483,9 +1483,6 @@ unsafe fn retry_work_area_rollback(state: &mut WorkAreaState) -> usize {
     state.retry_at = GetTickCount().wrapping_add(1000u32.saturating_mul(state.attempts.min(5)));
     restored
 }
-fn fancyzones_active() -> bool {
-    unsafe { FindWindowW(w!("SuperFancyZones"), None).is_ok() }
-}
 pub fn apply_work_area() {
     if QUITTING.load(Ordering::Relaxed) || shell::foto() {
         return;
@@ -1499,65 +1496,38 @@ pub fn apply_work_area() {
     let mut restored = 0;
     {
         let mut state = WORK_AREA_STATE.lock().unwrap();
-        let compatible = fancyzones_active();
-        if compatible { WORK_AREA_DEGRADED.store(true, Ordering::Release); }
         if !state.pending.is_empty() {
             if unsafe { (GetTickCount().wrapping_sub(state.retry_at) as i32) >= 0 } {
                 restored += unsafe { retry_work_area_rollback(&mut state) };
             }
         }
-        if compatible {
-            // Rollbacks must finish first: they may reinstate a prior owner.
-            // Restore only areas that still match our last write and monitor.
-            let pending_monitors: Vec<isize> = state.pending.iter().map(|item| item.monitor).collect();
-            let owned = std::mem::take(&mut state.owned);
-            for entry in owned {
-                if pending_monitors.contains(&entry.monitor) { state.owned.push(entry); }
-                else { state.pending.push(WorkAreaRollback {
-                    monitor: entry.monitor, bounds: entry.bounds, previous: entry.baseline,
-                    written: entry.last, prior_owner: None,
-                }); }
-            }
-            if !state.pending.is_empty() {
-                state.attempts = 0;
-                restored += unsafe { retry_work_area_rollback(&mut state) };
-            }
-            drop(state);
-            drop(_operation);
-            if restored > 0 { notify_fancyzones_work_area(); notify_work_area_windows(); }
-            return;
-        }
         if !state.pending.is_empty() {
             drop(state);
             drop(_operation);
             if restored > 0 { notify_fancyzones_work_area(); notify_work_area_windows(); }
             return;
         }
-        WORK_AREA_DEGRADED.store(false, Ordering::Release);
     }
-    // Keep each previous area so a race with FancyZones can be rolled back
-    // without overwriting a subsequent change made by another program.
+    // Track verified writes so consumers can be notified after the operation.
     let mut changed: Vec<WorkAreaRollback> = Vec::new();
     unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
-        // Stop enumeration if FancyZones starts during this pass. Check again
-        // immediately before writing to narrow the remaining race.
-        if fancyzones_active() {
-            WORK_AREA_DEGRADED.store(true, Ordering::Release);
-            return FALSE;
-        }
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(hm, &mut mi).as_bool() {
             return TRUE;
         }
         let mut want = desired_work_area_for(hm);
+        let bounds = mi.rcMonitor;
+        if want.right <= want.left || want.bottom <= want.top
+            || want.left < bounds.left || want.top < bounds.top
+            || want.right > bounds.right || want.bottom > bounds.bottom {
+            log!("área de trabalho: retângulo inválido ou fora do monitor; ignorado");
+            return TRUE;
+        }
         let cur = mi.rcWork;
         if want == cur {
             return TRUE;
         }
-        if QUITTING.load(Ordering::Acquire) || fancyzones_active() {
-            WORK_AREA_DEGRADED.store(true, Ordering::Release);
-            return FALSE;
-        }
+        if QUITTING.load(Ordering::Acquire) { return FALSE; }
         log!("área de trabalho estava {},{}-{},{}; agora {},{}-{},{}", cur.left, cur.top, cur.right, cur.bottom, want.left, want.top, want.right, want.bottom);
         // Recheck immediately before the write to avoid overwriting a change
         // observed since enumeration. External writers can still race the call.
@@ -1590,42 +1560,9 @@ pub fn apply_work_area() {
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut changed as *mut _ as isize));
     }
-    // FancyZones can appear after the last pre-write check. Roll back this
-    // pass before restoring any older reservations on the next invocation.
-    if WORK_AREA_DEGRADED.load(Ordering::Acquire) || fancyzones_active() {
-        WORK_AREA_DEGRADED.store(true, Ordering::Release);
-        let mut state = WORK_AREA_STATE.lock().unwrap();
-        let written_this_pass = changed.clone();
-        state.pending = changed;
-        state.attempts = 0;
-        if !state.pending.is_empty() { restored += unsafe { retry_work_area_rollback(&mut state) }; }
-        {
-            let pending_monitors: Vec<isize> = state.pending.iter().map(|item| item.monitor).collect();
-            let owned = std::mem::take(&mut state.owned);
-            for entry in owned {
-                if pending_monitors.contains(&entry.monitor) { state.owned.push(entry); }
-                else { state.pending.push(WorkAreaRollback {
-                    monitor: entry.monitor, bounds: entry.bounds, previous: entry.baseline,
-                    written: entry.last, prior_owner: None,
-                }); }
-            }
-            if !state.pending.is_empty() { restored += unsafe { retry_work_area_rollback(&mut state) }; }
-        }
-        // Notify once for this pass if a write survived failed rollback.
-        let still_written = written_this_pass.iter().any(|item| unsafe {
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            GetMonitorInfoW(HMONITOR(item.monitor as *mut _), &mut mi).as_bool()
-                && mi.rcMonitor == item.bounds && mi.rcWork == item.written
-        });
-        drop(state);
-        drop(_operation);
-        if restored > 0 { notify_fancyzones_work_area(); }
-        if restored > 0 || still_written { notify_work_area_windows(); }
-        return;
-    }
     if changed.is_empty() && restored == 0 { return; }
     drop(_operation);
-    if restored > 0 { notify_fancyzones_work_area(); }
+    notify_fancyzones_work_area();
     notify_work_area_windows();
 }
 fn notify_fancyzones_work_area() {

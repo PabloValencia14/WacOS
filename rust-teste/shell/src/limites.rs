@@ -68,7 +68,8 @@ fn slide_thread(h: isize, from: RECT, to: RECT) {
             let u = ((anim::now() - t0) / 180.0).min(1.0);
             let e = 1.0 - (1.0 - u).powi(3); // desacelera no fim
             let lerp = |a: i32, b: i32| (a as f64 + (b - a) as f64 * e).round() as i32;
-            if !IsWindow(hw).as_bool() || IsZoomed(hw).as_bool() || IsIconic(hw).as_bool() {
+            if !IsWindow(hw).as_bool() || IsZoomed(hw).as_bool() || IsIconic(hw).as_bool()
+                || crate::encaixe::fancyzones_active() {
                 break;
             }
             let (l, t, r, b) = (lerp(from.left, to.left), lerp(from.top, to.top), lerp(from.right, to.right), lerp(from.bottom, to.bottom));
@@ -160,6 +161,9 @@ fn defer_fancyzones_check(h: HWND) {
 }
 /// na_hora = janela que acabou de aparecer: vai direto para o lugar (issue #29)
 fn clamp(h: HWND, na_hora: bool) {
+    if crate::encaixe::fancyzones_active() {
+        return;
+    }
     // A startup/global recheck must not overtake the deferred FancyZones drop check either.
     let key = h.0 as isize;
     if let Some((at, token)) = s().fancyzones_pending.get(&key).copied() {
@@ -265,9 +269,8 @@ unsafe extern "system" fn on_move_end(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i3
         return;
     }
     if !h.0.is_null() && IsWindow(h).as_bool() && crate::encaixe::fancyzones_active() {
-        // Out-of-context delivery can precede FancyZones stamping its zone property. Check on the next
-        // timer tick, also covering Shift pressed after drag start or released before the drop.
-        defer_fancyzones_check(h);
+        // Do not schedule a later correction for a drop owned by FancyZones.
+        cancel_window_checks(h);
         return;
     }
     if !crate::encaixe::vai_encaixar(h) {
@@ -418,10 +421,13 @@ pub fn stop() {
 /// maximizada por cima da barra de menus e do Dock (issue #24): volta para a área de trabalho, com as bordas invisíveis
 /// para fora; até 3 vezes a cada maximizar, e quem volta exatamente para onde estava insiste no lugar dele
 pub fn maximizada(h: HWND) {
+    if h.0.is_null() || shell::setting("limitar_janelas", "1") != "1" || crate::encaixe::fancyzones_active() {
+        return;
+    }
     let st = s();
     let k = h.0 as isize;
     unsafe {
-        if h.0.is_null() {
+        if !IsWindow(h).as_bool() || fancyzones_zoned(h) {
             return;
         }
         // Saindo de maximizada (duplo clique na barra, botão de restaurar): a janela volta para o tamanho "normal" que o app

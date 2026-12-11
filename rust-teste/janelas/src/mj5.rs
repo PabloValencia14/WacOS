@@ -55,11 +55,61 @@ pub fn refaz_barra(h: HWND) {
         let _ = SetWindowPos(h, None, 0, 0, wr.right - wr.left, wr.bottom - wr.top, f);
     }
 }
+static FANCYZONES_RESPECT: AtomicBool = AtomicBool::new(true);
+static FANCYZONES_SETTINGS_AT: AtomicU32 = AtomicU32::new(0);
+static FANCYZONES_SETTINGS_LOADING: AtomicBool = AtomicBool::new(false);
+fn refresh_fancyzones_setting() {
+    FANCYZONES_RESPECT.store(comum::ajustes::setting("encaixe_respeitar_fancyzones", "1") != "0", Ordering::SeqCst);
+}
+unsafe fn respecting_fancyzones() -> bool {
+    use comum::windows::Win32::Foundation::ERROR_NO_MORE_FILES;
+    use comum::windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    static LAST_CHECK: AtomicU64 = AtomicU64::new(u64::MAX);
+    // 0: absent, 1: present, 2: enumeration failed (fail safe).
+    static STATUS: AtomicU32 = AtomicU32::new(0);
+    let now_process = GetTickCount64();
+    let previous = LAST_CHECK.load(Ordering::Acquire);
+    let cached_status = STATUS.load(Ordering::Relaxed);
+    let ttl = if cached_status == 1 { 5000 } else { 350 };
+    let status = if previous != u64::MAX && now_process.saturating_sub(previous) < ttl {
+        cached_status
+    } else {
+        let mut status = 2;
+        if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            if Process32FirstW(snapshot, &mut entry).is_ok() {
+                loop {
+                    let n = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                    if String::from_utf16_lossy(&entry.szExeFile[..n]).eq_ignore_ascii_case("PowerToys.FancyZones.exe") {
+                        status = 1;
+                        break;
+                    }
+                    if let Err(error) = Process32NextW(snapshot, &mut entry) {
+                        if error.code() == ERROR_NO_MORE_FILES.to_hresult() { status = 0; }
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snapshot);
+        }
+        STATUS.store(status, Ordering::Relaxed);
+        LAST_CHECK.store(now_process, Ordering::Release);
+        status
+    };
+    if status == 0 { return false; }
+    let now = tick() | 1;
+    let at = FANCYZONES_SETTINGS_AT.load(Ordering::SeqCst);
+    if at == 0 || now.wrapping_sub(at) >= 3000 {
+        FANCYZONES_SETTINGS_AT.store(now, Ordering::SeqCst);
+        no_pool(refresh_fancyzones_setting, &FANCYZONES_SETTINGS_LOADING);
+    }
+    status == 2 || FANCYZONES_RESPECT.load(Ordering::SeqCst)
+}
 /// arrastando: a janela não sobe por cima da barra de menus (como no Mac)
 pub unsafe fn clamp_top_drag(h: HWND, r: *mut RECT) -> bool {
     // FancyZones assigns its window property only after a drop, so do not
-    // constrain even the first drag while its controller window exists.
-    if FindWindowW(w!("SuperFancyZones"), None).is_ok() {
+    // constrain even the first drag while its process is active.
+    if respecting_fancyzones() {
         return false;
     }
     let rr_ = &mut *r;
@@ -400,6 +450,7 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
             WM_ENTERSIZEMOVE => {
                 i.moving = true;
                 i.move_start = win_rect(h);
+                let _ = RemovePropW(h, w!("MacJanelaFancyZonesDrag"));
                 if i.custom || !pinta_barra_na_faixa(h) {
                     hide_corners(i); // a moldura atrasaria um quadro atrás da janela; volta no fim
                 }
@@ -407,6 +458,19 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                 DefSubclassProc(h, m, w_, l)
             }
             WM_MOVING => {
+                if l.0 == 0 {
+                    return DefSubclassProc(h, m, w_, l);
+                }
+                if respecting_fancyzones() {
+                    let _ = SetPropW(h, w!("MacJanelaFancyZonesDrag"), HANDLE(1 as *mut _));
+                    let mut current = RECT::default();
+                    if i.move_start.right > i.move_start.left && i.move_start.bottom > i.move_start.top
+                        && GetWindowRect(h, &mut current).is_ok()
+                        && (current.left != i.move_start.left || current.top != i.move_start.top) {
+                        i.tiled = false;
+                    }
+                    return DefSubclassProc(h, m, w_, l);
+                }
                 // o encaixe nas bordas (prévia e soltar) é do Shell, igual para todas as janelas
                 let clamped = l.0 != 0 && clamp_top_drag(h, l.0 as *mut RECT);
                 // arrastou uma janela encaixada ou ampliada: volta ao tamanho de antes, presa no mesmo ponto do mouse
@@ -437,6 +501,13 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                 // o usuário arrastou ou redimensionou
                 i.moving = false;
                 let wr = win_rect(h);
+                let delegated = !RemovePropW(h, w!("MacJanelaFancyZonesDrag")).is_invalid();
+                let mut actual = RECT::default();
+                if delegated && i.move_start.right > i.move_start.left && i.move_start.bottom > i.move_start.top
+                    && GetWindowRect(h, &mut actual).is_ok()
+                    && (actual.left != i.move_start.left || actual.top != i.move_start.top) {
+                    i.tiled = false;
+                }
                 let moved = wr.right - wr.left == i.move_start.right - i.move_start.left && wr.bottom - wr.top == i.move_start.bottom - i.move_start.top;
                 if i.zoomed {
                     let z = zoom_rect(i);
@@ -1184,7 +1255,7 @@ pub unsafe extern "system" fn leve_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM, 
         }
         // arrastar pela barra um app de barra própria maximizado: sai do maximizado e segue o ponteiro (só quando o Snap do
         // Windows está desligado; ligado, ele mesmo faz)
-        if m == WM_NCLBUTTONDOWN && w_.0 as u32 == HTCAPTION && zoomed(h) {
+        if m == WM_NCLBUTTONDOWN && w_.0 as u32 == HTCAPTION && zoomed(h) && !respecting_fancyzones() {
             let mut arranjo = BOOL(1);
             let _ = SystemParametersInfoW(SPI_GETWINARRANGING, 0, Some(&mut arranjo as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
             let p = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };

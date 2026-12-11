@@ -51,37 +51,53 @@ fn use_windows_snap() -> bool {
     shell::setting("encaixe_windows", "0") == "1"
 }
 pub(crate) fn fancyzones_active() -> bool {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Mutex;
+
     if shell::setting("encaixe_respeitar_fancyzones", "1") == "0" {
         return false;
     }
-    static LAST_CHECK: AtomicU64 = AtomicU64::new(0);
-    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    // Serialize refreshes without blocking hooks or animation threads. An in-progress
+    // refresh, a poisoned cache, or an enumeration error must yield to FancyZones.
+    static CACHE: Mutex<Option<(u64, bool, u64)>> = Mutex::new(None);
+    let Ok(mut cache) = CACHE.try_lock() else { return true; };
     let now = unsafe { GetTickCount64() };
-    let prev = LAST_CHECK.load(Ordering::Relaxed);
-    if ACTIVE.load(Ordering::Relaxed) && now.saturating_sub(prev) < 5000 {
-        return true;
-    }
-    LAST_CHECK.store(now, Ordering::Relaxed);
-    let mut found = false;
-    unsafe {
-        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut ok = Process32FirstW(snap, &mut pe).is_ok();
-            while ok {
-                let n = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
-                let exe = String::from_utf16_lossy(&pe.szExeFile[..n]);
-                if exe.eq_ignore_ascii_case("PowerToys.FancyZones.exe") {
-                    found = true;
-                    break;
-                }
-                ok = Process32NextW(snap, &mut pe).is_ok();
-            }
-            let _ = CloseHandle(snap);
+    if let Some((checked, active, ttl)) = *cache {
+        if now.saturating_sub(checked) < ttl {
+            return active;
         }
     }
-    ACTIVE.store(found, Ordering::Relaxed);
-    found
+
+    let detected = unsafe {
+        match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            Err(_) => None,
+            Ok(snap) => {
+                let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+                let mut next = Process32FirstW(snap, &mut pe);
+                let result = loop {
+                    match next {
+                        Ok(()) => {
+                            let n = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                            let exe = String::from_utf16_lossy(&pe.szExeFile[..n]);
+                            if exe.eq_ignore_ascii_case("PowerToys.FancyZones.exe") {
+                                break Some(true);
+                            }
+                            next = Process32NextW(snap, &mut pe);
+                        }
+                        // HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES) means enumeration completed.
+                        Err(error) if error.code().0 == 0x80070012u32 as i32 => break Some(false),
+                        Err(_) => break None,
+                    }
+                };
+                let _ = CloseHandle(snap);
+                result
+            }
+        }
+    };
+    let active = detected.unwrap_or(true);
+    let ttl = if detected == Some(true) { 5000 } else { 350 };
+    *cache = Some((unsafe { GetTickCount64() }, active, ttl));
+    active
 }
 fn enabled() -> bool {
     windows_snap_on() && !use_windows_snap()
@@ -257,6 +273,7 @@ fn hide() {
     st.alpha = 0;
     if !st.prev.0.is_null() {
         unsafe {
+            ui::frame_clock(st.prev, WM_EN_FRAME, false);
             let _ = ShowWindow(st.prev, SW_HIDE);
         }
     }
@@ -328,7 +345,23 @@ fn apply(h: HWND, kind: i32, t: RECT, start: RECT) {
 }
 unsafe extern "system" fn timer_proc(_: HWND, _: u32, _: usize, _: u32) {
     let st = s();
+    if fancyzones_active() {
+        if st.timer != 0 {
+            let _ = KillTimer(None, st.timer);
+            st.timer = 0;
+        }
+        st.drag = HWND::default();
+        ULTIMO_ARRASTO.store(0, std::sync::atomic::Ordering::Relaxed);
+        hide();
+        return;
+    }
     if st.drag.0.is_null() || !IsWindow(st.drag).as_bool() {
+        if st.timer != 0 {
+            let _ = KillTimer(None, st.timer);
+            st.timer = 0;
+        }
+        st.drag = HWND::default();
+        ULTIMO_ARRASTO.store(0, std::sync::atomic::Ordering::Relaxed);
         hide();
         return;
     }
@@ -398,6 +431,10 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32,
         }
         let d = std::mem::take(&mut st.drag);
         hide();
+        if fancyzones_active() {
+            ULTIMO_ARRASTO.store(0, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         if !IsWindow(d).as_bool() {
             return;
         }
