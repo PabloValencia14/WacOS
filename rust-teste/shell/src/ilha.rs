@@ -257,9 +257,7 @@ const HUB_DETAIL_TOTAL_H: f32 = HUB_DETAIL_BAR_H + HUB_DETAIL_BODY_H;
 const PANEL_CONTENT_TOP_INSET: f32 = 48.0;
 /// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; o painel respeita o limite de área disponível
 fn wmax() -> f32 {
-    let panel_max = if notch() && ia().grande { 880.0f32.max(panel_w() + 78.0) } else if ia().grande { WMAX0.max(panel_w() + 78.0) } else { WMAX0 };
-    let peripherals = idle_peripheral_width();
-    if peripherals > 0.0 { panel_max.max(496.0 + 2.0 * peripherals) } else { panel_max }
+    if notch() && ia().grande { 880.0f32.max(panel_w() + 78.0) } else if ia().grande { WMAX0.max(panel_w() + 78.0) } else { WMAX0 }
 }
 fn hmax() -> f32 {
     if ia().grande {
@@ -2342,9 +2340,7 @@ fn size_of(m: Mode) -> Size {
         let h = st.bar_pt;
         if m == Mode::Idle {
             let left_wing = if t3_active() { 162.0 } else { idle_slot_width(true) };
-            // The window is centered, so each peripheral needs room on both sides
-            // to extend the right wing without covering the fixed center notch.
-            let wings = left_wing + idle_slot_width(false) + 2.0 * idle_peripheral_width();
+            let wings = left_wing + idle_slot_width(false);
             return sz(NOTCH_W + wings + pv + t3w, h, 6.0, 14.0);
         }
         if m == Mode::Media {
@@ -8722,20 +8718,6 @@ mod menu_status_tests {
 fn idle_weather() -> bool {
     shell::setting("ilha_idle_weather", "1") != "0"
 }
-fn periph_in_notch() -> bool {
-    shell::setting("ilha", "0") == "1"
-        && notch()
-        && shell::setting("ilha_perifericos", "0") == "1"
-}
-const IDLE_PERIPHERAL_WIDTH: f32 = 64.0;
-const IDLE_PERIPHERAL_LIMIT: usize = 3;
-fn idle_peripheral_width() -> f32 {
-    if periph_in_notch() {
-        crate::perifericos::list().len().min(IDLE_PERIPHERAL_LIMIT) as f32 * IDLE_PERIPHERAL_WIDTH
-    } else {
-        0.0
-    }
-}
 fn idle_pc_battery() -> bool {
     shell::setting("ilha_idle_pc_battery", "1") != "0" && s().has_battery && (0..=100).contains(&s().bat_pct)
 }
@@ -8833,37 +8815,6 @@ unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         let _ = draw_idle_slot(dc, br, slot_box, cy, true);
     }
     let _ = draw_idle_slot(dc, br, slot_box, cy, false);
-    if periph_in_notch() {
-        crate::perifericos::refresh();
-        let f = fonts();
-        let mut px = slot_box.right - idle_slot_width(false) - 4.0;
-        let mut peripherals = crate::perifericos::list();
-        peripherals.sort_by_key(|p| p.kind != crate::perifericos::Kind::Mouse);
-        for p in peripherals.into_iter().take(IDLE_PERIPHERAL_LIMIT) {
-            let ink = if p.battery <= 20 { ORANGE } else { WHITE };
-            let pct = format!("{}%", p.battery);
-            let tw = ui::text_width(&f.small_r, &pct);
-            text(dc, br, &pct, &f.small_r, rf(px - tw, cy - 8.0, px, cy + 8.0), ink);
-            let ibox = around(px - tw - 5.0 - 7.5, cy, 15.0, 12.0);
-            match p.kind {
-                crate::perifericos::Kind::Mouse => sym(dc, br, "computermouse.fill", ibox, ink),
-                crate::perifericos::Kind::Keyboard => sym(dc, br, "keyboard.fill", ibox, ink),
-                crate::perifericos::Kind::Headphones => sym(dc, br, "headphones", ibox, ink),
-                crate::perifericos::Kind::Earbuds => match p.ear_side {
-                    crate::perifericos::EarSide::Both => sym(dc, br, "airpods.gen3", ibox, ink),
-                    crate::perifericos::EarSide::Left => {
-                        let _ = br.SetColor(&ink);
-                        let _ = comum::simbolo::draw_camadas(dc, "airpods.gen3", ibox, br, &[4, 5, 6, 7], 0.25);
-                    }
-                    crate::perifericos::EarSide::Right => {
-                        let _ = br.SetColor(&ink);
-                        let _ = comum::simbolo::draw_camadas(dc, "airpods.gen3", ibox, br, &[0, 1, 2, 3], 0.25);
-                    }
-                },
-            }
-            px -= IDLE_PERIPHERAL_WIDTH;
-        }
-    }
 }
 
 static BORING_BATTERY_DETAILS: AtomicBool = AtomicBool::new(false);
@@ -9137,8 +9088,14 @@ struct BoringBatteryTile {
     right_level: Option<i32>,
     ear: u8, // 0 generic, 1 left, 2 right, 3 both, 4 case
 }
+fn peripherals_enabled_in_notch() -> bool {
+    shell::setting("ilha", "0") == "1"
+        && notch()
+        && shell::setting("ilha_perifericos", "0") == "1"
+}
 fn boring_battery_tiles() -> Vec<BoringBatteryTile> {
     let mut tiles = Vec::new();
+    if !peripherals_enabled_in_notch() { return tiles; }
     if crate::shell::foto() {
         if crate::foto::exemplo() {
             tiles.push(BoringBatteryTile { name: "Example earbuds".into(), part: String::new(), level: 78, icon: None, right_level: Some(56), ear: 3 });
@@ -9486,7 +9443,7 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let y = b.top + 12.0 - scroll;
     add_hit(HitId::Painel, rf(l, y, r, y + 133.0), HUB_MUSIC_ARG);
     let art = rf(l + 5.0, y + 5.0, l + 95.0, y + 95.0);
-    boring_music_waves(dc, rf(l, y, full_r, y + 133.0));
+    boring_music_waves(dc, rf(l, y, r, y + 133.0));
     if !boring_art_morph_active() { draw_art(dc, br, art, 13.0); }
     if st.m.has { add_hit(HitId::Art, art, 0); }
     let x = l + 110.0;
@@ -11865,7 +11822,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         0x0219 => {
             // Invalidate connected-device batteries after PnP arrival or removal.
-            if (wp.0 == 0x8000 || wp.0 == 0x8004) && periph_in_notch() {
+            if (wp.0 == 0x8000 || wp.0 == 0x8004) && peripherals_enabled_in_notch() {
                 crate::perifericos::invalidate();
                 crate::perifericos::refresh();
             }

@@ -637,7 +637,7 @@ pub fn ilha_dinamica() -> Page {
                 "Show connected peripheral batteries",
                 is1("ilha_perifericos", "0"),
                 flag_set_rb("ilha_perifericos"),
-                "Show battery levels for connected Bluetooth and supported 2.4 GHz USB peripherals when the right idle slot is free.",
+                "Show battery levels for connected Bluetooth and supported 2.4 GHz USB peripherals in the expanded battery view.",
             ));
             if setting("ilha_perifericos", "0") == "1" {
                 if let Some(known_path) = comum::ajustes::caminho_padrao()
