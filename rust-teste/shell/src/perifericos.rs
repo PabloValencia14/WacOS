@@ -513,6 +513,14 @@ unsafe fn open_hid(path: &[u16], rw: bool) -> HANDLE {
     .unwrap_or(INVALID_HANDLE_VALUE)
 }
 
+unsafe fn cancel_hid_io_and_wait(h: HANDLE, overlapped: &OVERLAPPED) {
+    // CancelIoEx requests cancellation but does not wait for it to finish. Keep the
+    // OVERLAPPED and event alive until the operation has actually completed.
+    let _ = CancelIoEx(h, Some(overlapped));
+    let mut transferred = 0u32;
+    let _ = GetOverlappedResult(h, overlapped, &mut transferred, true);
+}
+
 unsafe fn hid_write_read(h: HANDLE, out_rep: &[u8], in_len: usize, match_idx: u8, match_feat_or_sw: u8) -> Option<Vec<u8>> {
     if in_len == 0 || out_rep.is_empty() {
         return None;
@@ -526,8 +534,8 @@ unsafe fn hid_write_read(h: HANDLE, out_rep: &[u8], in_len: usize, match_idx: u8
             let _ = CloseHandle(ev);
             return None;
         }
-        if WaitForSingleObject(ev, 110) != WAIT_OBJECT_0 {
-            let _ = CancelIoEx(h, Some(&ov_w));
+        if WaitForSingleObject(ev, 250) != WAIT_OBJECT_0 {
+            cancel_hid_io_and_wait(h, &ov_w);
             let _ = CloseHandle(ev);
             return None;
         }
@@ -547,8 +555,8 @@ unsafe fn hid_write_read(h: HANDLE, out_rep: &[u8], in_len: usize, match_idx: u8
             if GetLastError() != ERROR_IO_PENDING {
                 break;
             }
-            if WaitForSingleObject(ev, 100) != WAIT_OBJECT_0 {
-                let _ = CancelIoEx(h, Some(&ov_r));
+            if WaitForSingleObject(ev, 250) != WAIT_OBJECT_0 {
+                cancel_hid_io_and_wait(h, &ov_r);
                 break;
             }
             if GetOverlappedResult(h, &ov_r, &mut read_n, false).is_err() {
