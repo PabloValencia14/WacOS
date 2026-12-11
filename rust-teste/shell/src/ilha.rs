@@ -3622,6 +3622,11 @@ unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, r:
         draw_flow_logo(dc, br, r);
         return;
     }
+    if name.starts_with("tabler.") {
+        let fallback = if name == "tabler.keyboard" { 0xE765 } else { 0xE702 };
+        central::sym(dc, br, name, fallback, r, tinta(&c));
+        return;
+    }
     simbolo::draw(&dc.cast().unwrap(), name, r, &br.cast().unwrap());
 }
 fn around(cx: f32, cy: f32, w: f32, h: f32) -> RectF {
@@ -9127,10 +9132,21 @@ fn boring_battery_tiles() -> Vec<BoringBatteryTile> {
         }
         return tiles;
     }
+    crate::perifericos::refresh();
+    let peripherals = crate::perifericos::list();
     for device in central::bluetooth_batteries() {
+        // Reuse the PnP-backed classification, including model names such as BT5.0 KB.
+        let id = format!("bt:{:012x}", device.address);
+        let icon = match peripherals.iter().find(|p| p.id == id).map(|p| p.kind) {
+            Some(crate::perifericos::Kind::Keyboard) => "tabler.keyboard",
+            Some(crate::perifericos::Kind::Mouse) => "tabler.mouse",
+            Some(crate::perifericos::Kind::Headphones) => "tabler.headphones",
+            Some(crate::perifericos::Kind::Earbuds) => "tabler.device-airpods",
+            None => central::bt_device_symbol(&device.name),
+        };
         if device.parts.is_empty() {
             if (0..=100).contains(&device.battery) {
-                tiles.push(BoringBatteryTile { name: device.name, part: String::new(), level: device.battery, icon: Some("battery.50percent"), right_level: None, ear: 0 });
+                tiles.push(BoringBatteryTile { name: device.name, part: String::new(), level: device.battery, icon: Some(icon), right_level: None, ear: 0 });
             }
             continue;
         }
@@ -9144,7 +9160,10 @@ fn boring_battery_tiles() -> Vec<BoringBatteryTile> {
                 "left" | "left earbud" | "left headphone" => left = Some(part.level),
                 "right" | "right earbud" | "right headphone" => right = Some(part.level),
                 "case" | "charging case" => case = Some(part.level),
-                _ => tiles.push(BoringBatteryTile { name: device.name.clone(), part: if lower.is_empty() { format!("{} {}", tr("Bateria"), i + 1) } else { part.label.clone() }, level: part.level, icon: Some("battery.50percent"), right_level: None, ear: 0 }),
+                _ => {
+                    // A generic GATT battery label describes this device's charge, not another accessory.
+                    tiles.push(BoringBatteryTile { name: device.name.clone(), part: if lower.is_empty() { format!("{} {}", tr("Bateria"), i + 1) } else { part.label.clone() }, level: part.level, icon: Some(icon), right_level: None, ear: 0 });
+                }
             }
         }
         match (left, right) {
@@ -9437,8 +9456,9 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let calendar_left = calendar_right - 215.0;
     let r = calendar_left - 15.0;
     let y = b.top + 12.0 - scroll;
+    add_hit(HitId::Painel, rf(l, y, r, y + 133.0), HUB_MUSIC_ARG);
     let art = rf(l + 5.0, y + 5.0, l + 95.0, y + 95.0);
-    boring_music_waves(dc, rf(l, y, r, y + 133.0));
+    boring_music_waves(dc, rf(l, y, full_r, y + 133.0));
     if !boring_art_morph_active() { draw_art(dc, br, art, 13.0); }
     if st.m.has { add_hit(HitId::Art, art, 0); }
     let x = l + 110.0;

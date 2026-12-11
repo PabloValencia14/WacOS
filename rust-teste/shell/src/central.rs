@@ -1572,6 +1572,11 @@ pub(crate) unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, nam
         return;
     }
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
+    if let Some(icon) = name.strip_prefix("tabler.") {
+        if simbolo::draw_device_svg(&rt, icon, r, cl) {
+            return;
+        }
+    }
     // símbolos em camadas, como o Mac desenha a Central (pedido do broco no Discord: "sections that aren't fully
     // opacity like the timer icon"); o Leopard (10.5) não tinha isso
     let sec = if liquid::leopard() { &[][..] } else { camadas_secundarias(name) };
@@ -2093,6 +2098,39 @@ pub struct BtBatteryPart {
     pub label: String,
     pub level: i32,
 }
+
+pub(crate) fn bt_device_symbol(name: &str) -> &'static str {
+    let name = name.to_lowercase();
+    if name.contains("airpods max") {
+        "tabler.headphones"
+    } else if ["airpods", "earbud", "earbuds", "earphone", "earphones", "galaxy buds", "pixel buds"].iter().any(|key| name.contains(key)) {
+        "tabler.device-airpods"
+    } else if ["headset", "headphone", "headphones"].iter().any(|key| name.contains(key)) {
+        "tabler.headset"
+    } else if ["speaker", "soundbar", "sound bar", "loudspeaker", "boombox"].iter().any(|key| name.contains(key)) {
+        "tabler.device-speaker"
+    } else if ["keyboard", "teclado"].iter().any(|key| name.contains(key))
+        || name.split(|c: char| !c.is_alphanumeric()).any(|token| token == "kb") {
+        "tabler.keyboard"
+    } else if ["mouse", "ratón", "raton", "touchpad", "trackpad", "trackball"].iter().any(|key| name.contains(key)) {
+        "tabler.mouse"
+    } else if ["gamepad", "controller", "joystick", "dualsense", "dualshock", "xbox", "playstation"].iter().any(|key| name.contains(key)) {
+        "tabler.device-gamepad"
+    } else if ["watch", "reloj", "fitbit", "smartband"].iter().any(|key| name.contains(key)) {
+        "tabler.device-watch"
+    } else if ["phone", "mobile", "smartphone", "iphone", "android", "tablet"].iter().any(|key| name.contains(key)) {
+        "tabler.device-mobile"
+    } else if ["laptop", "notebook"].iter().any(|key| name.contains(key)) {
+        "tabler.device-laptop"
+    } else if ["desktop", "computer", "monitor", "pc"].iter().any(|key| name.contains(key)) {
+        "tabler.devices-pc"
+    } else if name.contains("printer") || name.contains("impresora") {
+        "tabler.printer"
+    } else {
+        "tabler.devices"
+    }
+}
+
 static BT_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static BT_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BT_RADIO_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2957,7 +2995,9 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                     } else {
                         b.name.clone()
                     };
-                    row(&label, "headphones", 0xE702, b.connected && ligado, blue, i as i32, false, &mut y);
+                    let symbol = bt_device_symbol(&b.name);
+                    let fallback = if symbol == "tabler.keyboard" { 0xE765 } else { 0xE702 };
+                    row(&label, symbol, fallback, b.connected && ligado, blue, i as i32, false, &mut y);
                 }
                 tail(&tr("Ajustes de Bluetooth…"), &mut y);
             }

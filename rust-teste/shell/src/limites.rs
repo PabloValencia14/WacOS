@@ -23,7 +23,9 @@ static SLIDING: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 struct S {
     hook_move: HWINEVENTHOOK,
     hook_show: HWINEVENTHOOK,
-    rechecks: Vec<(isize, u32)>,
+    fancyzones_pending: HashMap<isize, (u32, usize)>,
+    recheck_windows: HashMap<isize, usize>,
+    rechecks: Vec<(isize, u32, usize)>,
     timer: usize,
     feitas: Vec<isize>,
     antes: HashMap<isize, (RECT, i32, u32)>,
@@ -34,7 +36,7 @@ struct S {
 }
 static SS: Global<Option<S>> = Global::new(None);
 fn s() -> &'static mut S {
-    SS.get().get_or_insert_with(|| S { hook_move: HWINEVENTHOOK::default(), hook_show: HWINEVENTHOOK::default(), rechecks: Vec::new(), timer: 0, feitas: Vec::new(), antes: HashMap::new(), era_max: Vec::new(), saiu_max: HashMap::new() })
+    SS.get().get_or_insert_with(|| S { hook_move: HWINEVENTHOOK::default(), hook_show: HWINEVENTHOOK::default(), fancyzones_pending: HashMap::new(), recheck_windows: HashMap::new(), rechecks: Vec::new(), timer: 0, feitas: Vec::new(), antes: HashMap::new(), era_max: Vec::new(), saiu_max: HashMap::new() })
 }
 fn candidate(h: HWND) -> bool {
     unsafe {
@@ -85,9 +87,93 @@ fn in_move_size(h: HWND) -> bool {
         GetGUIThreadInfo(GetWindowThreadProcessId(h, None), &mut gi).is_ok() && gi.flags.0 & GUI_INMOVESIZE.0 != 0 && gi.hwndMoveSize == h
     }
 }
+fn fancyzones_zoned(h: HWND) -> bool {
+    if shell::setting("encaixe_respeitar_fancyzones", "1") == "0" {
+        return false;
+    }
+    unsafe {
+        // FancyZones stores nonzero zone bitmasks, not owned kernel handles: -1 is also a valid mask.
+        !GetPropW(h, w!("FancyZones_zones")).0.is_null() || !GetPropW(h, w!("FancyZones_zones_max128")).0.is_null()
+    }
+}
+fn cancel_window_checks(h: HWND) {
+    let key = h.0 as isize;
+    s().fancyzones_pending.remove(&key);
+    if let Some(token) = s().recheck_windows.remove(&key) {
+        unsafe {
+            if GetPropW(h, w!("WacOSLimitesRecheck")).0 as usize == token {
+                let _ = RemovePropW(h, w!("WacOSLimitesRecheck"));
+            }
+        }
+    }
+    s().rechecks.retain(|(hw, _, _)| *hw != key);
+}
+fn window_check_token(h: HWND) -> Option<usize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
+    if let Some(token) = s().recheck_windows.get(&(h.0 as isize)).copied() {
+        if unsafe { IsWindow(h).as_bool() && GetPropW(h, w!("WacOSLimitesRecheck")).0 as usize == token } {
+            return Some(token);
+        }
+        cancel_window_checks(h);
+    }
+    let mut token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    if token == 0 {
+        token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe {
+        // Window properties disappear with the HWND; a recycled handle cannot pass the delayed check.
+        if !IsWindow(h).as_bool() || SetPropW(h, w!("WacOSLimitesRecheck"), HANDLE(token as *mut _)).is_err() {
+            log!("limites: cannot identify window for delayed recheck");
+            return None;
+        }
+    }
+    s().recheck_windows.insert(h.0 as isize, token);
+    Some(token)
+}
+fn release_window_check_if_idle(h: HWND) {
+    let key = h.0 as isize;
+    if !s().rechecks.iter().any(|(hw, _, _)| *hw == key) && !s().fancyzones_pending.contains_key(&key) {
+        cancel_window_checks(h);
+    }
+}
+fn defer_fancyzones_check(h: HWND) {
+    let Some(token) = window_check_token(h) else {
+        log!("limites: cannot defer FancyZones drop safely; leaving this drop unchanged");
+        return;
+    };
+    let at = unsafe { GetTickCount().wrapping_add(150) };
+    let previous = s().fancyzones_pending.insert(h.0 as isize, (at, token));
+    let previous_len = s().rechecks.len();
+    s().rechecks.push((h.0 as isize, at, token));
+    if !ensure_recheck_timer() {
+        // Roll back only this addition; unrelated and earlier rechecks remain queued for a later retry.
+        s().rechecks.truncate(previous_len);
+        if let Some(previous) = previous {
+            s().fancyzones_pending.insert(h.0 as isize, previous);
+        } else {
+            s().fancyzones_pending.remove(&(h.0 as isize));
+        }
+        release_window_check_if_idle(h);
+        log!("limites: FancyZones timer unavailable; leaving this drop unchanged and preserving earlier rechecks");
+    }
+}
 /// na_hora = janela que acabou de aparecer: vai direto para o lugar (issue #29)
 fn clamp(h: HWND, na_hora: bool) {
-    if !candidate(h) || in_move_size(h) {
+    // A startup/global recheck must not overtake the deferred FancyZones drop check either.
+    let key = h.0 as isize;
+    if let Some((at, token)) = s().fancyzones_pending.get(&key).copied() {
+        let same_window = unsafe { IsWindow(h).as_bool() && GetPropW(h, w!("WacOSLimitesRecheck")).0 as usize == token };
+        if same_window && unsafe { (GetTickCount().wrapping_sub(at) as i32) < 0 } {
+            return;
+        }
+        s().fancyzones_pending.remove(&key);
+        if !same_window {
+            cancel_window_checks(h);
+            return;
+        }
+    }
+    if !candidate(h) || in_move_size(h) || fancyzones_zoned(h) {
         return;
     }
     unsafe {
@@ -175,7 +261,16 @@ fn clamp(h: HWND, na_hora: bool) {
     }
 }
 unsafe extern "system" fn on_move_end(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
-    if obj == OBJID_WINDOW.0 && child == CHILDID_SELF as i32 && !crate::encaixe::vai_encaixar(h) {
+    if obj != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
+        return;
+    }
+    if !h.0.is_null() && IsWindow(h).as_bool() && crate::encaixe::fancyzones_active() {
+        // Out-of-context delivery can precede FancyZones stamping its zone property. Check on the next
+        // timer tick, also covering Shift pressed after drag start or released before the drop.
+        defer_fancyzones_check(h);
+        return;
+    }
+    if !crate::encaixe::vai_encaixar(h) {
         clamp(h, false);
     }
 }
@@ -190,9 +285,9 @@ unsafe extern "system" fn recheck_tick(_: HWND, _: u32, _: usize, _: u32) {
     let st = s();
     let now = GetTickCount();
     let mut due = Vec::new();
-    st.rechecks.retain(|(h, at)| {
+    st.rechecks.retain(|(h, at, token)| {
         if now.wrapping_sub(*at) as i32 >= 0 {
-            due.push(*h);
+            due.push((*h, *token));
             false
         } else {
             true
@@ -202,23 +297,50 @@ unsafe extern "system" fn recheck_tick(_: HWND, _: u32, _: usize, _: u32) {
         let _ = KillTimer(None, st.timer);
         st.timer = 0;
     }
-    for h in due {
+    for (h, token) in due {
+        if token != 0 {
+            let hw = HWND(h as *mut _);
+            if s().recheck_windows.get(&h).copied() != Some(token) {
+                continue; // replaced or cancelled operation
+            }
+            if !IsWindow(hw).as_bool() || GetPropW(hw, w!("WacOSLimitesRecheck")).0 as usize != token {
+                cancel_window_checks(hw);
+                continue;
+            }
+        }
         if h != 0 {
             clamp(HWND(h as *mut _), false);
+            release_window_check_if_idle(HWND(h as *mut _));
         } else {
             let _ = EnumWindows(Some(enum_clamp), LPARAM(0)); // todas
         }
     }
 }
 fn later(h: isize, delays: &[u32]) {
+    let token = if h == 0 {
+        0
+    } else if let Some(token) = window_check_token(HWND(h as *mut _)) {
+        token
+    } else {
+        return;
+    };
     let st = s();
     let now = unsafe { GetTickCount() };
     for d in delays {
-        st.rechecks.push((h, now.wrapping_add(*d)));
+        st.rechecks.push((h, now.wrapping_add(*d), token));
     }
+    let _ = ensure_recheck_timer();
+}
+fn ensure_recheck_timer() -> bool {
+    let st = s();
     if st.timer == 0 {
         st.timer = unsafe { SetTimer(None, 0, 150, Some(recheck_tick)) };
+        if st.timer == 0 {
+            log!("limites: SetTimer failed; queued rechecks remain available for retry");
+            return false;
+        }
     }
+    true
 }
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
     if obj != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || !candidate(h) {
@@ -245,7 +367,10 @@ pub fn reconferir_todas() {
         return;
     }
     let st = s();
-    if st.rechecks.iter().filter(|(h, _)| *h == 0).count() >= 6 {
+    if st.rechecks.iter().filter(|(h, _, _)| *h == 0).count() >= 6 {
+        if st.timer == 0 {
+            let _ = ensure_recheck_timer();
+        }
         return; // já há conferências marcadas
     }
     later(0, &[700, 2500, 6000]);
@@ -284,7 +409,11 @@ pub fn stop() {
             st.timer = 0;
         }
     }
-    st.rechecks.clear();
+    let pending: Vec<_> = st.recheck_windows.keys().copied().collect();
+    for h in pending {
+        cancel_window_checks(HWND(h as *mut _));
+    }
+    s().rechecks.clear();
 }
 /// maximizada por cima da barra de menus e do Dock (issue #24): volta para a área de trabalho, com as bordas invisíveis
 /// para fora; até 3 vezes a cada maximizar, e quem volta exatamente para onde estava insiste no lugar dele

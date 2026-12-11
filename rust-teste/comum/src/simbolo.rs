@@ -3,12 +3,15 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use windows::core::Interface;
+use windows::core::{w, Interface};
+use windows::Win32::System::Com::{STGM_READ, STGM_SHARE_DENY_NONE};
+use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 
-use crate::{mat, pt, Global, RectF};
+use crate::{mat, pc, pt, wz, Cor, Global, RectF};
 
 struct Sym {
     geo: ID2D1PathGeometry,
@@ -16,6 +19,11 @@ struct Sym {
 
 static DIR: Global<Option<PathBuf>> = Global::new(None);
 static CACHE: Global<Option<HashMap<(usize, String), Option<Sym>>>> = Global::new(None);
+struct DeviceSvg {
+    doc: Option<ID2D1SvgDocument>,
+    attempted: Option<Instant>,
+}
+static SVG_CACHE: Global<Option<HashMap<(usize, String), DeviceSvg>>> = Global::new(None);
 
 /// pasta com os .svg (padrão: icones\simbolos da instalação)
 pub fn dir() -> PathBuf {
@@ -189,5 +197,53 @@ pub unsafe fn draw_camadas(rt: &ID2D1RenderTarget, nome: &str, caixa: RectF, b: 
     }
     b.SetOpacity(op0);
     rt.SetTransform(&old);
+    true
+}
+
+/// Draw a monochrome, stroke-based SVG from `icones/devices` with Direct2D's SVG renderer.
+pub unsafe fn draw_device_svg(rt: &ID2D1RenderTarget, nome: &str, caixa: RectF, cor: Cor) -> bool {
+    if nome.is_empty() {
+        return false;
+    }
+    let Ok(dc): Result<ID2D1DeviceContext5, _> = rt.cast() else { return false };
+    let chave = (dc.as_raw() as usize, nome.to_string());
+    let cache = SVG_CACHE.get().get_or_insert_with(HashMap::new);
+    let entry = cache.entry(chave).or_insert_with(|| DeviceSvg { doc: None, attempted: None });
+    // A transient file/parse failure must not disable an icon for this context forever.
+    // Successful documents stay cached; failures retry at most once every 30 seconds.
+    if entry.doc.is_none() && entry.attempted.map_or(true, |at| at.elapsed() >= Duration::from_secs(30)) {
+        entry.attempted = Some(Instant::now());
+        entry.doc = (|| {
+            let path = crate::install_dir().join("icones").join("devices").join(format!("{nome}.svg"));
+            let path = path.to_string_lossy().to_string();
+            let stream = SHCreateStreamOnFileEx(pc(&wz(&path)), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, false, None).ok()?;
+            dc.CreateSvgDocument(&stream, D2D_SIZE_F { width: 24.0, height: 24.0 }).ok()
+        })();
+    }
+    let Some(doc) = &entry.doc else { return false };
+    let Ok(root) = doc.GetRoot() else { return false };
+    if root.SetAttributeValue2(
+        w!("color"),
+        D2D1_SVG_ATTRIBUTE_POD_TYPE_COLOR,
+        &cor as *const _ as *const _,
+        std::mem::size_of::<Cor>() as u32,
+    ).is_err() {
+        return false;
+    }
+
+    let ancho = caixa.right - caixa.left;
+    let alto = caixa.bottom - caixa.top;
+    let k = ancho.min(alto) / 24.0;
+    if k <= 0.0 {
+        return false;
+    }
+    let x = caixa.left + (ancho - 24.0 * k) / 2.0;
+    let y = caixa.top + (alto - 24.0 * k) / 2.0;
+    let mut vieja = mat::ident();
+    rt.GetTransform(&mut vieja);
+    let nueva = mat::mul(&mat::mul(&mat::scale(k, k, 0.0, 0.0), &mat::trans(x, y)), &vieja);
+    rt.SetTransform(&nueva);
+    dc.DrawSvgDocument(&*doc);
+    rt.SetTransform(&vieja);
     true
 }

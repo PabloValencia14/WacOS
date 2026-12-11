@@ -50,7 +50,7 @@ fn windows_snap_on() -> bool {
 fn use_windows_snap() -> bool {
     shell::setting("encaixe_windows", "0") == "1"
 }
-fn fancyzones_active() -> bool {
+pub(crate) fn fancyzones_active() -> bool {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     if shell::setting("encaixe_respeitar_fancyzones", "1") == "0" {
         return false;
@@ -59,8 +59,8 @@ fn fancyzones_active() -> bool {
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     let now = unsafe { GetTickCount64() };
     let prev = LAST_CHECK.load(Ordering::Relaxed);
-    if now.saturating_sub(prev) < 5000 {
-        return ACTIVE.load(Ordering::Relaxed);
+    if ACTIVE.load(Ordering::Relaxed) && now.saturating_sub(prev) < 5000 {
+        return true;
     }
     LAST_CHECK.store(now, Ordering::Relaxed);
     let mut found = false;
