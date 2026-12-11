@@ -501,7 +501,7 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                 // o usuário arrastou ou redimensionou
                 i.moving = false;
                 let wr = win_rect(h);
-                let delegated = !RemovePropW(h, w!("MacJanelaFancyZonesDrag")).is_invalid();
+                let delegated = RemovePropW(h, w!("MacJanelaFancyZonesDrag")).is_ok_and(|value| !value.is_invalid());
                 let mut actual = RECT::default();
                 if delegated && i.move_start.right > i.move_start.left && i.move_start.bottom > i.move_start.top
                     && GetWindowRect(h, &mut actual).is_ok()
