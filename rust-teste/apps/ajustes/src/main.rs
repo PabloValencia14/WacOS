@@ -3368,6 +3368,7 @@ fn side_rola_para(y: f32, suave: bool) {
 fn ensure_side_visible(side_idx: usize) {
     if leo() { return; }
     let searching = !a().search.is_empty();
+    let items = sidebar_items();
     let m = a().m;
     let mut y = m.account_y + account_h() + account_gap();
     let mut last_group = -100;
