@@ -154,6 +154,8 @@ struct S {
     s: ui::GpuSurface,
     hook: HWINEVENTHOOK,
     hook_fg: HWINEVENTHOOK,
+    /// GitHub #199: as operações do próprio Shell (Lixeira da mesa e do Dock), que o gancho acima pula
+    hook_proprio: HWINEVENTHOOK,
     loc_hooks: BTreeMap<u32, HWINEVENTHOOK>,
     rows: Vec<Row>,
     seen: HashSet<String>,
@@ -681,7 +683,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     }
     let t1 = trimmed(12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
     let t2 = trimmed(if gg { 13.0 } else { 11.0 }, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
-    let accent = if dark { col(0.04, 0.52, 1.0, 1.0) } else { col(0.0, 0.48, 1.0, 1.0) };
+    let accent = if dark { crate::ui::destaque_ou(col(0.04, 0.52, 1.0, 1.0)) } else { crate::ui::destaque_ou(col(0.0, 0.48, 1.0, 1.0)) };
     let now = (anim::now() / 1000.0) as f32;
     let (pd, ic_sz, rh, bt) = (pad(), icon(), row_h(), btn());
     for (i, r) in st.rows.iter().enumerate() {
@@ -1245,6 +1247,11 @@ pub fn create(hi: HINSTANCE) -> bool {
         std::thread::spawn(worker);
         st.hook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | shell::sem_proprio());
         st.hook_fg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | shell::sem_proprio());
+        if shell::sem_proprio() != 0 {
+            // GitHub #199: mandar para a Lixeira pela mesa ou pelo Dock abre a janela de progresso aqui dentro do Shell
+            // (as operações rodam numa thread própria, a interface segue livre para trocar ela pela do Mac)
+            st.hook_proprio = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, None, Some(on_event), GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
+        }
         // as que já estavam abertas quando o Shell começou
         let _ = EnumWindows(Some(ja_abertas_cb), LPARAM(0));
     }
@@ -1253,7 +1260,7 @@ pub fn create(hi: HINSTANCE) -> bool {
 pub fn stop() {
     let st = s();
     unsafe {
-        for hk in [&mut st.hook, &mut st.hook_fg] {
+        for hk in [&mut st.hook, &mut st.hook_fg, &mut st.hook_proprio] {
             if !hk.is_invalid() {
                 let _ = UnhookWinEvent(*hk);
                 *hk = HWINEVENTHOOK::default();

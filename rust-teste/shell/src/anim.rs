@@ -163,8 +163,9 @@ pub fn panel_out(ms: f64) -> Panel {
     let fade = t * t;
     Panel { fade, scale: 0.96 + 0.04 * fade, done: ms >= PANEL_OUT_MS }
 }
-/// Central de Controle do Tahoe: nasce com ~95 % da largura e cresce em ~100 ms; módulos com fade de ~250 ms
+/// Keep the Control Center on the same curves as other glass panels.
 pub fn cc_in(ms: f64) -> Panel {
+    if crate::liquid::on() { return panel_in(ms); }
     let t = (ms / 1000.0) as f32;
     Panel {
         fade: ease_out((t / 0.25).min(1.0)),
@@ -172,13 +173,12 @@ pub fn cc_in(ms: f64) -> Panel {
         done: ms >= 260.0,
     }
 }
-/// fechando: fade de ~220 ms na curva do sistema (era linear), encolhendo para ~88 %; Reduzir movimento: fade de 150 ms
 pub fn cc_out(ms: f64) -> Panel {
+    if crate::liquid::on() { return panel_out(ms); }
     let d = if reduce_motion() { 150.0 } else { 220.0 };
     let u = (ms / d).min(1.0) as f32;
     Panel { fade: 1.0 - ease(u), scale: if reduce_motion() { 1.0 } else { 1.0 - 0.12 * ease_in_out(u) }, done: ms >= d }
 }
-/// a saída partindo de onde a entrada estava (fechar no meio da abertura não pula para opaco antes de sumir)
 pub fn de_onde_estava(saida: Panel, de: Panel) -> Panel {
     Panel { fade: saida.fade * de.fade, scale: saida.scale * de.scale, done: saida.done }
 }

@@ -25,9 +25,12 @@ const T_FECHA: usize = 2;
 /// e a miniatura ficava na tela com o ponteiro longe, vídeo de usuário de 02/12)
 const T_VIGIA: usize = 3;
 /// aparecer e sumir em ~170 ms (opacidade da janela em camadas e das miniaturas; entra subindo 6 pt, como no Mac)
-const T_FADE: usize = 4;
+const WM_PREVIEW_FRAME: u32 = WM_APP + 514;
 const FADE_MS: f32 = 170.0;
 const MAX_JANELAS: usize = 8;
+const NAV_NONE: i32 = -1;
+const NAV_PREV: i32 = -2;
+const NAV_NEXT: i32 = -3;
 
 #[derive(Default)]
 struct S {
@@ -40,9 +43,18 @@ struct S {
     /// as caixas das miniaturas (px da janela) e a faixa do título embaixo de cada uma
     cells: Vec<RECT>,
     titulo_h: i32,
+    nav_h: i32,
     hover: i32,
     /// o pedido do Dock ainda não mostrado
     quer: Vec<(HWND, String)>,
+    /// lista integral do app, sem truncar as janelas que não cabem na página atual
+    lista: Vec<(HWND, String)>,
+    pagina: usize,
+    por_pagina: usize,
+    monitor: HMONITOR,
+    monitor_largura: i32,
+    tamanho_pref: String,
+    nav_hover: i32,
     anchor: POINT,
     pos: i32,
     sc: f32,
@@ -52,7 +64,9 @@ struct S {
     alfa: f32,
     alfa0: f32,
     alvo: f32,
-    fade_t0: u64,
+    fade_t0: f64,
+    closing_at: u64,
+    wheel: i32,
     aberto: bool,
     rastreando: bool,
     /// o ponteiro sobre o botão de fechar da miniatura em `hover`
@@ -69,8 +83,8 @@ fn s() -> &'static mut S {
 fn atraso() -> u32 {
     shell::setting("dock_previa_atraso", "250").parse::<u32>().unwrap_or(250).clamp(0, 2000)
 }
-fn tamanho() -> f32 {
-    match shell::setting("dock_previa_tamanho", "m").as_str() {
+fn tamanho_de(pref: &str) -> f32 {
+    match pref {
         "p" => 0.6,
         "g" => 1.0,
         _ => 0.8,
@@ -83,6 +97,53 @@ pub fn aberta() -> bool {
 /// ligado nos Ajustes (Mesa e Dock > Prévia das janelas)
 pub fn ligado() -> bool {
     shell::setting("dock_previa", "0") == "1"
+}
+
+fn total_paginas(total: usize, por_pagina: usize) -> usize {
+    if total == 0 || por_pagina == 0 { 0 } else { total.div_ceil(por_pagina) }
+}
+fn intervalo_pagina(total: usize, por_pagina: usize, pagina: usize) -> std::ops::Range<usize> {
+    if por_pagina == 0 || total == 0 { return 0..0; }
+    let inicio = pagina.min(total_paginas(total, por_pagina) - 1) * por_pagina;
+    inicio..(inicio + por_pagina).min(total)
+}
+fn comparar_ids(a: &[(HWND, String)], b: &[(HWND, String)]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0 == y.0)
+}
+fn quitar_y_clampar(lista: &mut Vec<(HWND, String)>, hwnd: HWND, pagina: usize, por_pagina: usize) -> usize {
+    lista.retain(|w| w.0 != hwnd);
+    pagina.min(total_paginas(lista.len(), por_pagina).saturating_sub(1))
+}
+fn iter_ids_iguais<T: AsRef<str>, I: Iterator<Item = (HWND, T)> + Clone>(mut iter: I, cache: &[(HWND, String)]) -> bool {
+    for (hwnd, _) in cache {
+        match iter.next() { Some((id, _)) if id == *hwnd => {}, _ => return false }
+    }
+    iter.next().is_none()
+}
+fn iter_titulos_mudaram<T: AsRef<str>, I: Iterator<Item = (HWND, T)> + Clone>(iter: I, cache: &[(HWND, String)]) -> bool {
+    iter.zip(cache).any(|((_, title), (_, old))| title.as_ref() != old)
+}
+fn materializa<T: AsRef<str>, I: Iterator<Item = (HWND, T)>>(iter: I) -> Vec<(HWND, String)> {
+    iter.map(|(hwnd, title)| (hwnd, title.as_ref().to_owned())).collect()
+}
+fn prepara_lista<T: AsRef<str>, I: Iterator<Item = (HWND, T)> + Clone>(iter: I, cache: &[(HWND, String)]) -> (bool, bool, Option<Vec<(HWND, String)>>) {
+    let same_ids = iter_ids_iguais(iter.clone(), cache);
+    let titles_changed = same_ids && iter_titulos_mudaram(iter.clone(), cache);
+    let updated = if !same_ids || titles_changed { Some(materializa(iter)) } else { None };
+    (same_ids, titles_changed, updated)
+}
+fn capacidade_pagina(largura: i32, k: f32, f0: f32) -> usize {
+    let k = k.max(0.5);
+    let pad = (12.0 * k).round() as i32;
+    let gap = pad;
+    let card = (220.0 * k * f0).round().max(1.0) as i32;
+    let disponivel = (largura - 2 * pad - (40.0 * k).round() as i32).max(card);
+    (((disponivel + gap) / (card + gap)).max(1) as usize).min(MAX_JANELAS)
+}
+fn largura_monitor(monitor: HMONITOR) -> i32 {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { let _ = GetMonitorInfoW(monitor, &mut mi); }
+    mi.rcMonitor.right - mi.rcMonitor.left
 }
 
 fn cria() -> bool {
@@ -109,12 +170,13 @@ fn cria() -> bool {
 }
 
 /// o Dock: o ponteiro está sobre um app com estas janelas (vazio = não está sobre um app aberto)
-pub fn quer(wins: Vec<(HWND, String)>, anchor: POINT, pos: i32, sc: f32) {
+pub fn quer<T: AsRef<str>, I: Iterator<Item = (HWND, T)> + Clone>(wins: I, anchor: POINT, pos: i32, sc: f32) {
     let st = s();
     let agora = agora_ms();
     st.fechadas.retain(|f| agora.saturating_sub(f.1) < 2000);
-    let wins: Vec<(HWND, String)> = wins.into_iter().filter(|w| !st.fechadas.iter().any(|f| f.0 == w.0)).collect();
-    if wins.is_empty() || !ligado() {
+    let fechadas = &st.fechadas;
+    let wins = wins.filter(|w| !fechadas.iter().any(|f| f.0 == w.0));
+    if wins.clone().next().is_none() || !ligado() {
         solta();
         return;
     }
@@ -124,28 +186,57 @@ pub fn quer(wins: Vec<(HWND, String)>, anchor: POINT, pos: i32, sc: f32) {
     unsafe {
         let _ = KillTimer(st.wnd, T_FECHA);
     }
-    let mesmo = st.aberto && st.wins.iter().map(|w| w.0).eq(wins.iter().map(|w| w.0));
-    if mesmo {
-        // a mesma prévia: só acompanha o ícone (a ampliação o move)
-        if st.anchor != anchor || st.pos != pos {
-            st.anchor = anchor;
-            st.pos = pos;
-            posiciona(true);
-        }
-        return;
+    st.closing_at = 0;
+    let scale = if sc > 0.0 { sc } else { 1.0 };
+    let (same_list, titles_changed, updated) = prepara_lista(wins.clone(), &st.lista);
+    if let Some(updated) = updated {
+        st.lista = updated;
     }
-    // esperando para abrir com as mesmas janelas: só atualiza onde (sem reiniciar a espera)
-    if !st.aberto && !st.quer.is_empty() && st.quer.iter().map(|w| w.0).eq(wins.iter().take(MAX_JANELAS).map(|w| w.0)) {
-        st.anchor = anchor;
-        st.pos = pos;
-        return;
+    if !same_list { st.pagina = 0; st.wheel = 0; }
+    let old_anchor = st.anchor;
+    let old_pos = st.pos;
+    let old_scale = st.sc;
+    let monitor = unsafe { MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST) };
+    let size_pref = shell::setting("dock_previa_tamanho", "m");
+    let monitor_changed = monitor != st.monitor;
+    let preference_changed = size_pref != st.tamanho_pref;
+    let layout_changed = monitor_changed || preference_changed || old_scale.to_bits() != scale.to_bits();
+    if monitor_changed {
+        st.monitor_largura = largura_monitor(monitor);
+        st.monitor = monitor;
     }
-    st.quer = wins.into_iter().take(MAX_JANELAS).collect();
+    if !same_list || layout_changed || st.por_pagina == 0 {
+        st.por_pagina = capacidade_pagina(st.monitor_largura, scale, tamanho_de(&size_pref));
+    }
+    st.tamanho_pref = size_pref;
     st.anchor = anchor;
     st.pos = pos;
-    st.sc = if sc > 0.0 { sc } else { 1.0 };
+    st.sc = scale;
+    st.pagina = st.pagina.min(total_paginas(st.lista.len(), st.por_pagina).saturating_sub(1));
+    let range = intervalo_pagina(st.lista.len(), st.por_pagina, st.pagina);
+    let page = &st.lista[range];
+    if same_list {
+        let same_page = comparar_ids(&st.wins, page);
+        if st.aberto && same_page {
+            if titles_changed { st.wins = page.to_vec(); }
+            if layout_changed {
+                st.quer = page.to_vec();
+                mostra();
+            } else {
+                if old_anchor != anchor || old_pos != pos { posiciona(true); }
+                if titles_changed { let _ = unsafe { InvalidateRect(st.wnd, None, FALSE) }; }
+            }
+            return;
+        }
+        if !st.aberto && !st.quer.is_empty() && comparar_ids(&st.quer, &page) {
+            if titles_changed { st.quer = page.to_vec(); }
+            return;
+        }
+    }
+    st.quer = page.to_vec();
     unsafe {
-        if st.aberto {
+        // Reverse an in-flight close before its cleanup can erase this request.
+        if st.aberto || (st.alvo == 0.0 && IsWindowVisible(st.wnd).as_bool()) {
             mostra(); // já aberto: o do vizinho na hora, como no Mac
         } else {
             SetTimer(st.wnd, T_ABRE, atraso(), None);
@@ -161,9 +252,7 @@ pub fn solta() {
     }
     unsafe {
         let _ = KillTimer(st.wnd, T_ABRE);
-        if st.aberto {
-            SetTimer(st.wnd, T_FECHA, 350, None);
-        }
+        schedule_close();
     }
 }
 /// some num fade (a janela fica até a opacidade chegar a 0; aí esconde_ja)
@@ -186,13 +275,43 @@ pub fn esconde() {
 fn agora_ms() -> u64 {
     unsafe { comum::windows::Win32::System::SystemInformation::GetTickCount64() }
 }
+fn schedule_close() {
+    let st = s();
+    if st.aberto && st.closing_at == 0 {
+        st.closing_at = agora_ms() + 350;
+        if unsafe { SetTimer(st.wnd, T_FECHA, 350, None) } == 0 {
+            st.closing_at = 0;
+        }
+    }
+}
+
+fn wheel_page(residual: &mut i32, delta: i16) -> i32 {
+    // Precision devices send fractions of a wheel detent. Discard a partial
+    // gesture on reversal so that scrolling back responds immediately.
+    let d = i32::from(delta);
+    if *residual * d < 0 { *residual = 0; }
+    *residual += d;
+    let pages = *residual / 120;
+    *residual %= 120;
+    -pages
+}
+
+fn preview_alpha(start: f32, target: f32, elapsed_ms: f64) -> f32 {
+    let t = (elapsed_ms as f32 / FADE_MS).clamp(0.0, 1.0);
+    target + (start - target) * (1.0 - t) * (1.0 - t)
+}
+
 fn fade_para(alvo: f32) {
     let st = s();
     st.alfa0 = st.alfa;
     st.alvo = alvo;
-    st.fade_t0 = agora_ms();
-    unsafe {
-        SetTimer(st.wnd, T_FADE, 15, None);
+    st.fade_t0 = crate::anim::now();
+    if crate::anim::reduce_motion() || st.alfa == alvo {
+        ui::frame_clock(st.wnd, WM_PREVIEW_FRAME, false);
+        st.alfa = alvo;
+        if alvo == 0.0 { esconde_ja(); } else { aplica_alfa(); }
+    } else {
+        ui::frame_clock(st.wnd, WM_PREVIEW_FRAME, true);
     }
 }
 /// a opacidade na janela e nas miniaturas; entrando, sobe de 6 pt abaixo do lugar
@@ -223,7 +342,7 @@ fn esconde_ja() {
         let _ = KillTimer(st.wnd, T_ABRE);
         let _ = KillTimer(st.wnd, T_FECHA);
         let _ = KillTimer(st.wnd, T_VIGIA);
-        let _ = KillTimer(st.wnd, T_FADE);
+        ui::frame_clock(st.wnd, WM_PREVIEW_FRAME, false);
         for &t in &st.thumbs {
             let _ = DwmUnregisterThumbnail(t);
         }
@@ -232,14 +351,18 @@ fn esconde_ja() {
     st.thumbs.clear();
     st.wins.clear();
     st.cells.clear();
+    st.lista.clear();
+    st.pagina = 0;
+    st.por_pagina = 0;
+    st.nav_hover = NAV_NONE;
     st.aberto = false;
     st.hover = -1;
     st.rastreando = false;
     st.alfa = 0.0;
     st.alvo = 0.0;
-    unsafe {
-        let _ = KillTimer(st.wnd, T_FADE);
-    }
+    st.closing_at = 0;
+    st.wheel = 0;
+    st.x_hover = false;
 }
 
 fn fonte() -> Option<IDWriteTextFormat> {
@@ -280,11 +403,12 @@ fn posiciona(so_mover: bool) {
         2 => (st.anchor.x - ww - (6.0 * k) as i32, st.anchor.y - hh / 2),
         _ => (st.anchor.x - ww / 2, st.anchor.y - hh - (6.0 * k) as i32),
     };
-    x = x.clamp(area.left + 4, (area.right - ww - 4).max(area.left));
-    y = y.clamp(area.top + 4, (area.bottom - hh - 4).max(area.top));
-    if st.pos == 0 && st.alvo > 0.5 {
-        y += ((1.0 - st.alfa.clamp(0.0, 1.0)) * 6.0 * k).round() as i32; // entra subindo
+    if st.alvo > 0.5 {
+        let travel = ((1.0 - st.alfa.clamp(0.0, 1.0)) * 6.0 * k).round() as i32;
+        match st.pos { 1 => x -= travel, 2 => x += travel, _ => y += travel }
     }
+    x = x.clamp(area.left + 4, (area.right - ww - 4).max(area.left + 4));
+    y = y.clamp(area.top + 4, (area.bottom - hh - 4).max(area.top + 4));
     unsafe {
         let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, y, ww, hh, SWP_NOACTIVATE | if so_mover { SWP_NOSIZE } else { SET_WINDOW_POS_FLAGS(0) });
     }
@@ -302,10 +426,11 @@ fn mostra() {
         st.thumbs.clear();
         // tamanho de cada janela (a minimizada não tem miniatura: o retângulo da última posição)
         let k = st.sc;
-        let f0 = tamanho();
+        let f0 = tamanho_de(&st.tamanho_pref);
         let (mut bw, mut bh) = (220.0 * k * f0, 140.0 * k * f0);
         let (pad, gap) = ((12.0 * k).round() as i32, (12.0 * k).round() as i32);
         st.titulo_h = (22.0 * k).round() as i32;
+        st.nav_h = if total_paginas(st.lista.len(), st.por_pagina) > 1 { (32.0 * k).round() as i32 } else { 0 };
         let n = novas.len() as i32;
         // cabe no monitor (sem passar da área de trabalho): as caixas encolhem
         let mon = MonitorFromPoint(st.anchor, MONITOR_DEFAULTTONEAREST);
@@ -320,11 +445,12 @@ fn mostra() {
         }
         let (bwi, bhi) = (bw.round() as i32, bh.round() as i32);
         let ww = 2 * pad + n * bwi + (n - 1) * gap;
-        let hh = 2 * pad + bhi + st.titulo_h;
+        let hh = 2 * pad + st.nav_h + bhi + st.titulo_h;
         st.cells.clear();
         for i in 0..n {
             let x = pad + i * (bwi + gap);
-            st.cells.push(RECT { left: x, top: pad, right: x + bwi, bottom: pad + bhi });
+            let top = pad + st.nav_h;
+            st.cells.push(RECT { left: x, top, right: x + bwi, bottom: top + bhi });
         }
         st.tam = (ww, hh);
         let escuro: u32 = ui::dark() as u32;
@@ -335,6 +461,7 @@ fn mostra() {
         if let Some(rt) = &st.rt {
             let _ = rt.Resize(&D2D_SIZE_U { width: ww as u32, height: hh as u32 });
         }
+        let _ = InvalidateRect(st.wnd, None, FALSE);
         for (i, (h, _)) in novas.iter().enumerate() {
             let Ok(th) = DwmRegisterThumbnail(st.wnd, *h) else {
                 st.thumbs.push(0);
@@ -356,6 +483,7 @@ fn mostra() {
         }
         st.wins = novas;
         st.hover = -1;
+        st.nav_hover = NAV_NONE;
         st.x_hover = false;
         st.aberto = true;
         SetTimer(st.wnd, T_VIGIA, 250, None);
@@ -367,12 +495,41 @@ fn mostra() {
         st.alvo = 1.0;
         aplica_alfa();
         let _ = ShowWindow(st.wnd, SW_SHOWNOACTIVATE);
-        if st.alfa < 0.999 {
-            fade_para(1.0);
-        }
+        fade_para(1.0);
         let _ = InvalidateRect(st.wnd, None, FALSE);
     }
     log!("dock: prévia de {} janela(s)", st.wins.len());
+}
+
+fn nav_button_rect(which: i32) -> RECT {
+    let st = s();
+    let k = st.sc;
+    let w = (34.0 * k).round() as i32;
+    let h = (26.0 * k).round() as i32;
+    let inset = (8.0 * k).round() as i32;
+    let left = if which == NAV_PREV { inset } else { st.tam.0 - inset - w };
+    let top = (st.nav_h - h) / 2;
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+fn nav_hit(x: i32, y: i32) -> i32 {
+    let st = s();
+    if st.nav_h == 0 || y < 0 || y >= st.nav_h { return NAV_NONE; }
+    for which in [NAV_PREV, NAV_NEXT] {
+        let r = nav_button_rect(which);
+        if x >= r.left - 4 && x < r.right + 4 && y >= r.top - 3 && y < r.bottom + 3 { return which; }
+    }
+    NAV_NONE
+}
+fn muda_pagina(delta: i32) {
+    let st = s();
+    let total = total_paginas(st.lista.len(), st.por_pagina);
+    if total < 2 { return; }
+    let pagina = (st.pagina as i32 + delta).clamp(0, total as i32 - 1) as usize;
+    if pagina == st.pagina { return; }
+    st.pagina = pagina;
+    let range = intervalo_pagina(st.lista.len(), st.por_pagina, pagina);
+    st.quer = st.lista[range].to_vec();
+    mostra();
 }
 
 fn pinta() {
@@ -406,6 +563,38 @@ fn pinta() {
                 rt.DrawRoundedRectangle(&rr(rf(1.5, 1.5, wf - 1.5, hf - 1.5), (12.0 * k - 1.0).max(0.0), (12.0 * k - 1.0).max(0.0)), &g, 1.0, None);
             }
             let tf = fonte();
+            let pages = total_paginas(st.lista.len(), st.por_pagina);
+            if pages > 1 {
+                for which in [NAV_PREV, NAV_NEXT] {
+                    let r = nav_button_rect(which);
+                    let enabled = if which == NAV_PREV { st.pagina > 0 } else { st.pagina + 1 < pages };
+                    let hovered = st.nav_hover == which && enabled;
+                    let rect = rf(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+                    b.SetColor(&if !enabled {
+                        if escuro { col(1.0, 1.0, 1.0, 0.035) } else { col(0.0, 0.0, 0.0, 0.025) }
+                    } else if hovered {
+                        if escuro { col(1.0, 1.0, 1.0, 0.19) } else { col(0.0, 0.0, 0.0, 0.10) }
+                    } else if escuro { col(1.0, 1.0, 1.0, 0.10) } else { col(0.0, 0.0, 0.0, 0.06) });
+                    rt.FillRoundedRectangle(&rr(rect, 7.0 * k, 7.0 * k), &b);
+                    if let Some(tf) = &tf {
+                        b.SetColor(&if enabled { if escuro { col(1.0, 1.0, 1.0, 0.95) } else { col(0.0, 0.0, 0.0, 0.84) } }
+                            else if escuro { col(1.0, 1.0, 1.0, 0.30) } else { col(0.0, 0.0, 0.0, 0.28) });
+                        let glyph = if which == NAV_PREV { "‹" } else { "›" };
+                        rt.SetTransform(&comum::windows::Foundation::Numerics::Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 });
+                        rt.DrawText(&w(glyph), tf, &rf(rect.left / k, rect.top / k - 1.0, rect.right / k, rect.bottom / k + 1.0), &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                        rt.SetTransform(&comum::windows::Foundation::Numerics::Matrix3x2::identity());
+                    }
+                }
+                if let Some(tf) = &tf {
+                    b.SetColor(&if escuro { col(1.0, 1.0, 1.0, 0.82) } else { col(0.0, 0.0, 0.0, 0.78) });
+                    let counter = format!("{} / {}", st.pagina + 1, pages);
+                    let x0 = nav_button_rect(NAV_PREV).right as f32 + 3.0 * k;
+                    let x1 = nav_button_rect(NAV_NEXT).left as f32 - 3.0 * k;
+                    rt.SetTransform(&comum::windows::Foundation::Numerics::Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 });
+                    rt.DrawText(&w(&counter), tf, &rf(x0 / k, 0.0, x1 / k, st.nav_h as f32 / k), &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    rt.SetTransform(&comum::windows::Foundation::Numerics::Matrix3x2::identity());
+                }
+            }
             for (i, c) in st.cells.iter().enumerate() {
                 let caixa = rf(c.left as f32, c.top as f32, c.right as f32, c.bottom as f32);
                 let hovered = i as i32 == st.hover;
@@ -518,17 +707,18 @@ fn fecha(i: usize) {
     let st = s();
     let Some((h, _)) = st.wins.get(i).cloned() else { return };
     unsafe {
-        let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+        if PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() { return; }
     }
     log!("dock: prévia fechou uma janela");
     st.fechadas.push((h, agora_ms()));
-    let resto: Vec<(HWND, String)> = st.wins.iter().filter(|w| w.0 != h).cloned().collect();
-    if resto.is_empty() {
+    st.pagina = quitar_y_clampar(&mut st.lista, h, st.pagina, st.por_pagina);
+    if st.lista.is_empty() {
         esconde();
         return;
     }
-    // remonta com as outras, no mesmo lugar (já na tela: sem piscar)
-    st.quer = resto;
+    let range = intervalo_pagina(st.lista.len(), st.por_pagina, st.pagina);
+    // Remount the current page; keep the page index unless the final page disappeared.
+    st.quer = st.lista[range].to_vec();
     mostra();
 }
 
@@ -554,22 +744,24 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
     let st = s();
     match m {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_PREVIEW_FRAME => {
+            if st.alfa != st.alvo {
+                let elapsed = crate::anim::now() - st.fade_t0;
+                st.alfa = preview_alpha(st.alfa0, st.alvo, elapsed);
+                aplica_alfa();
+            }
+            if st.alfa == st.alvo {
+                ui::frame_clock(h, WM_PREVIEW_FRAME, false);
+                if st.alvo == 0.0 && !st.wins.is_empty() { esconde_ja(); }
+            }
+            ui::frame_ack(h, WM_PREVIEW_FRAME);
+            return LRESULT(0);
+        }
         WM_TIMER => {
             if w_.0 == T_ABRE {
                 let _ = KillTimer(h, T_ABRE);
                 mostra();
-            } else if w_.0 == T_FADE {
-                let u = ((agora_ms().saturating_sub(st.fade_t0)) as f32 / FADE_MS).min(1.0);
-                let e = 1.0 - (1.0 - u) * (1.0 - u); // desacelera no fim
-                st.alfa = st.alfa0 + (st.alvo - st.alfa0) * e;
-                aplica_alfa();
-                if u >= 1.0 {
-                    let _ = KillTimer(h, T_FADE);
-                    if st.alvo <= 0.0 {
-                        esconde_ja();
-                    }
-                }
-            } else if w_.0 == T_VIGIA {
+            } else if w_.0 == T_VIGIA && st.aberto && st.closing_at == 0 {
                 let mut c = POINT::default();
                 let _ = GetCursorPos(&mut c);
                 let sob = WindowFromPoint(c);
@@ -579,28 +771,28 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                     log!("dock: prévia fechada (o ponteiro saiu sem aviso)");
                     esconde();
                 }
-            } else if w_.0 == T_FECHA {
+            } else if w_.0 == T_FECHA && st.closing_at != 0 && agora_ms() >= st.closing_at {
                 let _ = KillTimer(h, T_FECHA);
-                if ponteiro_dentro() {
-                    SetTimer(h, T_FECHA, 350, None); // está no painel: confere de novo
-                } else {
-                    esconde();
-                }
+                st.closing_at = 0;
+                if !ponteiro_dentro() { esconde(); }
             }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
             let _ = KillTimer(h, T_FECHA);
+            st.closing_at = 0;
             if !st.rastreando {
                 let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut tme);
                 st.rastreando = true;
             }
             let (x, y) = ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32);
+            let nav = nav_hit(x, y);
             // no botão de fechar (que sai um pouco da miniatura), a miniatura continua com o hover
             let sobre_x = no_fechar(x, y);
-            let i = if sobre_x { st.hover } else { hit(x, y) };
-            if i != st.hover || sobre_x != st.x_hover {
+            let i = if nav != NAV_NONE { -1 } else if sobre_x { st.hover } else { hit(x, y) };
+            if nav != st.nav_hover || i != st.hover || sobre_x != st.x_hover {
+                st.nav_hover = nav;
                 st.hover = i;
                 st.x_hover = sobre_x;
                 let _ = InvalidateRect(h, None, FALSE);
@@ -609,16 +801,22 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         }
         0x02A3 /* WM_MOUSELEAVE */ => {
             st.rastreando = false;
-            if st.hover >= 0 {
+            if st.hover >= 0 || st.nav_hover != NAV_NONE {
                 st.hover = -1;
                 st.x_hover = false;
+                st.nav_hover = NAV_NONE;
                 let _ = InvalidateRect(h, None, FALSE);
             }
-            SetTimer(h, T_FECHA, 350, None);
+            schedule_close();
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
             let (x, y) = ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32);
+            match nav_hit(x, y) {
+                NAV_PREV => { muda_pagina(-1); return LRESULT(0); }
+                NAV_NEXT => { muda_pagina(1); return LRESULT(0); }
+                _ => {}
+            }
             if no_fechar(x, y) {
                 fecha(st.hover as usize);
                 return LRESULT(0);
@@ -627,6 +825,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             if i >= 0 {
                 ativa(i as usize);
             }
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((w_.0 >> 16) & 0xFFFF) as i16;
+            let pages = wheel_page(&mut st.wheel, delta);
+            if pages != 0 { muda_pagina(pages); }
             return LRESULT(0);
         }
         WM_PAINT => {
@@ -640,4 +844,72 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         _ => {}
     }
     DefWindowProcW(h, m, w_, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{capacidade_pagina, intervalo_pagina, prepara_lista, quitar_y_clampar, total_paginas};
+    use comum::windows::Win32::Foundation::HWND;
+
+    #[test]
+    fn precision_wheel_accumulates_and_reverses() {
+        let mut r = 0;
+        for _ in 0..3 { assert_eq!(super::wheel_page(&mut r, 30), 0); }
+        assert_eq!(super::wheel_page(&mut r, 30), -1);
+        assert_eq!(super::wheel_page(&mut r, -240), 2);
+        assert_eq!(super::wheel_page(&mut r, 60), 0);
+        assert_eq!(super::wheel_page(&mut r, -120), 1);
+    }
+
+    #[test]
+    fn fade_reversal_preserves_current_opacity() {
+        let a = super::preview_alpha(1.0, 0.0, 80.0);
+        assert!((super::preview_alpha(a, 1.0, 0.0) - a).abs() < 1e-6);
+        assert_eq!(super::preview_alpha(a, 1.0, 171.0), 1.0);
+        assert_eq!(super::preview_alpha(a, 0.0, 171.0), 0.0);
+    }
+
+    fn hw(id: usize) -> HWND { HWND(id as *mut _) }
+
+    #[test]
+    fn pagination_covers_every_window_without_overflow() {
+        assert_eq!(total_paginas(0, 8), 0);
+        assert_eq!(total_paginas(17, 8), 3);
+        assert_eq!(intervalo_pagina(17, 8, 0), 0..8);
+        assert_eq!(intervalo_pagina(17, 8, 1), 8..16);
+        assert_eq!(intervalo_pagina(17, 8, 2), 16..17);
+        assert_eq!(intervalo_pagina(17, 8, 99), 16..17);
+        assert!(intervalo_pagina(17, 0, 0).is_empty());
+        // Closing the only item on the final page keeps the remaining windows visible.
+        let mut lista: Vec<_> = (0..17).map(|id| (hw(id + 1), format!("Window {id}"))).collect();
+        let page = quitar_y_clampar(&mut lista, hw(17), 2, 8);
+        assert_eq!(page, 1);
+        assert_eq!(lista.len(), 16);
+        assert_eq!(intervalo_pagina(lista.len(), 8, page), 8..16);
+    }
+
+    #[test]
+    fn page_capacity_respects_monitor_width_and_scale() {
+        let narrow = capacidade_pagina(500, 1.0, 0.8);
+        let wide = capacidade_pagina(1800, 1.0, 0.8);
+        let scaled = capacidade_pagina(1800, 2.0, 0.8);
+        assert!(narrow >= 1 && narrow < wide);
+        assert!(wide <= 8 && scaled <= 8);
+        assert!(scaled < wide);
+    }
+
+    #[test]
+    fn repeated_identity_and_titles_do_not_materialize_a_new_list() {
+        let cache = vec![(hw(1), "Editor".to_owned()), (hw(2), "Terminal".to_owned())];
+        let incoming = cache.iter().map(|(h, title)| (*h, title.as_str()));
+        let (same_ids, titles_changed, updated) = prepara_lista(incoming, &cache);
+        assert!(same_ids);
+        assert!(!titles_changed);
+        assert!(updated.is_none());
+
+        let renamed = cache.iter().map(|(h, title)| (*h, if *h == hw(1) { "Draft" } else { title.as_str() }));
+        let (same_ids, titles_changed, updated) = prepara_lista(renamed, &cache);
+        assert!(same_ids && titles_changed);
+        assert_eq!(updated.unwrap()[0].1, "Draft");
+    }
 }

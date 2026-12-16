@@ -29,6 +29,10 @@ $progs = 'WacOSShell.exe', 'WacOSFinder.exe', 'WacOSSettings.exe', 'WacOSActivit
 if ($SemSistema) { $progs = $progs | Where-Object { $_ -notlike 'DialogoMac*' } }
 $progs += 'versao.txt'  # a versão (o GitHub Actions grava; o atualizador compara)
 if (Test-Path "$bin\WacOSTroca.exe") { $progs += 'WacOSTroca.exe' }  # BETA-TEST: troca para a edição em Rust (vem do publicar.ps1)
+if (Test-Path "$bin\WacOSQuickShare.exe") {
+    $progs += 'WacOSQuickShare.exe'
+    Copy-Item "$PSScriptRoot\..\rust-teste\quickshare\LICENSE" "$pkg\QuickShare-LICENSE.txt"
+}
 foreach ($p in $progs) {
     if (Test-Path "$bin\$p") { Copy-Item "$bin\$p" "$pkg\bin\$p" } else { Write-Host "faltando: bin\$p" }
 }
@@ -38,6 +42,7 @@ if (-not $AuthUX) { $AuthUX = @((Join-Path $env:USERPROFILE 'Documents\AuthUX\di
 if ($AuthUX -and (Test-Path (Join-Path $AuthUX 'instalar.ps1'))) {
     New-Item -ItemType Directory -Force "$pkg\tools\authux" | Out-Null
     Copy-Item "$AuthUX\*" "$pkg\tools\authux\" -Recurse -Force
+    & (Join-Path $PSScriptRoot 'update-authux-package.ps1') -PackageDirectory (Join-Path $pkg 'tools\authux')
     Write-Host "AuthUX (experimental): $AuthUX -> tools\authux"
 } else { Write-Host 'sem o AuthUX (pasta dist-wacos não encontrada): a opção não aparece nos Ajustes' }
 

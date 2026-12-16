@@ -179,6 +179,19 @@ pub fn refresh() {
                 continue;
             }
             let changed = *list != items;
+            let dock_batteries = if changed {
+                items.iter().map(|device| crate::dock::WirelessBatteryState {
+                    details: String::new(),
+                    id: device.id.clone(), name: device.name.clone(),
+                    icon: match device.kind {
+                        Kind::Keyboard => "tabler.keyboard",
+                        Kind::Mouse => "tabler.mouse",
+                        Kind::Headphones => "tabler.headphones",
+                        Kind::Earbuds => "tabler.device-airpods",
+                    }.to_string(),
+                    level: device.battery as i32,
+                }).collect()
+            } else { Vec::new() };
             let previous_list = std::mem::replace(&mut *list, items);
             let previous_cache = std::mem::replace(&mut *old_cache, Some(cache));
             let previous_missing = std::mem::replace(&mut *old_missing, Some(missing));
@@ -202,6 +215,10 @@ pub fn refresh() {
             drop(old_cache);
             drop(list);
             drop(state);
+
+            if changed {
+                crate::dock::update_wireless_battery_source("hid", dock_batteries);
+            }
 
             // Keep worker ownership during file I/O so no other scan overlaps it.
             if let Some((tmp, path)) = provisional {

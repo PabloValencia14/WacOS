@@ -196,6 +196,7 @@ fn widget_r() -> f32 {
 // ================= dados (thread de leitura)
 #[derive(Clone, Default)]
 pub struct Note {
+    picture: Option<std::sync::Arc<ui::Img>>,
     pub id: u32,
     pub aumid: String,
     pub app: String,
@@ -203,6 +204,8 @@ pub struct Note {
     pub body: String,
     /// FILETIME (100 ns, UTC)
     pub time: i64,
+    /// toast com campo de texto (<input type="text">): a dica do campo
+    pub reply: Option<String>,
 }
 #[derive(Clone, Default)]
 struct LogoPx {
@@ -220,7 +223,7 @@ struct Dados {
 }
 static DADOS: Mutex<Dados> = Mutex::new(Dados { data: Vec::new(), avisos: Vec::new(), logos: BTreeMap::new(), to_remove: Vec::new(), access: -1, wake: false });
 static CV: Condvar = Condvar::new();
-static RAPIDO_ATE: AtomicU32 = AtomicU32::new(0);
+static TOAST_RECHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 fn wnd_post(m: u32, l: isize) {
     let w = WND.load(Ordering::Relaxed);
@@ -250,7 +253,60 @@ fn now_ft() -> i64 {
         (f.dwHighDateTime as i64) << 32 | f.dwLowDateTime as i64
     }
 }
+/// toast com campo de texto (<input type="text">, como no exemplo do PowerShell): devolve a dica do campo
+fn resposta_do_xml(xml: &str) -> Option<String> {
+    let baixo = xml.to_ascii_lowercase();
+    for (i, _) in baixo.match_indices("<input") {
+        let Some(j) = baixo[i..].find('>') else { break };
+        let (tag, tb) = (&xml[i..i + j], &baixo[i..i + j]);
+        if tb.contains("type=\"text\"") || tb.contains("type='text'") {
+            let chave = "placeholdercontent=";
+            let dica = tb.find(chave).and_then(|k| {
+                let ini = k + chave.len() + 1;
+                let resto = tag.get(ini..)?;
+                let fim = resto.find(['"', '\''])?;
+                Some(resto[..fim].replace("&amp;", "&").replace("&quot;", "\""))
+            });
+            return Some(dica.unwrap_or_default());
+        }
+    }
+    None
+}
 /// lê uma notificação do Windows (texto do XML, app, hora)
+// The WinRT binding exposes text only. Look up the matching local image while
+// short-lived browser files still exist. Never fetch a remote resource.
+fn image_path(xml: &str) -> Option<std::path::PathBuf> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let image = doc.descendants().filter(|x| x.has_tag_name("image") && x.has_attribute("src"))
+        .min_by_key(|x| match x.attribute("placement") {
+            Some("appLogoOverride") => 0, Some("hero") => 2, _ => 1,
+        })?;
+    let src = image.attribute("src")?;
+    let path = if let Some(uri) = src.strip_prefix("file:///") {
+        percent_encoding::percent_decode_str(uri).decode_utf8().ok()?.into_owned()
+    } else { src.to_owned() };
+    let bytes = path.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' ||
+        !matches!(bytes[2], b'/' | b'\\') || path[2..].contains([':', '\0']) { return None; }
+    Some(path.into())
+}
+
+fn notification_picture(id: u32, reply: &mut Option<String>) -> Option<std::sync::Arc<ui::Img>> {
+    use crate::sqlite_ro::{Db, sqlite_api};
+    let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    let db = Db::open_ro(sqlite_api()?, &root.join(r"Microsoft\Windows\Notifications\wpndatabase.db"))?;
+    let stmt = db.prepare("SELECT Payload FROM Notification WHERE Id=?1 AND Type='toast' LIMIT 1")?;
+    if !stmt.bind_i64(1,id.into()) || !stmt.step_row() { return None; }
+    let xml = stmt.col_str(0);
+    *reply = resposta_do_xml(&xml);
+    let file = image_path(&xml)?;
+    drop(stmt);
+    drop(db);
+    if !file.starts_with(&root) || !file.canonicalize().ok()?.starts_with(root.canonicalize().ok()?) { return None; }
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 8 * 1024 * 1024 { return None; }
+    ui::load_photo(file.to_str()?, 96).map(std::sync::Arc::new)
+}
 fn parse(n: &UserNotification) -> Note {
     let mut x = Note { id: n.Id().unwrap_or(0), ..Default::default() };
     x.time = n.CreationTime().map(|d| d.UniversalTime).unwrap_or(0);
@@ -295,9 +351,48 @@ fn parse(n: &UserNotification) -> Note {
     }
     x
 }
+fn refresh_delay(visible: bool, subscribed: bool, retry: bool) -> Duration {
+    match (visible, subscribed, retry) {
+        (_, false, true) => Duration::from_millis(850),
+        (true, false, _) => Duration::from_secs(3),
+        _ => Duration::from_secs(60),
+    }
+}
+
+// A WinRT enumeration can be expensive even when it returns the same few items.
+// Use only metadata as a hint. WinRT remains authoritative for access and content.
+fn toast_revision() -> Option<String> {
+    use crate::sqlite_ro::{Db, sqlite_api};
+    let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    let db = Db::open_ro(sqlite_api()?, &root.join(r"Microsoft\Windows\Notifications\wpndatabase.db"))?;
+    let stmt = db.prepare(
+        "SELECT coalesce(group_concat(rev, ','), '-') FROM (
+            SELECT printf('%lld:%lld:%lld:%lld', Id, ArrivalTime, DataVersion, ExpiryTime) AS rev
+            FROM Notification WHERE Type='toast' ORDER BY Id
+        )"
+    )?;
+    if !stmt.step_row() { return None; }
+    let revision = stmt.col_str(0);
+    (!revision.is_empty()).then_some(revision)
+}
+
+fn can_reuse_snapshot(timer: bool, previous: Option<&str>, current: Option<&str>, age: Duration) -> bool {
+    timer && previous.is_some() && previous == current && age < Duration::from_secs(900)
+}
+
+fn wait_for_refresh(delay: Duration) -> bool {
+    let g = DADOS.lock().unwrap();
+    let (g, _) = CV.wait_timeout_while(g, delay, |d| !d.wake).unwrap();
+    !g.wake
+}
+
 fn worker() {
     const INTERVALO_MINIMO: Duration = Duration::from_millis(400);
     let l = UserNotificationListener::Current().ok();
+    let mut subscription = None;
+    let mut timer = false;
+    let mut revision: Option<String> = None;
+    let mut last_read = Instant::now();
     let mut last_sig = String::new();
     let mut seen: BTreeSet<u32> = BTreeSet::new();
     let mut first = true;
@@ -313,6 +408,8 @@ fn worker() {
         proxima_leitura = Instant::now() + INTERVALO_MINIMO;
         let rm = {
             let mut d = DADOS.lock().unwrap();
+            timer &= !d.wake && d.to_remove.is_empty();
+            d.wake = false; // Coalesce events received during the rate limit.
             let all_rm = std::mem::take(&mut d.to_remove);
             d.avisos.retain(|a| !all_rm.contains(&a.id));
             all_rm
@@ -335,9 +432,41 @@ fn worker() {
                 access = (st == UserNotificationListenerAccessStatus::Allowed) as i32;
             }
         }
+        if access != 1 {
+            LISTENER_READY.store(false, Ordering::Release);
+            if let (Some(listener), Some(token)) = (&l, subscription.take()) {
+                let _ = listener.RemoveNotificationChanged(token);
+            }
+            first = true;
+            revision = None;
+        }
         if access == 1 {
             if let Some(l) = &l {
-                if let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.get()) {
+                if subscription.is_none() {
+                    let handler = comum::windows::Foundation::TypedEventHandler::<UserNotificationListener, UserNotificationChangedEventArgs>::new(|_, _| {
+                        wake();
+                        Ok(())
+                    });
+                    subscription = l.NotificationChanged(&handler).ok();
+                }
+                let current = toast_revision();
+                if can_reuse_snapshot(timer, revision.as_deref(), current.as_deref(), last_read.elapsed()) {
+                    let w = WND.load(Ordering::Relaxed);
+                    let visible = w != 0 && unsafe { IsWindowVisible(HWND(w as *mut c_void)).as_bool() };
+                    timer = wait_for_refresh(refresh_delay(visible, subscription.is_some(), false));
+                    continue;
+                }
+                let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.get()) else {
+                    // Preserve the last snapshot on transient errors and allow native banners.
+                    LISTENER_READY.store(false, Ordering::Release);
+                    timer = false;
+                    wait_for_refresh(Duration::from_secs(10));
+                    continue;
+                };
+                revision = current;
+                last_read = Instant::now();
+                LISTENER_READY.store(true, Ordering::Release);
+                {
                     let mut still = HashMap::new();
                     for n in list {
                         let nid = n.Id().unwrap_or(0);
@@ -349,7 +478,8 @@ fn worker() {
                                 continue;
                             }
                         }
-                        let x = parse(&n);
+                        let mut x = parse(&n);
+                        x.picture = notification_picture(x.id, &mut x.reply);
                         let known = DADOS.lock().unwrap().logos.contains_key(&x.aumid);
                         if !known && !logos.contains_key(&x.aumid) {
                             let lp = n
@@ -405,21 +535,10 @@ fn worker() {
             }
             wnd_post(WM_NC_DATA, 0);
         }
-        // Cada leitura remonta toda a lista. Sem os toasts do Windows e os banners do Mac, ainda
-        // atualiza os selos do Dock, mas consulta com menos frequência em repouso.
         let w = WND.load(Ordering::Relaxed);
-        let espera = if (RAPIDO_ATE.load(Ordering::Relaxed).wrapping_sub(unsafe { GetTickCount() }) as i32) > 0 {
-            INTERVALO_MINIMO
-        } else if w != 0 && unsafe { IsWindowVisible(HWND(w as *mut c_void)).as_bool() } {
-            Duration::from_secs(1)
-        } else if !banners_on() && !crate::central::toasts_do_windows_ligados() {
-            Duration::from_secs(60)
-        } else {
-            Duration::from_secs(10)
-        };
-        let g = DADOS.lock().unwrap();
-        let (mut g, _) = CV.wait_timeout_while(g, espera, |d| !d.wake).unwrap();
-        g.wake = false;
+        let visible = w != 0 && unsafe { IsWindowVisible(HWND(w as *mut c_void)).as_bool() };
+        let retry = TOAST_RECHECK.swap(false, Ordering::AcqRel);
+        timer = wait_for_refresh(refresh_delay(visible, subscription.is_some(), retry)) && !retry;
     }
 }
 fn wake() {
@@ -578,6 +697,7 @@ struct N {
     has_glass: bool,
     /// o banner tem o vidro dele: antes dependia do vidro do painel e, com o vidro real, ficava sem (issue #138)
     has_banner_glass: bool,
+    real_banner: bool,
     real: bool,
     pecas: Vec<backdrop::Piece>,
     peca_tinta: Cor,
@@ -588,11 +708,12 @@ struct N {
     bans: Vec<Ban>,
     bhover: i32,
     bhover_x: bool,
+    rep_id: Option<u32>,
+    rep_on: bool,
+    rep_text: String,
     blast: f64,
     bh_px: i32,
-    toast: HWND,
-    toast_rect: RECT,
-    toast_moved: bool,
+    suppressed: HashMap<isize, SuppressedToast>,
     avisados: BTreeSet<String>,
     avisados_lidos: bool,
     /// modo foto: onde a coluna estaria (px de tela) e o tamanho (DIP)
@@ -642,6 +763,7 @@ fn n() -> &'static mut N {
         banner_host: false,
         has_glass: false,
         has_banner_glass: false,
+        real_banner: false,
         real: false,
         pecas: Vec::new(),
         peca_tinta: col(0.13, 0.13, 0.14, 0.5),
@@ -651,11 +773,12 @@ fn n() -> &'static mut N {
         bans: Vec::new(),
         bhover: -1,
         bhover_x: false,
+        rep_id: None,
+        rep_on: false,
+        rep_text: String::new(),
         blast: 0.0,
         bh_px: 0,
-        toast: HWND::default(),
-        toast_rect: RECT::default(),
-        toast_moved: false,
+        suppressed: HashMap::new(),
         avisados: BTreeSet::new(),
         avisados_lidos: false,
         foto: None,
@@ -717,7 +840,7 @@ fn host_glass() -> bool {
 }
 /// o cartão já tem vidro de algum tipo (inclui o vidro real do painel)
 fn card_glass() -> bool {
-    host_glass() || (n().real && !n().banner_host)
+    host_glass() || if n().banner_host { n().real_banner } else { n().real }
 }
 fn glass_init(h: HWND, banner: bool) -> bool {
     let Some(comp) = backdrop::compositor() else { return false };
@@ -782,7 +905,7 @@ unsafe fn glass_rect(dc: &ID2D1DeviceContext, r: RectF, radius: f32, tint: Cor, 
     }
     let mut pr = rf(r.left * k, r.top * k, r.right * k, r.bottom * k);
     let cut = cut_top * k;
-    if st.real && !st.banner_host {
+    if (st.banner_host && st.real_banner) || (!st.banner_host && st.real) {
         // vidro real (issue #51): só junta a peça (o recorte das camadas da pilha vira o topo dela)
         if cut > pr.top {
             pr.top = cut;
@@ -847,14 +970,14 @@ fn glass_end() {
     if st.foto.is_some() {
         return;
     }
-    if st.real && !st.banner_host {
+    if (st.banner_host && st.real_banner) || (!st.banner_host && st.real) {
         let mut wr = RECT::default();
         unsafe {
-            let _ = GetClientRect(st.back, &mut wr);
+            let _ = GetClientRect(if st.banner_host { st.bback } else { st.back }, &mut wr);
         }
         // cartões com texto: piso de tinta e um desfoque leve, como a Central de Controle (4,5); com 0 a tinta baixa
         // deixava o texto em cima do app de trás, com 20 o vidro real virava fosco chapado (sem clareza nem refração)
-        backdrop::set_pieces(st.back, wr.right as f32, wr.bottom as f32, &st.pecas, st.peca_tinta, 5.0);
+        backdrop::set_pieces(if st.banner_host { st.bback } else { st.back }, wr.right as f32, wr.bottom as f32, &st.pecas, st.peca_tinta, 5.0);
         st.pecas.clear();
         return;
     }
@@ -1144,6 +1267,32 @@ fn card_h(nt: &Note) -> f32 {
         return 57f32.max(12.0 + 16.0 + b.1 as f32 * 16.0 + 13.0);
     }
     MIN_H.max(PAD_V + TITLE_H + b.1 as f32 * LINE_H + PAD_V)
+}
+// ================= resposta no banner (toast com campo de texto): campo + botão Responder
+const REP_H: f32 = 28.0;
+const REP_GAP: f32 = 8.0;
+const REP_BTN_W: f32 = 64.0;
+const REP_MAX: usize = 500;
+/// altura do banner: o cartão, mais a linha da resposta quando o toast tem campo
+fn ban_card_h(nt: &Note) -> f32 {
+    card_h(nt) + if nt.reply.is_some() { REP_GAP + REP_H } else { 0.0 }
+}
+/// (campo, botão) da resposta, no fim do cartão do banner
+fn rep_rects(r: RectF) -> (RectF, RectF) {
+    let (topo, base) = (r.bottom - PAD_V - REP_H, r.bottom - PAD_V);
+    let botao = rf(r.right - PAD_R - REP_BTN_W, topo, r.right - PAD_R, base);
+    (rf(r.left + TEXT_X, topo, botao.left - 6.0, base), botao)
+}
+fn dentro(r: RectF, x: f32, y: f32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+/// a parte final de `s` que cabe em `larg` (o campo mostra o fim do que está sendo digitado)
+fn fim_visivel<'a>(tb: &IDWriteTextFormat, s: &'a str, larg: f32) -> &'a str {
+    let mut i = 0;
+    while i < s.len() && text_w(tb, &s[i..]) > larg {
+        i += s[i..].chars().next().map_or(1, |c| c.len_utf8());
+    }
+    &s[i..]
 }
 // ================= layout com animação: cada peça tem uma chave e anda com mola até o lugar novo
 fn layout() -> Vec<El> {
@@ -1492,7 +1641,19 @@ fn icon_for(dc: &ID2D1DeviceContext, g: &Group) -> Option<ID2D1Bitmap> {
     st.icons.insert(g.aumid.clone(), bmp.clone());
     bmp
 }
-unsafe fn draw_icon(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, g: &Group, r: RectF) {
+unsafe fn draw_icon(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, g: &Group, nt: &Note, r: RectF) {
+    if let Some(img) = &nt.picture {
+        let key = format!("picture/{}/{}", nt.id, nt.time);
+        let cache = &mut n().icons;
+        if !cache.contains_key(&key) {
+            if cache.len() >= 192 { cache.retain(|k,_| !k.starts_with("picture/")); }
+            cache.insert(key.clone(), ui::bitmap(&dc.cast().unwrap(),img.w,img.h,&img.px));
+        }
+        if let Some(Some(bitmap)) = cache.get(&key) {
+            dc.DrawBitmap(bitmap,Some(&r),1.0,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,None,None);
+            return;
+        }
+    }
     if let Some(b) = icon_for(dc, g) {
         dc.DrawBitmap(&b, Some(&r), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
         return;
@@ -1557,7 +1718,7 @@ unsafe fn draw_card(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal,
     if liquid::leopard() {
         leo_card(dc, br, r, 8.0, 1.0);
         let cy0 = (r.top + r.bottom) / 2.0;
-        draw_icon(dc, br, g, rf(r.left + ICON_X, cy0 - ICON / 2.0, r.left + ICON_X + ICON, cy0 + ICON / 2.0));
+        draw_icon(dc, br, g, nt, rf(r.left + ICON_X, cy0 - ICON / 2.0, r.left + ICON_X + ICON, cy0 + ICON / 2.0));
         let (tx0, top0) = (r.left + TEXT_X, r.top + PAD_V);
         text(dc, br, &nt.title, &tt, rf(tx0, top0, r.right - PAD_R, top0 + TITLE_H), col(0.0, 0.0, 0.0, 0.92), LEAD, false);
         if let (Some(l), _) = body(nt) {
@@ -1568,7 +1729,7 @@ unsafe fn draw_card(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal,
     }
     border(dc, br, p, r, card_r());
     let cy = (r.top + r.bottom) / 2.0;
-    draw_icon(dc, br, g, rf(r.left + ICON_X, cy - ICON / 2.0, r.left + ICON_X + ICON, cy + ICON / 2.0));
+    draw_icon(dc, br, g, nt, rf(r.left + ICON_X, cy - ICON / 2.0, r.left + ICON_X + ICON, cy + ICON / 2.0));
     let hover = n().hover == key;
     let right = r.right - PAD_R;
     let tx = r.left + TEXT_X;
@@ -1597,6 +1758,38 @@ unsafe fn draw_card(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal,
         br.SetColor(&p.text);
         dc.DrawTextLayout(pt(tx, row_top + TITLE_H), &l, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
+}
+/// campo de resposta do banner: fundo, contorno (azul quando digitando), texto/dica e botão Responder
+unsafe fn draw_reply(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal, r: RectF, nt: &Note, texto: &str, editando: bool) {
+    let (campo, botao) = rep_rects(r);
+    let azul = col(0.04, 0.52, 1.0, 1.0);
+    br.SetColor(&if ui::dark() { col(1.0, 1.0, 1.0, 0.10) } else { col(0.0, 0.0, 0.0, 0.06) });
+    dc.FillRoundedRectangle(&comum::rr(campo, REP_H / 2.0, REP_H / 2.0), br);
+    br.SetColor(&if editando { azul } else { p.line });
+    let c = rf(campo.left + 0.5, campo.top + 0.5, campo.right - 0.5, campo.bottom - 0.5);
+    dc.DrawRoundedRectangle(&comum::rr(c, REP_H / 2.0 - 0.5, REP_H / 2.0 - 0.5), br, 1.0, None);
+    let tb = tf(TF_BODY);
+    let area = rf(campo.left + 9.0, campo.top, campo.right - 6.0, campo.bottom);
+    let (mostra, cor) = if texto.is_empty() {
+        let dica = match nt.reply.as_deref() {
+            Some(d) if !d.is_empty() => d.to_string(),
+            _ => tr_pick("Digite uma resposta...", "Type a reply...").to_string(),
+        };
+        (dica, p.text2)
+    } else {
+        (fim_visivel(&tb, texto, area.right - area.left).to_string(), p.text)
+    };
+    text(dc, br, &mostra, &tb, area, cor, LEAD, false);
+    if editando {
+        let x = if texto.is_empty() { area.left } else { (area.left + text_w(&tb, &mostra)).min(area.right) };
+        br.SetColor(&p.text);
+        dc.FillRectangle(&rf(x, campo.top + 6.0, x + 1.0, campo.bottom - 6.0), br);
+    }
+    let on = !texto.trim().is_empty();
+    br.SetColor(&if on { azul } else { p.chip });
+    dc.FillRoundedRectangle(&comum::rr(botao, REP_H / 2.0, REP_H / 2.0), br);
+    let tp = tf(TF_PILL);
+    text(dc, br, &match comum::idioma::code() { "es" => "Copiar", "pt" => "Copiar", _ => "Copy" }.to_string(), &tp, botao, if on { col(1.0, 1.0, 1.0, 1.0) } else { p.text2 }, CENTER, false);
 }
 unsafe fn draw_circle_button(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal, r: RectF, gear: bool, hover: bool) {
     let rad = (r.right - r.left) / 2.0;
@@ -2771,7 +2964,7 @@ fn avisos_na_ilha() -> bool {
 fn ban_target_y(i: usize) -> f32 {
     let mut y = top();
     for b in n().bans.iter().take(i) {
-        y += card_h(&b.n) + BAN_GAP;
+        y += ban_card_h(&b.n) + BAN_GAP;
     }
     y
 }
@@ -2791,12 +2984,12 @@ fn ban_rect(i: usize) -> RectF {
     let b = &n().bans[i];
     let ox = PAD_L + ban_slide(b, anim::now()) * COL_W;
     let y = if b.y < 0.0 { ban_target_y(i) } else { b.y };
-    rf(ox, y, ox + CARD_W, y + card_h(&b.n))
+    rf(ox, y, ox + CARD_W, y + ban_card_h(&b.n))
 }
 fn banner_h() -> f32 {
     let mut h = top();
     for (i, b) in n().bans.iter().enumerate() {
-        h = h.max(b.y.max(ban_target_y(i)) + card_h(&b.n));
+        h = h.max(b.y.max(ban_target_y(i)) + ban_card_h(&b.n));
     }
     h + 14.0
 }
@@ -2850,6 +3043,10 @@ fn banner_paint() {
                 }
                 let g = Group { aumid: b.n.aumid.clone(), app: b.n.app.clone(), notes: Vec::new() };
                 draw_card(&dc, &br, &p, &g, &b.n, r, &format!("banner:{}", b.n.id));
+                if b.n.reply.is_some() {
+                    let (texto, on) = if st.rep_id == Some(b.n.id) { (st.rep_text.clone(), st.rep_on) } else { (String::new(), false) };
+                    draw_reply(&dc, &br, &p, r, &b.n, &texto, on);
+                }
                 if st.bhover == i as i32 && b.out_at < 0.0 {
                     let c = pt(r.left + 4.0, r.top + 4.0);
                     br.SetColor(&col(0.0, 0.0, 0.0, if dark { 0.35 } else { 0.12 }));
@@ -2870,6 +3067,7 @@ fn banner_hide() {
     let st = n();
     let was = !st.bans.is_empty();
     st.bans.clear();
+    rep_cancel();
     st.bhover = -1;
     st.bhover_x = false;
     st.blast = 0.0;
@@ -2892,6 +3090,9 @@ fn banner_out(i: usize) {
         return;
     }
     st.bans[i].out_at = anim::now();
+    if st.rep_id == Some(st.bans[i].n.id) {
+        rep_cancel();
+    }
     if !ban_any_in() {
         menubar::sound_changed(false);
     }
@@ -2961,7 +3162,7 @@ fn checar_avisos() {
             return;
         }
         let id = AVISO_ID + (SEQ.fetch_add(1, Ordering::Relaxed) + 1 & 0xFF_FFFF);
-        due.push((key, Note { id, aumid: format!("{dir}\\{exe}"), app: tr(app), title, body, time: now_ft() }));
+        due.push((key, Note { picture: None, reply: None, id, aumid: format!("{dir}\\{exe}"), app: tr(app), title, body, time: now_ft() }));
     };
     for v in read_tsv(&shell_data("lembretes.txt")) {
         // R id lista feito data título notas sinal
@@ -3050,7 +3251,7 @@ fn checar_avisos() {
         }
         wnd_post(WM_NC_DATA, 0);
         banner_show_note(nt);
-        if windows_toasts_enabled() && !crate::principal::nao_incomodar(Default::default()) {
+        if !crate::central::banners_paused() && windows_toasts_enabled() && !crate::principal::nao_incomodar(Default::default()) {
             shell::sound("notificacao");
         }
     }
@@ -3062,7 +3263,7 @@ fn local_tm(secs: i64) -> SYSTEMTIME {
 fn banner_show_note(nt: Note) {
     let st = n();
     // Foco / Não Perturbe ou jogo/vídeo em tela cheia: sem banner (a notificação fica na Central)
-    if !windows_toasts_enabled() || crate::principal::nao_incomodar(Default::default()) {
+    if crate::central::banners_paused() || !windows_toasts_enabled() || crate::principal::nao_incomodar(Default::default()) {
         log!("notificação: banner calado (foco ou tela cheia)");
         return;
     }
@@ -3162,6 +3363,48 @@ fn banner_frame() {
     }
     banner_paint();
 }
+/// índice do banner que está com a resposta sendo digitada
+fn rep_idx() -> Option<usize> {
+    let st = n();
+    let id = st.rep_id?;
+    st.bans.iter().position(|b| b.n.id == id && b.out_at < 0.0)
+}
+fn rep_cancel() {
+    let st = n();
+    st.rep_id = None;
+    st.rep_on = false;
+    st.rep_text.clear();
+}
+/// clique no campo: o banner ganha o foco (ele não ativa sozinho, por causa do WS_EX_NOACTIVATE)
+fn rep_focar(h: HWND, i: usize) {
+    let st = n();
+    let id = st.bans[i].n.id;
+    if st.rep_id != Some(id) {
+        st.rep_text.clear();
+    }
+    st.rep_id = Some(id);
+    st.rep_on = true;
+    unsafe {
+        let _ = SetForegroundWindow(h);
+        let _ = SetFocus(h);
+    }
+    banner_paint();
+}
+/// Responder: o Windows não entrega a resposta ao app que mandou o toast, então o texto vai para a
+/// área de transferência, o app abre e a notificação sai (igual a um clique nela)
+fn rep_enviar(i: usize) {
+    let texto = n().rep_text.trim().to_string();
+    if texto.is_empty() {
+        return;
+    }
+    let nt = n().bans[i].n.clone();
+    let owner = n().bwnd;
+    if !comum::util::clipboard_set_text(owner, &texto) { return; }
+    rep_cancel();
+    banner_out(i);
+    let _ = open_app(&nt);
+}
+
 unsafe extern "system" fn banner_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let st = n();
     match m {
@@ -3173,6 +3416,40 @@ unsafe extern "system" fn banner_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_CHAR => {
+            if st.rep_on {
+                let Some(i) = rep_idx() else {
+                    rep_cancel();
+                    return LRESULT(0);
+                };
+                match char::from_u32(w.0 as u32) {
+                    Some('\r' | '\n') => rep_enviar(i),
+                    Some('\u{8}') => {
+                        st.rep_text.pop();
+                    }
+                    Some('\u{1b}') => rep_cancel(),
+                    Some(c) if !c.is_control() && st.rep_text.chars().count() < REP_MAX => st.rep_text.push(c),
+                    _ => {}
+                }
+                banner_paint();
+            }
+            return LRESULT(0);
+        }
+        WM_KEYDOWN if st.rep_on && w.0 == 'V' as usize && tecla_desce(VK_CONTROL) => {
+            if let Some(t) = comum::util::clipboard_get_text(h) {
+                let cabe = REP_MAX.saturating_sub(st.rep_text.chars().count());
+                st.rep_text.extend(t.chars().map(|c| if c.is_control() { ' ' } else { c }).take(cabe));
+                banner_paint();
+            }
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            // perdeu o foco: para de digitar (o texto fica guardado até clicar no campo de novo)
+            if (w.0 & 0xFFFF) as u32 == WA_INACTIVE && st.rep_on {
+                st.rep_on = false;
+                banner_paint();
+            }
+        }
         WM_NC_BFRAME => {
             banner_frame();
             ui::frame_ack(h, WM_NC_BFRAME);
@@ -3185,7 +3462,7 @@ unsafe extern "system" fn banner_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                     if st.bans[i].out_at >= 0.0 {
                         continue;
                     }
-                    if i as i32 == st.bhover {
+                    if i as i32 == st.bhover || (st.rep_on && st.rep_id == Some(st.bans[i].n.id)) {
                         st.bans[i].until = st.bans[i].until.max(now + 1500); // com o ponteiro em cima não some
                     } else if now >= st.bans[i].until {
                         banner_out(i);
@@ -3224,8 +3501,26 @@ unsafe extern "system" fn banner_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                     return LRESULT(0);
                 }
                 if on_x {
+                    let id = st.bans[hv as usize].n.id;
                     banner_out(hv as usize);
+                    remove_ids(&[id]);
                     return LRESULT(0);
+                }
+                if st.bans[hv as usize].n.reply.is_some() {
+                    let i = hv as usize;
+                    let (campo, botao) = rep_rects(ban_rect(i));
+                    if dentro(campo, p.x, p.y) {
+                        rep_focar(h, i);
+                        return LRESULT(0);
+                    }
+                    if dentro(botao, p.x, p.y) {
+                        if st.rep_id == Some(st.bans[i].n.id) && !st.rep_text.trim().is_empty() {
+                            rep_enviar(i);
+                        } else {
+                            rep_focar(h, i);
+                        }
+                        return LRESULT(0);
+                    }
                 }
                 let nt = st.bans[hv as usize].n.clone();
                 banner_out(hv as usize);
@@ -3260,47 +3555,96 @@ unsafe extern "system" fn banner_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
     }
     DefWindowProcW(h, m, w, l)
 }
-// ================= o toast do Windows: a janela "New notification" do ShellExperienceHost vai para fora da tela
-fn is_toast(h: HWND) -> bool {
-    let st = n();
-    if h == st.toast {
-        return true;
+static LISTENER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+struct SuppressedToast {
+    pid: u32,
+    original: RECT,
+    moved: bool,
+    cloaked: bool,
+    announced: bool,
+}
+
+unsafe fn restore_toast(h: HWND, entry: SuppressedToast) {
+    // A hidden shell host can already have an empty title.
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    if pid == 0 || pid != entry.pid { return; }
+    if entry.moved {
+        let _ = SetWindowPos(h, None, entry.original.left, entry.original.top, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
     }
-    if shell::class_name(h) != "Windows.UI.Core.CoreWindow" {
+    if entry.cloaked {
+        let off = BOOL(0);
+        let _ = DwmSetWindowAttribute(h, DWMWA_CLOAK, &off as *const _ as *const c_void, 4);
+    }
+}
+
+unsafe extern "system" fn toast_hidden(_: HWINEVENTHOOK, event: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
+    if obj != OBJID_WINDOW.0 || h.0.is_null() { return; }
+    if event == EVENT_OBJECT_DESTROY {
+        n().suppressed.remove(&(h.0 as isize));
+    } else if !IsWindowVisible(h).as_bool() {
+        if let Some(entry) = n().suppressed.remove(&(h.0 as isize)) { restore_toast(h, entry); }
+    }
+}
+
+fn toast_title(t: &str) -> bool {
+    // The notification center shares a host and class with transient alerts.
+    if ["notification center", "centre de notifications", "centro de notificaciones", "central de notificações",
+        "benachrichtigungscenter", "centro notifiche", "notification centre"].iter().any(|name| t.contains(name)) {
+        return false;
+    }
+    const TITLES: [&str; 14] = ["notification", "notifica", "benachrichtigung", "уведомлен", "通知", "알림", "thông báo", "bildirim", "powiadomien", "notificación", "melding", "ilmoitus", "oznámení", "értesítés"];
+    TITLES.iter().any(|x| t.contains(x))
+}
+fn is_toast(h: HWND) -> bool {
+    if !matches!(shell::class_name(h).as_str(), "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "Windows.UI.Composition.DesktopWindowContentBridge") {
         return false;
     }
     // o título da janela do toast no idioma do Windows ("New notification", "Nova notificação", "Neue Benachrichtigung"...):
     // antes só inglês e português, e nos outros o toast do Windows aparecia junto com o do WacOS (issue #567)
     let t = shell::window_text(h).to_lowercase();
-    const TITULOS: [&str; 14] = ["notification", "notifica", "benachrichtigung", "уведомлен", "通知", "알림", "thông báo", "bildirim", "powiadomien", "notificación", "melding", "ilmoitus", "oznámení", "értesítés"];
-    if !TITULOS.iter().any(|x| t.contains(x)) {
-        return false;
-    }
+    if !toast_title(&t) { return false; }
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     let exe = apps::exe_of_pid(pid).to_lowercase();
-    if !exe.contains("shellexperiencehost.exe") && !exe.contains("explorer.exe") {
+    if !matches!(exe.rsplit('\\').next(), Some("shellexperiencehost.exe" | "explorer.exe" | "shellhost.exe")) {
         return false;
     }
-    st.toast = h;
     true
 }
-unsafe extern "system" fn on_toast(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
-    if obj != OBJID_WINDOW.0 || h.0.is_null() || !is_toast(h) || !(banners_on() || avisos_na_ilha()) {
-        return;
-    }
+unsafe extern "system" fn on_toast(_: HWINEVENTHOOK, event: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
+    if obj != OBJID_WINDOW.0 || h.0.is_null() || !LISTENER_READY.load(Ordering::Acquire) { return; }
+    let visible = IsWindowVisible(h).as_bool();
+    if !visible && !matches!(event, EVENT_OBJECT_CREATE | EVENT_OBJECT_NAMECHANGE) { return; }
+    if !is_toast(h) || !(banners_on() || avisos_na_ilha() || crate::central::banners_paused()) { return; }
+    if n().bwnd.0.is_null() && !avisos_na_ilha() { return; }
     let mut r = RECT::default();
-    let _ = GetWindowRect(h, &mut r);
-    if r.left <= -30000 {
-        return;
+    if GetWindowRect(h, &mut r).is_err() || r.left < -10000 { return; }
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    let entry = n().suppressed.entry(h.0 as isize).or_insert(SuppressedToast {
+        pid, original: r, moved: false, cloaked: false, announced: false,
+    });
+    // Windows may reuse or reposition a toast. Check actual DWM state instead of
+    // assuming a previous request still applies. Never hide/show the host.
+    let mut flags = 0u32;
+    let app_cloaked = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut flags as *mut _ as *mut c_void, 4).is_ok() && flags & 1 != 0;
+    if !app_cloaked {
+        let on = BOOL(1);
+        if DwmSetWindowAttribute(h, DWMWA_CLOAK, &on as *const _ as *const c_void, 4).is_ok() {
+            entry.cloaked = true;
+        } else if visible {
+            if !entry.moved { entry.original = r; }
+            entry.moved |= SetWindowPos(h, None, -32000, -32000, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS).is_ok();
+        }
     }
-    let st = n();
-    st.toast_rect = r;
-    st.toast_moved = true;
-    let _ = SetWindowPos(h, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    let _ = ShowWindow(h, SW_HIDE);
-    RAPIDO_ATE.store(GetTickCount().wrapping_add(3000), Ordering::Relaxed); // a leitura vem já, e depressa por 3 s
-    wake();
+    if visible && !entry.announced {
+        entry.announced = true;
+        TOAST_RECHECK.store(true, Ordering::Release);
+        wake();
+    }
 }
 unsafe extern "system" fn back_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if m == WM_MOUSEACTIVATE {
@@ -3356,7 +3700,9 @@ pub fn create(hi: HINSTANCE) -> bool {
         st.bwnd = CreateWindowExW(ex | WS_EX_NOACTIVATE, w!("ShellBanner"), w!("Notificação"), WS_POPUP, 0, 0, 10, 10, None, None, hi, None).unwrap_or_default();
         st.bback = CreateWindowExW(ex | WS_EX_NOACTIVATE, w!("ShellNotificacoesFundo"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None).unwrap_or_default();
         if !st.bwnd.0.is_null() && !st.bback.0.is_null() {
-            st.has_banner_glass = glass_init(st.bback, true);
+            st.real_banner = backdrop::liquid() && backdrop::real() && backdrop::attach(st.bback);
+            if !st.real_banner { st.has_banner_glass = glass_init(st.bback, true); }
+            log!("Notification banner glass: real={}, fallback={}", st.real_banner, st.has_banner_glass);
             let _ = DwmSetWindowAttribute(st.bback, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const c_void, 4);
             let _ = DwmSetWindowAttribute(st.bback, DWMWINDOWATTRIBUTE(34), &none as *const _ as *const c_void, 4);
             apps::ours().push(st.bwnd);
@@ -3365,7 +3711,11 @@ pub fn create(hi: HINSTANCE) -> bool {
             SetTimer(st.bwnd, 7, 30000, None); // avisos do Lembretes e do Calendário
         }
         // o toast do Windows sai da tela assim que aparece (o banner do Mac fica no lugar)
-        let _ = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_toast), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        for event in [EVENT_OBJECT_CREATE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED] {
+            let _ = SetWinEventHook(event, event, None, Some(on_toast), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        }
+        let _ = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, None, Some(toast_hidden), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let _ = SetWinEventHook(EVENT_OBJECT_HIDE, EVENT_OBJECT_HIDE, None, Some(toast_hidden), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         jogo::gancho_posicao(on_toast, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
     std::thread::spawn(|| {
@@ -3472,11 +3822,10 @@ pub fn set_widgets(list: Vec<Widget>, on_edit: Option<Rc<dyn Fn()>>) {
 pub fn stop() {
     let st = n();
     unsafe {
-        if st.toast_moved && !st.toast.0.is_null() && IsWindow(st.toast).as_bool() {
-            let _ = SetWindowPos(st.toast, None, st.toast_rect.left, st.toast_rect.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        for (hwnd, entry) in std::mem::take(&mut st.suppressed) {
+            restore_toast(HWND(hwnd as *mut c_void), entry);
         }
     }
-    st.toast_moved = false;
 }
 /// as notificações da Central agora (para o badge do Dock)
 static DATA_REV: AtomicU64 = AtomicU64::new(1);
@@ -3496,7 +3845,7 @@ pub struct Brief {
 fn exemplos() -> Vec<Note> {
     let agora = now_ft();
     let min = 600_000_000i64;
-    let nota = |id: u32, aumid: &str, app: &str, title: &str, body: &str, mins: i64| Note { id, aumid: aumid.into(), app: app.into(), title: title.into(), body: body.into(), time: agora - mins * min };
+    let nota = |id: u32, aumid: &str, app: &str, title: &str, body: &str, mins: i64| Note { picture: None, reply: None, id, aumid: aumid.into(), app: app.into(), title: title.into(), body: body.into(), time: agora - mins * min };
     vec![
         nota(1, "exemplo.mensagens", &tr("Mensagens"), "Ana", &tr("Chego em 10 minutos, pode ir pedindo o café."), 2),
         nota(2, "exemplo.mensagens", &tr("Mensagens"), "Ana", &tr("Você viu o e-mail da reunião?"), 15),
@@ -3536,4 +3885,64 @@ pub fn foto(tela_w: f32, tela_h: f32, banner: bool) {
     st.snap = true;
     st.slide = 0.0;
     paint();
+}
+
+
+#[cfg(test)]
+mod notification_image_tests {
+    use super::*;
+    #[test]
+    #[ignore = "Requires a local Windows test toast with an image and WACOS_TEST_TOAST_ID"]
+    fn local_toast_avatar() {
+        let id = std::env::var("WACOS_TEST_TOAST_ID").unwrap().parse::<u32>().unwrap();
+        unsafe { let _ = comum::windows::Win32::System::Com::CoInitializeEx(None, comum::windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        let listener = UserNotificationListener::Current().unwrap();
+        let toast = listener.GetNotification(id).unwrap();
+        assert_eq!(toast.Id().unwrap(),id);
+        let image = notification_picture(id, &mut None).expect("missing test picture");
+        assert!(image.w > 0 && image.h > 0 && image.w <= 96 && image.h <= 96);
+    }
+    #[test]
+    fn prefer_avatar_and_reject_network_paths() {
+        let xml = r#"<toast><image placement="hero" src="C:/wide.jpg"/><image placement="appLogoOverride" src="file:///C:/Test%20Folder/profile.tmp"/></toast>"#;
+        assert_eq!(image_path(xml).unwrap(), std::path::Path::new("C:/Test Folder/profile.tmp"));
+        for src in ["https://example.org/a.png", "//s/a", "file://server/path", "data:test", "../a"] {
+            assert!(image_path(&format!(r#"<toast><image src="{src}"/></toast>"#)).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod notification_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn metadata_only_skips_unchanged_background_reads() {
+        let age = Duration::from_secs(60);
+        assert!(can_reuse_snapshot(true, Some("a"), Some("a"), age));
+        assert!(!can_reuse_snapshot(false, Some("a"), Some("a"), age));
+        assert!(!can_reuse_snapshot(true, None, None, age));
+        assert!(!can_reuse_snapshot(true, Some("a"), Some("b"), age));
+        assert!(!can_reuse_snapshot(true, Some("a"), Some("a"), Duration::from_secs(900)));
+    }
+
+    #[test]
+    fn toast_titles_exclude_the_history_panel() {
+        for title in ["nueva notificación", "new notification", "nova notificação"] { assert!(toast_title(title)); }
+        for title in ["centro de notificaciones", "notification center", "central de notificações", ""] { assert!(!toast_title(title)); }
+    }
+
+    #[test]
+    fn idle_refresh_is_bounded_even_with_banners() {
+        for subscribed in [true, false] {
+            assert_eq!(refresh_delay(false, subscribed, false), Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    fn only_unsubscribed_listeners_need_a_toast_retry_or_panel_polling() {
+        assert_eq!(refresh_delay(true, false, false), Duration::from_secs(3));
+        assert_eq!(refresh_delay(false, false, true), Duration::from_millis(850));
+        assert_eq!(refresh_delay(true, true, true), Duration::from_secs(60));
+    }
 }

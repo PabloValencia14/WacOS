@@ -62,6 +62,7 @@ const TILE_R: f32 = 12.0;
 const WM_CC_FRAME: u32 = WM_APP + 70;
 const WM_CC_UPDATE: u32 = WM_APP + 71;
 const WM_VEIL_CLICK: u32 = WM_APP + 72;
+const WM_GALLERY_FRAME: u32 = WM_APP + 73;
 const T_POLL: usize = 1;
 const T_BT_CHANGE: usize = 2;
 const BT_POLL_OPEN_MS: u64 = 3000;
@@ -183,19 +184,19 @@ static CTLS: &[Ctl] = &[
     Ctl { id: "wifi", name: "Wi‑Fi", cat: "Conectividade", w: 2, h: 1, sym: "wifi", fb: 0xE701 },
     Ctl { id: "tocando", name: "Tocando Agora", cat: "Tocando Agora", w: 2, h: 2, sym: "play.fill", fb: 0xE768 },
     Ctl { id: "bluetooth", name: "Bluetooth", cat: "Conectividade", w: 2, h: 1, sym: "proprio.bluetooth", fb: 0xE702 },
-    Ctl { id: "airdrop", name: "AirDrop", cat: "Conectividade", w: 2, h: 1, sym: "dot.radiowaves.left.and.right", fb: 0xE72D },
+    Ctl { id: "airdrop", name: "Quick Share", cat: "Conectividade", w: 2, h: 1, sym: "dot.radiowaves.left.and.right", fb: 0xE72D },
     // os mesmos controles no tamanho pequeno (um círculo de 1×1), como o Mac deixa escolher ao editar (pedido do
     // broco no Discord: "bluetooth and airdrop should also be circles"). O padrão continua a cápsula, igual às
     // capturas do macOS 26/27; quem quiser o círculo troca em Editar Controles
     Ctl { id: "wifi_p", name: "Wi‑Fi", cat: "Conectividade", w: 1, h: 1, sym: "wifi", fb: 0xE701 },
     Ctl { id: "bluetooth_p", name: "Bluetooth", cat: "Conectividade", w: 1, h: 1, sym: "proprio.bluetooth", fb: 0xE702 },
-    Ctl { id: "airdrop_p", name: "AirDrop", cat: "Conectividade", w: 1, h: 1, sym: "dot.radiowaves.left.and.right", fb: 0xE72D },
+    Ctl { id: "airdrop_p", name: "Quick Share", cat: "Conectividade", w: 1, h: 1, sym: "dot.radiowaves.left.and.right", fb: 0xE72D },
     Ctl { id: "foco_p", name: "Foco", cat: "Foco", w: 1, h: 1, sym: "moon.fill", fb: 0xE708 },
     Ctl { id: "mission", name: "Mission Control", cat: "Mesa e Finder", w: 1, h: 1, sym: "rectangle.3.group", fb: 0xE7C4 },
-    Ctl { id: "organizador", name: "Organizador Visual", cat: "Mesa e Finder", w: 1, h: 1, sym: "squares.leading.rectangle", fb: 0xE7C4 },
+    Ctl { id: "organizador", name: "Organizador Visual", cat: "Mesa e Finder", w: 1, h: 1, sym: "proprio.organizador", fb: 0xE7C4 },
     Ctl { id: "espelhar", name: "Espelhar Tela", cat: "Tela e Brilho", w: 1, h: 1, sym: "rectangle.on.rectangle", fb: 0xEC15 },
     Ctl { id: "escuro", name: "Modo Escuro", cat: "Tela e Brilho", w: 1, h: 1, sym: "circle.lefthalf.filled", fb: 0xE793 },
-    Ctl { id: "captura", name: "Captura de Tela", cat: "Captura de Tela", w: 1, h: 1, sym: "camera.viewfinder", fb: 0xE722 },
+    Ctl { id: "captura", name: "Captura de Tela", cat: "Captura de Tela", w: 1, h: 1, sym: "camera.fill", fb: 0xE722 },
     Ctl { id: "foco", name: "Foco", cat: "Foco", w: 2, h: 1, sym: "moon.fill", fb: 0xE708 },
     Ctl { id: "tela", name: "Tela", cat: "Tela e Brilho", w: 4, h: 1, sym: "sun.max", fb: 0xE706 },
     Ctl { id: "som", name: "Som", cat: "Sons", w: 4, h: 1, sym: "speaker.wave.3.fill", fb: 0xE767 },
@@ -208,6 +209,7 @@ static CTLS: &[Ctl] = &[
     Ctl { id: "terminal", name: "Terminal", cat: "Utilitários", w: 1, h: 1, sym: "terminal", fb: 0xE756 },
     Ctl { id: "lupa", name: "Lupa", cat: "Acessibilidade", w: 1, h: 1, sym: "plus.magnifyingglass", fb: 0xE71E },
     Ctl { id: "teclado", name: "Teclado na Tela", cat: "Teclados", w: 1, h: 1, sym: "keyboard", fb: 0xE765 },
+    Ctl { id: "teclado_toque", name: "Teclado de Toque", cat: "Teclados", w: 1, h: 1, sym: "keyboard.fill", fb: 0xE765 },
     Ctl { id: "alarme", name: "Alarme", cat: "Relógio", w: 1, h: 1, sym: "alarm", fb: 0xEA8F },
     Ctl { id: "cronometro", name: "Cronômetro", cat: "Relógio", w: 1, h: 1, sym: "stopwatch", fb: 0xE916 },
     Ctl { id: "temporizador", name: "Temporizador", cat: "Relógio", w: 1, h: 1, sym: "timer", fb: 0xE823 },
@@ -227,6 +229,7 @@ enum Det {
     Foco = 2,
     Tela = 3,
     Som = 4,
+    QuickShare = 5,
 }
 #[derive(Clone)]
 struct Out {
@@ -240,7 +243,9 @@ struct Slot {
     r: RectF,
     idx: usize,
 }
+mod quick_share;
 struct C {
+    quick: quick_share::Panel,
     wnd: HWND,
     back: HWND,
     s: ui::GpuSurface,
@@ -320,6 +325,7 @@ fn c() -> &'static mut C {
         drag_active: false,
         editing: false,
         detail: None,
+        quick: Default::default(),
         detail_at: 0.0,
         detail_from: rf(0.0, 0.0, 0.0, 0.0),
         nets: Vec::new(),
@@ -337,7 +343,7 @@ fn c() -> &'static mut C {
     })
 }
 fn tahoe() -> bool {
-    liquid::on()
+    liquid::on() || matches!(c().detail, Some(Det::QuickShare | Det::Foco))
 }
 fn sc() -> f32 {
     if c().foto.is_some() {
@@ -775,6 +781,61 @@ fn localsend() -> Option<String> {
         }
         let _ = RegCloseKey(h);
         achou
+    }
+}
+// A timed pause affects WacOS only. An absolute deadline survives sleep
+// and restarts without a background timer or a Windows registry change.
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+fn minutes_remaining(deadline: u64, now: u64) -> u64 {
+    deadline.saturating_sub(now).div_ceil(60)
+}
+fn pause_minutes() -> u64 {
+    let deadline = shell::setting("focus_pause_until", "0").parse().unwrap_or(0);
+    minutes_remaining(deadline, unix_seconds())
+}
+pub(crate) fn banners_paused() -> bool { pause_minutes() > 0 }
+pub(crate) fn pause_banners(minutes: u64) {
+    let until = if minutes == 0 { 0 } else { unix_seconds() + 60 * minutes };
+    shell::set_setting("focus_pause_until", &until.to_string());
+    let active = minutes != 0 || !toasts_do_windows_ligados();
+    with_st(|s| s.focus = active);
+}
+#[test]
+fn banner_pause_expires_after_sleep() {
+    assert_eq!(minutes_remaining(0,42),0);
+    assert_eq!(minutes_remaining(3700,100),60);
+    assert_eq!(minutes_remaining(3700,3699),1);
+    assert_eq!(minutes_remaining(3700,3700),0);
+    assert_eq!(minutes_remaining(3700,7500),0);
+}
+
+/// liga ou desliga o Foco de verdade: o Assistente de Foco do Windows (o "Não Perturbe" dele: sem toast, sem som de
+/// notificação, os apps sabem que é para não incomodar) e o ToastEnabled, que os banners do WacOS e a Central leem.
+/// Só o registro não bastava: o Windows não percebe a mudança dele até reiniciar, e o som das notificações continuava
+fn aplica_foco(on: bool) {
+    reg_set_dw(PUSH, "ToastEnabled", if on { 0 } else { 1 });
+    if !shell::foto() {
+        assistente_de_foco(on);
+    }
+}
+/// o Assistente de Foco do Windows pelo estado WNF que o próprio Configurações publica
+/// (WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED: 0 desligado, 1 só prioridade, 2 só alarmes); "só alarmes" é o
+/// equivalente ao Não Perturbe do Mac. Sem a função no ntdll (não deve acontecer), fica só o registro
+fn assistente_de_foco(on: bool) {
+    type Atualiza = unsafe extern "system" fn(*const u64, *const c_void, u32, *const c_void, *const c_void, u32, u32) -> i32;
+    const QUIETHOURS: u64 = 0x0D83_063E_A3BF_1C75;
+    unsafe {
+        use comum::windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let Ok(nt) = GetModuleHandleW(w!("ntdll.dll")) else { return };
+        let Some(f) = GetProcAddress(nt, s!("NtUpdateWnfStateData")) else { return };
+        let f: Atualiza = std::mem::transmute(f);
+        let perfil: u32 = if on { 2 } else { 0 };
+        let r = f(&QUIETHOURS, &perfil as *const u32 as *const c_void, 4, std::ptr::null(), std::ptr::null(), 0, 0);
+        if r != 0 {
+            log!("foco: o Assistente de Foco do Windows recusou (0x{r:08X})");
+        }
     }
 }
 pub(crate) fn toasts_do_windows_ligados() -> bool {
@@ -1255,7 +1316,7 @@ fn read_fast_agora() {
             mute = v.GetMute().map(|m| m.as_bool()).unwrap_or(false);
         }
     }
-    let focus = !toasts_do_windows_ligados();
+    let focus = banners_paused() || !toasts_do_windows_ligados();
     let air = reg_dw(CDP, "NearShareChannelUserAuthzPolicy", 0) as i32;
     let mut radio_live: [Option<i32>; 2] = [None, None];
     if !shell::foto() {
@@ -1528,23 +1589,68 @@ fn colors() -> Pal {
         return Pal { tint: col(1.0, 1.0, 1.0, 0.96), tile: col(0.0, 0.0, 0.0, 0.045), tile_line: col(0.0, 0.0, 0.0, 0.16), text: col(0.0, 0.0, 0.0, 0.92), text2: col(0.0, 0.0, 0.0, 0.55), off: col(1.0, 1.0, 1.0, 1.0), off_glyph: col(0.25, 0.25, 0.27, 1.0), track: col(0.0, 0.0, 0.0, 0.2), fill: col(0.24, 0.47, 0.87, 1.0), knob_icon: col(0.0, 0.0, 0.0, 0.6) };
     }
     if ui::dark() {
-        return Pal { tint: col(0.11, 0.11, 0.12, 0.42), tile: col(1.0, 1.0, 1.0, 0.09), tile_line: col(1.0, 1.0, 1.0, 0.10), text: col(1.0, 1.0, 1.0, 0.94), text2: col(1.0, 1.0, 1.0, 0.55), off: col(1.0, 1.0, 1.0, 0.16), off_glyph: col(1.0, 1.0, 1.0, 0.9), track: col(1.0, 1.0, 1.0, 0.14), fill: col(1.0, 1.0, 1.0, 0.95), knob_icon: col(0.0, 0.0, 0.0, 0.55) };
+        return Pal { tint: if tahoe() { col(0.11, 0.11, 0.12, 0.42) } else { crate::som::tinta_sequoia(true) }, tile: col(1.0, 1.0, 1.0, 0.09), tile_line: col(1.0, 1.0, 1.0, 0.10), text: col(1.0, 1.0, 1.0, 0.94), text2: col(1.0, 1.0, 1.0, 0.55), off: col(1.0, 1.0, 1.0, 0.16), off_glyph: col(1.0, 1.0, 1.0, 0.9), track: col(1.0, 1.0, 1.0, 0.14), fill: col(1.0, 1.0, 1.0, 0.95), knob_icon: col(0.0, 0.0, 0.0, 0.55) };
     }
-    Pal { tint: col(0.96, 0.96, 0.97, 0.42), tile: col(1.0, 1.0, 1.0, 0.55), tile_line: col(0.0, 0.0, 0.0, 0.06), text: col(0.0, 0.0, 0.0, 0.88), text2: col(0.0, 0.0, 0.0, 0.50), off: col(0.0, 0.0, 0.0, 0.10), off_glyph: col(0.0, 0.0, 0.0, 0.75), track: col(0.0, 0.0, 0.0, 0.09), fill: col(1.0, 1.0, 1.0, 1.0), knob_icon: col(0.0, 0.0, 0.0, 0.55) }
+    Pal { tint: if tahoe() { col(0.96, 0.96, 0.97, 0.42) } else { crate::som::tinta_sequoia(false) }, tile: col(1.0, 1.0, 1.0, 0.55), tile_line: col(0.0, 0.0, 0.0, 0.06), text: col(0.0, 0.0, 0.0, 0.88), text2: col(0.0, 0.0, 0.0, 0.50), off: col(0.0, 0.0, 0.0, 0.10), off_glyph: col(0.0, 0.0, 0.0, 0.75), track: col(0.0, 0.0, 0.0, 0.09), fill: col(1.0, 1.0, 1.0, 1.0), knob_icon: col(0.0, 0.0, 0.0, 0.55) }
 }
 unsafe fn text(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, s: &str, r: RectF, tf: &IDWriteTextFormat, cl: Cor) {
     br.SetColor(&cl);
     dc.DrawText(&w(s), tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
 }
 pub(crate) unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, fb: u16, r: RectF, cl: Cor) {
+    sym_peso(dc, br, name, fb, r, cl, 0.0);
+}
+/// o mesmo, com o traço engrossado `peso` px de cada lado: na Central do Sequoia os símbolos são semibold, bem mais
+/// cheios que os SVG (peso regular) de icones\simbolos
+unsafe fn sym_peso(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, fb: u16, r: RectF, cl: Cor, peso: f32) {
     br.SetColor(&cl);
+    // AirDrop e Organizador Visual: os símbolos da Central do Mac não existem entre os SF Symbols públicos (a pasta
+    // icones\simbolos não tem nenhum dos dois), então são desenhados aqui, com o traço do Bluetooth.
+    // AirDrop: um ponto no centro e três arcos concêntricos abertos embaixo.
+    // Organizador Visual: três quadradinhos cheios em coluna à esquerda e um retângulo arredondado vazado à direita
+    if name == "proprio.airdrop" || name == "proprio.organizador" {
+        let (cx, cy, hh) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, (r.right - r.left).min(r.bottom - r.top));
+        let wd = hh * 0.085 + peso * 2.0;
+        if name == "proprio.airdrop" {
+            let raio = hh * 0.53;
+            // a abertura embaixo deixa o desenho mais curto embaixo: desce o centro para ficar no meio do quadro
+            let cy = cy + raio * 0.146;
+            let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() };
+            let ss = ui::d2d().CreateStrokeStyle(&props, None).ok();
+            for k in [1.0f32, 0.68, 0.36] {
+                let rr = raio * k - wd / 2.0;
+                let (dx, dy) = (rr * 0.7071, rr * 0.7071);
+                if let Ok(g) = ui::d2d().CreatePathGeometry() {
+                    if let Ok(sk) = g.Open() {
+                        sk.BeginFigure(pt(cx - dx, cy + dy), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sk.AddArc(&D2D1_ARC_SEGMENT { point: pt(cx + dx, cy + dy), size: D2D_SIZE_F { width: rr, height: rr }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: D2D1_ARC_SIZE_LARGE });
+                        sk.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sk.Close();
+                        dc.DrawGeometry(&g, br, wd, ss.as_ref());
+                    }
+                }
+            }
+            dc.FillEllipse(&ell(pt(cx, cy), raio * 0.13, raio * 0.13), br);
+        } else {
+            let (lw, lh) = (hh * 1.47, hh);
+            let (x0, y0) = (cx - lw / 2.0, cy - lh / 2.0);
+            let q = lw * 0.15;
+            for i in 0..3 {
+                let y = y0 + (lh - q) * i as f32 / 2.0;
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rf(x0, y, x0 + q, y + q), radiusX: q * 0.22, radiusY: q * 0.22 }, br);
+            }
+            let caixa = rf(x0 + lw * 0.29 + wd / 2.0, y0 + wd / 2.0, x0 + lw - wd / 2.0, y0 + lh - wd / 2.0);
+            dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: caixa, radiusX: lw * 0.11, radiusY: lw * 0.11 }, br, wd, None);
+        }
+        return;
+    }
     // Bluetooth e Calculadora: desenhados aqui com a altura e o peso dos símbolos SF (issue #8)
     if name == "proprio.bluetooth" || name == "proprio.calculadora" {
         let (cx, cy, hh) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, (r.right - r.left).min(r.bottom - r.top));
         let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
         let ss = ui::d2d().CreateStrokeStyle(&props, None).ok();
         if name == "proprio.bluetooth" {
-            let (h, a, wd) = (hh * 0.40, hh * 0.21, hh * 0.085);
+            let (h, a, wd) = (hh * 0.40, hh * 0.21, hh * 0.085 + peso * 2.0);
             if let Ok(g) = ui::d2d().CreatePathGeometry() {
                 if let Ok(sk) = g.Open() {
                     sk.BeginFigure(pt(cx - a, cy - h * 0.5), D2D1_FIGURE_BEGIN_HOLLOW);
@@ -1555,7 +1661,7 @@ pub(crate) unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, nam
                 }
             }
         } else {
-            let (wd, q, arm) = (hh * 0.085, hh * 0.25, hh * 0.15);
+            let (wd, q, arm) = (hh * 0.085 + peso * 2.0, hh * 0.25, hh * 0.15);
             draw_strokes(
                 dc,
                 br,
@@ -1580,6 +1686,10 @@ pub(crate) unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, nam
     // símbolos em camadas, como o Mac desenha a Central (pedido do broco no Discord: "sections that aren't fully
     // opacity like the timer icon"); o Leopard (10.5) não tinha isso
     let sec = if liquid::leopard() { &[][..] } else { camadas_secundarias(name) };
+    // o Wi-Fi fica no traço do SVG: engrossado, os vãos entre os arcos quase somem (no Mac eles aparecem bem)
+    if peso > 0.0 && name != "wifi" && sec.is_empty() && simbolo::draw_peso(&rt, name, r, &br.cast().unwrap(), peso) {
+        return;
+    }
     if simbolo::draw_camadas(&rt, name, r, &br.cast().unwrap(), sec, 0.45) {
         return;
     }
@@ -1713,8 +1823,11 @@ unsafe fn circle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal, cc
         br.SetColor(&if on { on_color } else { p.off });
         dc.FillEllipse(&ell(cc, r, r), br);
     }
-    let s = r * 0.45; // idem (Sequoia e os círculos apagados do Tahoe)
-    sym(dc, br, sy, fb, rf(cc.x - s, cc.y - s, cc.x + s, cc.y + s), if on { col(1.0, 1.0, 1.0, 1.0) } else { p.off_glyph });
+    // Sequoia: o símbolo ocupa ~55% do círculo e é semibold, como nas capturas do Mac (com 45% e o traço regular
+    // ficava pequeno e fino); os círculos apagados do Tahoe continuam com 45%
+    let sequoia = !liquid::on();
+    let s = r * if sequoia { 0.55 } else { 0.45 };
+    sym_peso(dc, br, sy, fb, rf(cc.x - s, cc.y - s, cc.x + s, cc.y + s), if on { col(1.0, 1.0, 1.0, 1.0) } else { p.off_glyph }, if sequoia { 0.18 } else { 0.0 });
 }
 /// controle deslizante grosso do Sequoia: trilho translúcido, parte cheia branca e botão redondo na ponta
 unsafe fn slider(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal, t: RectF, v: f32, sy: &str, fb: u16) {
@@ -1898,7 +2011,7 @@ unsafe fn paint_sequoia(dc: &ID2D1DeviceContext, _wpx: i32) {
         dc.DrawRoundedRectangle(&comum::rr(rf(1.5, 1.5, PW - 1.5, ph - 1.5), r_ - 1.0, r_ - 1.0), &br, 1.0, None);
     }
     cs.hits.clear();
-    let blue = col(0.04, 0.52, 1.0, 1.0);
+    let blue = ui::destaque_ou(col(0.04, 0.52, 1.0, 1.0));
     let hit = |id: HitId, r: RectF| c().hits.push(Hit { id, r, arg: -1 });
     // conectividade
     let conn = rf(M, M, M + COL, M + CONN_H);
@@ -1913,15 +2026,11 @@ unsafe fn paint_sequoia(dc: &ID2D1DeviceContext, _wpx: i32) {
         tr("Não conectado")
     };
     let bt_sub = bt_subtitle(st.radio[1], &cs.bts);
-    let air_sub = match st.airdrop {
-        2 => tr("Todos"),
-        1 => tr("Só Meus Dispositivos"),
-        _ => tr("Desativado"),
-    };
+    let quick_share_sub = tr("Compartilhar arquivos");
     let rows = [
         (HitId::WifiBtn, HitId::Wifi, "wifi", 0xE701u16, "Wi‑Fi".to_string(), wifi_sub, st.radio[0] == 1),
         (HitId::BtBtn, HitId::Bt, "proprio.bluetooth", 0xE702, "Bluetooth".into(), bt_sub, st.radio[1] == 1),
-        (HitId::Airdrop, HitId::Airdrop, "dot.radiowaves.left.and.right", 0xE72D, "AirDrop".into(), air_sub, st.airdrop > 0),
+        (HitId::Airdrop, HitId::Airdrop, "dot.radiowaves.left.and.right", 0xE72D, "Quick Share".into(), quick_share_sub, false),
     ];
     for (i, row) in rows.iter().enumerate() {
         let cy = conn.top + 26.0 + i as f32 * 44.0;
@@ -1938,12 +2047,13 @@ unsafe fn paint_sequoia(dc: &ID2D1DeviceContext, _wpx: i32) {
     tile(dc, &br, &p, focus);
     circle(dc, &br, &p, pt(focus.left + 26.0, (focus.top + focus.bottom) / 2.0), 15.0, st.focus, "moon.fill", 0xE708, col(0.37, 0.36, 0.90, 1.0));
     text(dc, &br, &tr("Foco"), rf(focus.left + 48.0, focus.top, focus.right - 6.0, focus.bottom), &tf_bold, p.text);
-    hit(HitId::Focus, focus);
+    hit(HitId::Focus, rf(focus.left, focus.top, focus.left + 46.0, focus.bottom));
+    hit(HitId::FocusText, rf(focus.left + 46.0, focus.top, focus.right, focus.bottom));
     // Organizador Visual e Espelhar Tela
     let sw = (COL - G) / 2.0;
     let mc = rf(x2, M + 75.0, x2 + sw, M + CONN_H);
     let mir = rf(x2 + sw + G, M + 75.0, PW - M, M + CONN_H);
-    for (r, sy, fb, label, id) in [(mc, "squares.leading.rectangle", 0xE7C4u16, tr("Organizador\nVisual"), HitId::Stage), (mir, "rectangle.on.rectangle", 0xEC15, tr("Espelhar\nTela"), HitId::Mirror)] {
+    for (r, sy, fb, label, id) in [(mc, "proprio.organizador", 0xE7C4u16, tr("Organizador\nVisual"), HitId::Stage), (mir, "rectangle.on.rectangle", 0xEC15, tr("Espelhar\nTela"), HitId::Mirror)] {
         tile(dc, &br, &p, r);
         let aceso = id == HitId::Stage && palco::on();
         if aceso {
@@ -1955,7 +2065,9 @@ unsafe fn paint_sequoia(dc: &ID2D1DeviceContext, _wpx: i32) {
             }
         }
         let cx = (r.left + r.right) / 2.0;
-        sym(dc, &br, sy, fb, rf(cx - 10.0, r.top + 12.0, cx + 10.0, r.top + 28.0), if aceso { col(1.0, 1.0, 1.0, 1.0) } else { p.text });
+        // Sequoia: o símbolo maior e semibold, como no Mac
+        let (meio, alto, peso) = if liquid::on() || leo { (10.0, 16.0, 0.0) } else { (10.6, 16.2, 0.18) };
+        sym_peso(dc, &br, sy, fb, rf(cx - meio, r.top + 10.5, cx + meio, r.top + 10.5 + alto), if aceso { col(1.0, 1.0, 1.0, 1.0) } else { p.text }, peso);
         text(dc, &br, &label, rf(r.left + 2.0, r.top + 30.0, r.right - 2.0, r.bottom - 4.0), &tf_tile, p.text);
         hit(id, r);
     }
@@ -2005,12 +2117,16 @@ unsafe fn paint_sequoia(dc: &ID2D1DeviceContext, _wpx: i32) {
     sym(dc, &br, "forward.fill", 0xE893, rf(med.right - 32.0, cy - 7.0, med.right - 12.0, cy + 7.0), ctl);
     hit(HitId::Play, rf(med.right - 64.0, med.top, med.right - 38.0, med.bottom));
     hit(HitId::Next, rf(med.right - 38.0, med.top, med.right, med.bottom));
-    // Editar controles
+    // Editar controles e Captura de Tela
     y += BLOCK + G;
     let ed = rf(M, y, M + EDIT, y + EDIT);
     tile(dc, &br, &p, ed);
     sym(dc, &br, "slider.horizontal.3", 0xE713, rf(ed.left + 11.0, ed.top + 12.0, ed.right - 11.0, ed.bottom - 12.0), p.text);
     hit(HitId::Edit, ed);
+    let shot = rf(M + EDIT + G, y, M + 2.0 * EDIT + G, y + EDIT);
+    tile(dc, &br, &p, shot);
+    sym(dc, &br, "camera.fill", 0xE722, rf(shot.left + 11.0, shot.top + 11.0, shot.right - 11.0, shot.bottom - 11.0), p.text);
+    hit(HitId::Shot, shot);
     dc.PopLayer();
 }
 /// o monitor em que a Central abriu (0: o principal)
@@ -2072,8 +2188,9 @@ fn detail_h() -> f32 {
     let mut h = DET_TOP;
     match cs.detail {
         Some(Det::Wifi) => h += if ssid_vazio { 0.0 } else { DET_HEAD + DET_ROW } + 22.0 + cs.nets.len().clamp(1, 6) as f32 * DET_ROW,
+        Some(Det::QuickShare) => h += DET_HEAD + cs.quick.rows() as f32 * DET_ROW,
         Some(Det::Bt) => h += DET_HEAD + cs.bts.len().clamp(1, 6) as f32 * DET_ROW,
-        Some(Det::Foco) => h += 4.0 * DET_ROW,
+        Some(Det::Foco) => h += DET_HEAD + 6.0 * DET_ROW,
         Some(Det::Tela) => h += if mons_visiveis() { mons().len() as f32 * (DET_HEAD + 30.0) } else { 30.0 } + 12.0 + 69.0,
         Some(Det::Som) => h += 30.0 + DET_HEAD + cs.det_outs.len().max(1) as f32 * DET_ROW,
         None => return 0.0,
@@ -2142,6 +2259,10 @@ fn bt_loading() -> bool {
 }
 pub fn is_bt_loading() -> bool {
     bt_loading()
+}
+fn bt_toggle_target(radio_on: bool, connected: Option<bool>) -> std::result::Result<bool, &'static str> {
+    if !radio_on { return Err("Bluetooth is off. Turn on the Bluetooth radio, then try again."); }
+    connected.map(|on| !on).ok_or("Windows could not read this device's current connection state.")
 }
 fn should_poll_bt(detail: Option<Det>, radio_bt: i32, now: u64, last_read: u64) -> bool {
     radio_bt == 1
@@ -2245,70 +2366,47 @@ fn refresh_bt_after_radio(w: isize, on: bool) {
         }
     });
 }
-fn toggle_bt_device(dev: BtDevice) {
+pub fn toggle_bluetooth_device(dev: BtDevice) {
     if dev.address == 0 {
-        open_settings("bluetooth");
+        crate::atualizacao::avisar("Bluetooth", "Windows did not provide a usable address for this device.");
+        return;
+    }
+    if dev.name.is_empty() {
+        crate::atualizacao::avisar("Bluetooth", "Windows did not provide a name for this device.");
         return;
     }
     if shell::foto() {
         return;
     }
     if BT_BUSY.compare_exchange(0, dev.address, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        crate::atualizacao::avisar("Bluetooth", "Another Bluetooth device operation is already in progress.");
         return;
     }
     let w = c().wnd.0 as isize;
-    paint();
+    if w != 0 { paint(); }
     std::thread::spawn(move || {
         let ci = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let mut turned_on = false;
-        if with_st(|s| s.radio[1] == 0) {
-            RADIO_BUSY[1].store(true, Ordering::SeqCst);
-            if RADIOS.lock().unwrap()[1].is_none() {
-                load_radios(w);
-            }
-            if let Some(r) = RADIOS.lock().unwrap()[1].clone() {
-                if let Ok(op) = r.SetStateAsync(RadioState::On) {
-                    let _ = op.get();
+        let current = comum::btaudio::is_connected(dev.address);
+        let failure = if !comum::btaudio::has_audio_filters(dev.address) {
+            Some("Windows does not expose a connect or disconnect operation for this device profile. Use Bluetooth Settings for this device.".to_string())
+        } else {
+            match bt_toggle_target(with_st(|s| s.radio[1] == 1), current) {
+                Err(message) => Some(message.to_string()),
+                Ok(target) if !comum::btaudio::toggle_and_wait(dev.address, target, if target { 8000 } else { 5000 }) => {
+                    Some(format!("Windows could not {} {}. Check that the device is nearby and try again.", if target { "connect" } else { "disconnect" }, dev.name))
                 }
-                if let Ok(state) = r.State() {
-                    turned_on = state == RadioState::On;
-                    with_st(|s| s.radio[1] = turned_on as i32);
-                }
+                Ok(_) => None,
             }
-            RADIO_BUSY[1].store(false, Ordering::SeqCst);
-            if turned_on {
-                for _ in 0..12 {
-                    if comum::btaudio::has_audio_filters(dev.address) {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            }
-        }
-        if !comum::btaudio::has_audio_filters(dev.address) {
-            if ci.is_ok() {
-                unsafe { CoUninitialize() };
-            }
-            BT_BUSY.store(0, Ordering::SeqCst);
-            unsafe {
-                let _ = PostMessageW(HWND(w as *mut c_void), WM_CC_UPDATE, WPARAM(2), LPARAM(0));
-            }
-            return;
-        }
-        let currently_connected = comum::btaudio::is_connected(dev.address).unwrap_or(dev.connected);
-        let target = if turned_on { true } else { !currently_connected };
-        if target != currently_connected {
-            let timeout = if target { 8000 } else { 5000 };
-            let _ = comum::btaudio::toggle_and_wait(dev.address, target, timeout);
-        }
+        };
         refresh_bt_sync(w);
         read_fast_agora();
-        if ci.is_ok() {
-            unsafe { CoUninitialize() };
-        }
+        if ci.is_ok() { unsafe { CoUninitialize(); } }
         BT_BUSY.store(0, Ordering::SeqCst);
+        if let Some(message) = failure {
+            crate::atualizacao::avisar("Bluetooth", &format!("{}: {message}", dev.name));
+        }
         unsafe {
-            let _ = PostMessageW(HWND(w as *mut c_void), WM_CC_UPDATE, WPARAM(1), LPARAM(0));
+            if w != 0 { let _ = PostMessageW(HWND(w as *mut c_void), WM_CC_UPDATE, WPARAM(1), LPARAM(0)); }
         }
     });
 }
@@ -2537,7 +2635,30 @@ fn load_detail_agora(kind: Det) {
                 }
             }
             r.sort_by(|a, b| b.connected.cmp(&a.connected));
+            let dock_batteries = r.iter().filter(|device| device.connected).flat_map(|device| {
+                let icon = crate::perifericos::list().iter().find(|p| p.id == format!("bt:{:012x}", device.address)).map(|p| match p.kind {
+                    crate::perifericos::Kind::Keyboard => "tabler.keyboard",
+                    crate::perifericos::Kind::Mouse => "tabler.mouse",
+                    crate::perifericos::Kind::Headphones => "tabler.headphones",
+                    crate::perifericos::Kind::Earbuds => "tabler.device-airpods",
+                }).unwrap_or_else(|| bt_device_symbol(&device.name));
+                let parts: Vec<_> = device.parts.iter().filter(|p| (0..=100).contains(&p.level)).collect();
+                let level = parts.iter().map(|p| p.level).min().unwrap_or(device.battery);
+                let details = parts.iter().map(|p| {
+                    let label = match p.label.to_ascii_lowercase().as_str() {
+                        "left" | "left earbud" | "left headphone" => "L".to_string(),
+                        "right" | "right earbud" | "right headphone" => "R".to_string(),
+                        "case" | "charging case" => tr("Case"),
+                        _ => p.label.clone(),
+                    };
+                    format!("{label} {}%", p.level)
+                }).collect::<Vec<_>>().join("   ");
+                (0..=100).contains(&level).then(|| crate::dock::WirelessBatteryState {
+                    id: format!("{:012x}", device.address), name: device.name.clone(), icon: icon.to_string(), level, details,
+                })
+            }).collect();
             DET_LIST.lock().unwrap().1 = r;
+            crate::dock::update_wireless_battery_source("bluetooth", dock_batteries);
         }
     }
 }
@@ -2589,6 +2710,7 @@ fn pega_detail() {
 fn open_detail(kind: Det, from: RectF) {
     let cs = c();
     cs.detail = Some(kind);
+    if kind == Det::QuickShare { cs.quick.start(); unsafe { SetTimer(cs.wnd, 9157, 180, None); } }
     cs.detail_at = anim::now();
     cs.detail_from = from;
     if kind == Det::Som {
@@ -2607,6 +2729,7 @@ fn close_detail() {
     if c().detail.is_none() {
         return;
     }
+    c().quick.stop();
     c().detail = None;
     place();
 }
@@ -2688,7 +2811,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
     let white = col(1.0, 1.0, 1.0, 0.96);
     let white2 = col(1.0, 1.0, 1.0, 0.72);
     let tint = tahoe_tint();
-    let blue = col(0.04, 0.52, 1.0, 1.0);
+    let blue = ui::destaque_ou(col(0.04, 0.52, 1.0, 1.0));
     let real = backdrop::real();
     let grow = press_grow();
     let em_foto = cs.foto.is_some();
@@ -2754,11 +2877,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         tr("Não conectado")
     };
     let bt_sub = bt_subtitle(st.radio[1], &cs.bts);
-    let air_sub = match st.airdrop {
-        2 => tr("Todos"),
-        1 => tr("Só Contatos"),
-        _ => tr("Desativado"),
-    };
+    let quick_share_sub = tr("Compartilhar arquivos");
     #[allow(clippy::too_many_arguments)]
     let capsule = |r: RectF, btn: HitId, txt: HitId, sy: &str, fb: u16, title: &str, sub: &str, on: bool, on_color: Cor, pieces: &mut Vec<backdrop::Piece>| {
         piece(r, (r.bottom - r.top) / 2.0, pieces);
@@ -2910,7 +3029,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         // com o formato dos blocos (centrado, em cima) o nome ficava solto no meio (teste ao vivo, 27/11/2026)
         thread_local!(static TF_ROW: IDWriteTextFormat = ui::fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL));
         let tf_row = TF_ROW.with(|t| t.clone());
-        let titles = ["Wi‑Fi", "Bluetooth", "Foco", "Tela", "Som"];
+        let titles = ["Wi‑Fi", "Bluetooth", "Foco", "Tela", "Som", "Quick Share"];
         text(dc, &br, &tr(titles[det as usize]), rf(l_, full.top + 10.0, r_ - 60.0, full.top + 34.0), &tf_t, white);
         let sw = |on: bool| {
             let s = rf(r_ - 54.0, full.top + 10.0, r_, full.top + 34.0);
@@ -2978,6 +3097,42 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 }
                 tail(&tr("Ajustes de Wi‑Fi…"), &mut y);
             }
+            Det::QuickShare => {
+                use quick_share::label;
+                let q=&cs.quick;
+                sw(q.visible);
+                text(dc,&br,&label("Receive","Recibir","Receber"),rf(r_-116.0,full.top+10.0,r_-57.0,full.top+34.0),&tf_small,white2);
+                if q.active.is_empty(){
+                    let vis=if q.visible {label("Everyone · 5 min","Visible para todos · 5 min","Todos · 5 min")}else{label("Hidden","Oculto","Oculto")};
+                    row(&vis,"eye",0xE7B3,false,blue,-2,false,&mut y);
+                    let file=std::path::Path::new(&q.file).file_name().map(|f|f.to_string_lossy().into_owned()).unwrap_or_else(||label("Send a file…","Enviar un archivo…","Enviar arquivo…"));
+                    row(&file,"square.and.arrow.up",0xE72D,true,blue,-3,false,&mut y);
+                    if q.received.is_some() {
+                        row(&label("Copy received text","Copiar texto recibido","Copiar texto recebido"),"doc.on.doc",0xE8C8,true,blue,-8,false,&mut y);
+                    }
+                    let clip = match &q.clip {
+                        Some(t) => format!("{} · {}", label("Clipboard","Portapapeles","Área de transferência"), t.chars().count()),
+                        None => label("Send clipboard text","Enviar texto del portapapeles","Enviar texto copiado")
+                    };
+                    row(&clip,"doc.on.clipboard",0xE77F,true,blue,-7,q.clip.is_some(),&mut y);
+                    if let Some((name,_))=q.devices.get(&q.target).filter(|_|q.clip.is_some() || !q.file.is_empty()){
+                        row(&format!("{} {}",label("Send to","Enviar a","Enviar para"),name),"paperplane.fill",0xE724,true,blue,-4,false,&mut y);
+                    }
+                    head(&if q.status.is_empty(){label("Nearby devices","Dispositivos cercanos","Dispositivos próximos")}else{q.status.clone()},&mut y);
+                    if q.devices.is_empty(){
+                        text(dc,&br,&label("Searching…","Buscando…","Buscando…"),rf(l_,y,r_,y+DET_ROW),&tf_row,white2);y+=DET_ROW;
+                    }
+                    for (i,(id,(name,kind))) in q.devices.iter().take(6).enumerate(){
+                        row(name,if *id==q.target{"checkmark"}else if *kind==1{"iphone"}else{"display"},0xE7F4,*id==q.target,blue,i as i32,false,&mut y);
+                    }
+                }else{
+                    head(&label("Transfer","Transferencia","Transferência"),&mut y);
+                    text(dc,&br,&q.status,rf(l_,y,r_,y+DET_ROW),&tf_row,white2);y+=DET_ROW;
+                    if q.pending{row(&label("Accept","Aceptar","Aceitar"),"checkmark",0xE73E,true,blue,-5,false,&mut y);}
+                    row(&label("Cancel","Cancelar","Cancelar"),"xmark",0xE711,true,blue,-6,false,&mut y);
+                }
+                tail(&label("Received files…","Archivos recibidos…","Arquivos recebidos…"),&mut y);
+            }
             Det::Bt => {
                 sw(st.radio[1] == 1);
                 head(&tr("Dispositivos"), &mut y);
@@ -3002,10 +3157,17 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 tail(&tr("Ajustes de Bluetooth…"), &mut y);
             }
             Det::Foco => {
-                let cur = foco_modo(st.focus);
+                let remaining = pause_minutes();
+                let cur = foco_modo(st.focus && remaining == 0);
                 let syms = ["moon.fill", "briefcase.fill", "bed.double.fill", "person.crop.circle.fill"];
                 for i in 0..4 {
                     row(&tr(FOCO_MODOS[i]), syms[i], 0xE708, cur == i as i32, col(0.37, 0.36, 0.90, 1.0), i as i32, false, &mut y);
+                }
+                head(&tr("Mute WacOS banners"), &mut y);
+                for (minutes, label) in [(30,"For 30 minutes"),(60,"For 1 hour")] {
+                    let active = remaining > 0 && shell::setting("focus_pause_length","30") == minutes.to_string();
+                    let caption = if active { format!("{} · {} min",tr("End early"),remaining) } else { tr(label) };
+                    row(&caption, "timer", 0xE916, active, col(0.37,0.36,0.90,1.0), minutes,false,&mut y);
                 }
                 tail(&tr("Ajustes de Foco…"), &mut y);
             }
@@ -3067,12 +3229,12 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             match id {
                 "wifi" => capsule(r, HitId::WifiBtn, HitId::Wifi, sl.c.sym, sl.c.fb, "Wi‑Fi", &wifi_sub, st.radio[0] == 1, blue, pieces),
                 "bluetooth" => capsule(r, HitId::BtBtn, HitId::Bt, sl.c.sym, sl.c.fb, "Bluetooth", &bt_sub, st.radio[1] == 1, blue, pieces),
-                "airdrop" => capsule(r, HitId::Airdrop, HitId::Airdrop, sl.c.sym, sl.c.fb, "AirDrop", &air_sub, st.airdrop > 0, blue, pieces),
+                "airdrop" => capsule(r, HitId::Airdrop, HitId::Airdrop, sl.c.sym, sl.c.fb, "Quick Share", &quick_share_sub, false, blue, pieces),
                 "foco" => capsule(r, HitId::Focus, HitId::FocusText, sl.c.sym, sl.c.fb, &tr("Foco"), "", st.focus, col(0.37, 0.36, 0.90, 1.0), pieces),
                 // tamanho pequeno: só o círculo, que liga e desliga (como o botão da cápsula)
                 "wifi_p" => circle_c(r, HitId::WifiBtn, sl.c.sym, sl.c.fb, st.radio[0] == 1, blue, -1, pieces),
                 "bluetooth_p" => circle_c(r, HitId::BtBtn, sl.c.sym, sl.c.fb, st.radio[1] == 1, blue, -1, pieces),
-                "airdrop_p" => circle_c(r, HitId::Airdrop, sl.c.sym, sl.c.fb, st.airdrop > 0, blue, -1, pieces),
+                "airdrop_p" => circle_c(r, HitId::Airdrop, sl.c.sym, sl.c.fb, false, blue, -1, pieces),
                 "foco_p" => circle_c(r, HitId::Focus, sl.c.sym, sl.c.fb, st.focus, col(0.37, 0.36, 0.90, 1.0), -1, pieces),
                 "tocando" => now_playing(r, pieces),
                 "tela" => bar(r, &tr("Tela"), HitId::Display, HitId::Bright, if st.bright >= 0.0 { st.bright } else { 1.0 }, "sun.min", 0xE706, "sun.max", 0xE706, false, pieces),
@@ -3142,6 +3304,7 @@ struct Gal {
     query: String,
     scroll: f32,
     scroll_m: anim::MomentumScroll,
+    scroll_frame_at: Option<f64>,
     content_h: f32,
     hits: Vec<(i32, i32, RectF)>,
     cats: Vec<&'static str>,
@@ -3149,7 +3312,11 @@ struct Gal {
 }
 static GAL: Global<Option<Gal>> = Global::new(None);
 fn gal() -> &'static mut Gal {
-    GAL.get().get_or_insert_with(|| Gal { w: HWND::default(), back: HWND::default(), press_item: -1, press_pt: pt(0.0, 0.0), dragging: false, s: ui::GpuSurface::default(), glass: false, open: false, cat: String::new(), query: String::new(), scroll: 0.0, scroll_m: anim::MomentumScroll::new(), content_h: 0.0, hits: Vec::new(), cats: Vec::new(), tf: None })
+    GAL.get().get_or_insert_with(|| Gal { w: HWND::default(), back: HWND::default(), press_item: -1, press_pt: pt(0.0, 0.0), dragging: false, s: ui::GpuSurface::default(), glass: false, open: false, cat: String::new(), query: String::new(), scroll: 0.0, scroll_m: anim::MomentumScroll::new(), scroll_frame_at: None, content_h: 0.0, hits: Vec::new(), cats: Vec::new(), tf: None })
+}
+fn stop_gallery_scroll(g: &mut Gal) {
+    g.scroll_frame_at = None;
+    ui::frame_clock(g.w, WM_GALLERY_FRAME, false);
 }
 const GW: f32 = 600.0;
 const GH: f32 = 520.0;
@@ -3242,7 +3409,7 @@ fn gal_paint() {
                 text(&dc, &br, &tr(ct.name), rf(cx - cw / 2.0 + 2.0, cy + 30.0, cx + cw / 2.0 - 2.0, cy + 62.0), &tf_label, tx2);
                 if inn {
                     let m = pt(shape.right - 4.0, shape.top + 4.0);
-                    br.SetColor(&col(0.04, 0.52, 1.0, 1.0));
+                    br.SetColor(&ui::destaque_ou(col(0.04, 0.52, 1.0, 1.0)));
                     dc.FillEllipse(&ell(m, 8.0, 8.0), &br);
                     br.SetColor(&col(1.0, 1.0, 1.0, 1.0));
                     draw_polyline(&dc, &br, &[pt(m.x - 3.5, m.y), pt(m.x - 1.0, m.y + 2.5), pt(m.x + 3.5, m.y - 2.5)], 1.6, false, None);
@@ -3257,7 +3424,7 @@ fn gal_paint() {
         dc.FillRectangle(&rf(SW_ + 8.0, GH - FOOT, GW - 8.0, GH - FOOT + 1.0), &br);
         text(&dc, &br, &tr("Clique ou arraste um controle para a Central de Controle."), rf(SW_ + 22.0, GH - FOOT, GW - 90.0, GH - 4.0), &tf_foot, tx2);
         let ok = rf(GW - 78.0, GH - FOOT + 10.0, GW - 18.0, GH - 12.0);
-        br.SetColor(&col(0.04, 0.52, 1.0, 1.0));
+        br.SetColor(&ui::destaque_ou(col(0.04, 0.52, 1.0, 1.0)));
         dc.FillRoundedRectangle(&comum::rr(ok, 13.0, 13.0), &br);
         text(&dc, &br, &tr("OK"), ok, &tf_btn, col(1.0, 1.0, 1.0, 1.0));
         g.hits.push((2, 0, ok));
@@ -3285,11 +3452,7 @@ fn gal_show() {
     g.query.clear();
     g.scroll = 0.0;
     g.scroll_m.reset(0.0);
-    if !g.w.0.is_null() {
-        unsafe {
-            let _ = KillTimer(g.w, 0x4741);
-        }
-    }
+    stop_gallery_scroll(g);
     g.open = true;
     let k = ui::scale(g.w);
     let (wpx, hpx) = ((GW * k).round() as i32, (GH * k).round() as i32);
@@ -3317,9 +3480,9 @@ fn gal_hide() {
     }
     g.open = false;
     g.scroll_m.reset(0.0);
+    stop_gallery_scroll(g);
     unsafe {
         if !g.w.0.is_null() {
-            let _ = KillTimer(g.w, 0x4741);
             let _ = ShowWindow(g.w, SW_HIDE);
         }
         if !g.back.0.is_null() {
@@ -3352,7 +3515,7 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         g.cat = if v < 0 { String::new() } else { g.cats[v as usize].into() };
                         g.scroll = 0.0;
                         g.scroll_m.reset(0.0);
-                        let _ = KillTimer(h, 0x4741);
+                        stop_gallery_scroll(g);
                         gal_paint();
                     }
                     1 => {
@@ -3408,26 +3571,32 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 g.scroll = (g.scroll - dz * 60.0).clamp(0.0, (g.content_h - view).max(0.0));
                 g.scroll_m.set_max((g.content_h - view).max(0.0));
                 g.scroll_m.reset(g.scroll);
-                let _ = KillTimer(h, 0x4741);
+                stop_gallery_scroll(g);
                 gal_paint();
                 return LRESULT(0);
             }
             g.scroll_m.impulse(-dz * 72.0, (g.content_h - view).max(0.0));
             if anim::reduce_motion() {
+                stop_gallery_scroll(g);
                 g.scroll = g.scroll_m.pos();
                 gal_paint();
-            } else {
-                let _ = SetTimer(h, 0x4741, 16, None);
+            } else if g.scroll_frame_at.is_none() {
+                g.scroll_frame_at = Some(anim::now());
+                ui::frame_clock(h, WM_GALLERY_FRAME, true);
             }
             return LRESULT(0);
         }
-        WM_TIMER if wp.0 == 0x4741 => {
-            let moving = g.scroll_m.step(0.016);
+        WM_GALLERY_FRAME => {
+            ui::frame_ack(h, WM_GALLERY_FRAME);
+            let Some(previous) = g.scroll_frame_at else { return LRESULT(0) };
+            let now = anim::now();
+            g.scroll_frame_at = Some(now);
+            let moving = g.scroll_m.step(((now - previous) / 1000.0) as f32);
             g.scroll = g.scroll_m.pos();
-            gal_paint();
             if !moving {
-                let _ = KillTimer(h, 0x4741);
+                stop_gallery_scroll(g);
             }
+            gal_paint();
             return LRESULT(0);
         }
         WM_CHAR => {
@@ -3442,7 +3611,7 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             g.scroll = 0.0;
             g.scroll_m.reset(0.0);
-            let _ = KillTimer(h, 0x4741);
+            stop_gallery_scroll(g);
             gal_paint();
             return LRESULT(0);
         }
@@ -3464,6 +3633,10 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_ACTIVATE as isize),
+        WM_NCDESTROY => {
+            stop_gallery_scroll(g);
+            g.open = false;
+        }
         _ => {}
     }
     DefWindowProcW(h, m, wp, lp)
@@ -3700,6 +3873,9 @@ fn run_extra(id: &str) {
         "spotlight" => spotlight::toggle(),
         "lupa" => open("magnify.exe"),
         "teclado" => open("osk.exe"),
+        "teclado_toque" => {
+            comum::touch_keyboard::toggle();
+        }
         "alarme" | "cronometro" | "temporizador" => crate::widgets::abrir_relogio(id), // na aba do controle (issue #99)
         "luznoturna" => open("ms-settings:nightlight"),
         "hdr" => {
@@ -3715,6 +3891,7 @@ fn run_extra(id: &str) {
 fn hide_now() {
     let cs = c();
     cs.closing = false;
+    cs.quick.stop();
     cs.detail = None;
     cs.editing = false;
     unsafe {
@@ -3832,6 +4009,10 @@ fn click(p: Ponto) {
         let st0 = snapshot();
         match hit.id {
             HitId::DetSwitch => {
+                if det == Det::QuickShare {
+                    cs.quick.toggle();
+                    place();
+                }
                 if det == Det::Wifi && st0.radio[0] >= 0 {
                     set_radio(0, st0.radio[0] != 1);
                 }
@@ -3842,29 +4023,48 @@ fn click(p: Ponto) {
                 return;
             }
             HitId::DetSet => {
+                if det == Det::QuickShare { quick_share::open_folder(); return; }
                 open_settings(["wifi", "bluetooth", "notificacoes", "telas", "som"][det as usize]);
                 return;
             }
             HitId::DetRow => {
                 match det {
                     Det::Wifi => {
-                        if hit.arg >= 0 {
-                            fechar_ja();
-                            shell::abrir(Some("open"), "ms-availablenetworks:", "", "", SW_SHOWNORMAL);
+                        // Keep the Settings link separate. Network rows open WacOS' own
+                        // Wi-Fi panel, which handles saved profiles, password entry, and disconnect.
+                        let ssid = if hit.arg >= 0 {
+                            cs.nets.get(hit.arg as usize).cloned()
                         } else {
-                            open_settings("wifi");
+                            (!st0.ssid.is_empty()).then(|| st0.ssid.clone())
+                        };
+                        let mut anchor = RECT::default();
+                        unsafe { let _ = GetWindowRect(cs.wnd, &mut anchor); }
+                        fechar_ja();
+                        if let Some(ssid) = ssid {
+                            crate::wifi_barra::open_for_ssid(anchor, &ssid);
+                        } else {
+                            crate::wifi_barra::toggle(anchor);
                         }
+                    }
+                    Det::QuickShare => {
+                        cs.quick.owner=cs.wnd;cs.quick.click(hit.arg);place();paint();
                     }
                     Det::Bt => {
                         if let Some(dev) = cs.bts.get(hit.arg as usize).cloned() {
-                            toggle_bt_device(dev);
-                        } else {
-                            open_settings("bluetooth");
+                            toggle_bluetooth_device(dev);
                         }
                     }
                     Det::Foco => {
                         // um modo: liga o Foco (notificações silenciadas) nele; o mesmo de novo desliga
-                        let on = foco_modo(st0.focus) != hit.arg;
+                        if matches!(hit.arg,30|60) {
+                            let active = banners_paused() && shell::setting("focus_pause_length","30") == hit.arg.to_string();
+                            shell::set_setting("focus_pause_length",&hit.arg.to_string());
+                            pause_banners(if active {0} else {hit.arg as u64});
+                            paint();
+                            return;
+                        }
+                        let on = banners_paused() || foco_modo(st0.focus) != hit.arg;
+                        if banners_paused() { pause_banners(0); }
                         reg_set_dw(PUSH, "ToastEnabled", if on { 0 } else { 1 });
                         if on {
                             shell::set_setting("foco_modo", &hit.arg.to_string());
@@ -3946,7 +4146,7 @@ fn click(p: Ponto) {
                 HitId::Display => Det::Tela,
                 _ => Det::Som,
             };
-            if tahoe() {
+            if tahoe() || det == Det::Foco {
                 open_detail(det, hit.r);
                 paint();
                 return;
@@ -3955,46 +4155,12 @@ fn click(p: Ponto) {
             return;
         }
         HitId::Airdrop => {
-            // Discord: com o LocalSend instalado, o AirDrop vira um menu com ele e os ajustes do Compartilhamento por
-            // Proximidade; sem ele, abre os ajustes direto, como antes
-            if let Some(ls) = localsend() {
-                let items = vec![MItem::new("AirDrop".to_string(), 0).disabled(true), MItem::new(tr("Abrir o LocalSend"), 1), MItem::sep(), MItem::new(tr("Ajustes do Compartilhamento por Proximidade…"), 2)];
-                let mut wr = RECT::default();
-                unsafe {
-                    let _ = GetWindowRect(cs.wnd, &mut wr);
-                }
-                let k = sc();
-                let pp = POINT { x: wr.left + (hit.r.left * k) as i32, y: wr.top + (hit.r.bottom * k) as i32 };
-                cs.menu = true;
-                let id = ctxmenu::show_items(cs.wnd, pp, &items);
-                cs.menu = false;
-                match id {
-                    1 => {
-                        close();
-                        if ls.starts_with("shell:AppsFolder\\") {
-                            apps::activate_packaged(&ls, "");
-                        } else {
-                            let dir = std::path::Path::new(&ls).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-                            shell::abrir(Some("open"), &ls, "", &dir, SW_SHOWNORMAL);
-                        }
-                        return;
-                    }
-                    2 => {
-                        fechar_ja();
-                        shell::abrir(Some("open"), "ms-settings:crossdevice", "", "", SW_SHOWNORMAL);
-                        return;
-                    }
-                    _ => unsafe {
-                        let _ = SetForegroundWindow(cs.wnd);
-                    },
-                }
-                return;
-            }
-            fechar_ja();
-            shell::abrir(Some("open"), "ms-settings:crossdevice", "", "", SW_SHOWNORMAL);
+            open_detail(Det::QuickShare, hit.r);
+            paint();
             return;
         }
         HitId::Focus => {
+            if banners_paused() { pause_banners(0); paint(); return; }
             reg_set_dw(PUSH, "ToastEnabled", if st.focus { 1 } else { 0 });
             with_st(|s| s.focus = !st.focus);
         }
@@ -4110,9 +4276,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                 if cs.open && cs.detail.is_some() {
                     place();
                 }
-            } else if w.0 == 2 {
-                open_settings("bluetooth");
-                return LRESULT(0);
             } else if w.0 == 3 {
                 if with_st(|s| s.radio[1] == 1) {
                     schedule_bt_change(h);
@@ -4145,7 +4308,19 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                 }
                 return LRESULT(0);
             }
+            if w.0==9157 {
+                let old=cs.quick.rows();
+                cs.quick.poll();
+                if cs.open && cs.detail==Some(Det::QuickShare){
+                    if old!=cs.quick.rows(){place();}
+                    paint();
+                }else if cs.quick.active.is_empty() || cs.quick.pending {
+                    cs.quick.stop();unsafe{let _=KillTimer(cs.wnd,9157);}
+                }
+                return LRESULT(0);
+            }
             if w.0 == T_POLL && cs.open && cs.drag.is_none() {
+                if cs.detail==Some(Det::QuickShare){return LRESULT(0);}
                 if should_poll_bt(cs.detail, with_st(|s| s.radio[1]), unsafe { GetTickCount64() }, BT_READ_AT.load(Ordering::Relaxed)) {
                     load_detail(Det::Bt);
                 }
@@ -4172,7 +4347,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                 cs.press_at = anim::now();
                 ui::frame_clock(h, WM_CC_FRAME, true);
             }
-            // Wi-Fi, Bluetooth e Som podem ser arrastados para a barra de menus, como no Mac: o clique deles espera o
+            // Wi-Fi, Bluetooth, Som e Foco podem ser arrastados para a barra de menus, como no Mac: o clique deles espera o
             // botão subir (sem ter arrastado) para não ligar ou desligar nada só por pegar o módulo
             let p = lp_pt(h, l);
             if !cs.editing && cs.detail.is_none() {
@@ -4311,7 +4486,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
         }
         WM_ACTIVATE => {
             let to = HWND(l.0 as *mut c_void);
-            if w.0 & 0xFFFF == WA_INACTIVE as usize && !crate::win_painel::segurando() && !cs.menu && !(cs.editing && (to == gal().w || to == gal().back)) {
+            if w.0 & 0xFFFF == WA_INACTIVE as usize && !crate::win_painel::segurando() && !cs.menu && !cs.quick.picking() && !(cs.editing && (to == gal().w || to == gal().back)) {
                 close();
             }
             return LRESULT(0);
@@ -4530,10 +4705,36 @@ pub fn ilha_brilho(v: f32) {
         bright_pedir(v);
     }
 }
+/// o item Foco da barra de menus: o Não Perturbe está ligado (as notificações do Windows silenciadas)?
+pub fn foco_ligado() -> bool {
+    !toasts_do_windows_ligados() || assistente_ligado()
+}
+/// o Assistente de Foco do Windows está ligado (pelo WacOS, pelo Windows ou por uma regra automática dele)?
+fn assistente_ligado() -> bool {
+    type Le = unsafe extern "system" fn(*const u64, *const c_void, *const c_void, *mut u32, *mut c_void, *mut u32) -> i32;
+    const QUIETHOURS: u64 = 0x0D83_063E_A3BF_1C75;
+    unsafe {
+        use comum::windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let Ok(nt) = GetModuleHandleW(w!("ntdll.dll")) else { return false };
+        let Some(f) = GetProcAddress(nt, s!("NtQueryWnfStateData")) else { return false };
+        let f: Le = std::mem::transmute(f);
+        let (mut carimbo, mut perfil, mut tam) = (0u32, 0u32, 4u32);
+        f(&QUIETHOURS, std::ptr::null(), std::ptr::null(), &mut carimbo, &mut perfil as *mut u32 as *mut c_void, &mut tam) == 0 && tam == 4 && perfil != 0
+    }
+}
+/// o item Foco da barra de menus liga ou desliga o Não Perturbe (o mesmo registro da Central de Controle)
+pub fn foco_definir(on: bool) {
+    aplica_foco(on);
+    if on {
+        shell::set_setting("foco_modo", "0");
+    }
+    with_st(|s| s.focus = on);
+}
 pub fn ilha_foco() {
+    if banners_paused() { pause_banners(0); return; }
     let f = with_st(|s| s.focus);
     if !shell::foto() {
-        reg_set_dw(PUSH, "ToastEnabled", if f { 1 } else { 0 });
+        aplica_foco(!f);
     }
     with_st(|s| s.focus = !f);
 }
@@ -4577,6 +4778,7 @@ pub fn toggle() {
     cs.open = true;
     menubar::sound_changed(false);
     cs.closing = false;
+    cs.quick.stop();
     cs.detail = None;
     cs.editing = false;
     cs.open_at = anim::now();
@@ -4636,14 +4838,15 @@ pub fn foto(tela_w: f32, detalhe: Option<&str>, editando: bool) {
             "foco" => Some(Det::Foco),
             "tela" => Some(Det::Tela),
             "som" => Some(Det::Som),
+            "quickshare" => Some(Det::QuickShare),
             _ => None,
         };
-        if let (Some(det), true) = (det, tahoe()) {
+        if let (Some(det), true) = (det, tahoe() || matches!(det, Some(Det::QuickShare | Det::Foco))) {
             cs.detail = Some(det);
             if det == Det::Som {
                 cs.det_outs = outputs();
             }
-            load_detail(det);
+            if det != Det::QuickShare { load_detail(det); }
         }
     }
     let (wd, hd) = (panel_w(), panel_h());
@@ -4672,6 +4875,10 @@ pub fn refresh_bluetooth_batteries() {
 pub fn bluetooth_batteries() -> Vec<BtDevice> {
     DET_LIST.lock().unwrap().1.iter().filter(|d| d.connected && (d.battery >= 0 || !d.parts.is_empty())).cloned().collect()
 }
+/// Previously paired devices available to the Bluetooth controls.
+pub fn bluetooth_devices() -> Vec<BtDevice> {
+    DET_LIST.lock().unwrap().1.clone()
+}
 /// modo foto --medir: só repinta (o estado do foto() continua)
 pub fn foto_repinta() {
     paint();
@@ -4695,6 +4902,7 @@ fn item_da_barra(id: HitId) -> Option<(&'static str, &'static str, u16)> {
         HitId::WifiBtn | HitId::Wifi => Some(("barra_wifi", "wifi", 0xE701)),
         HitId::BtBtn | HitId::Bt => Some(("barra_bluetooth", "proprio.bluetooth", 0xE702)),
         HitId::Sound => Some(("barra_som", "speaker.wave.3.fill", 0xE767)),
+        HitId::Focus | HitId::FocusText => Some(("barra_foco", "moon.fill", 0xE708)),
         _ => None,
     }
 }
@@ -4703,6 +4911,7 @@ fn modulo_caixa(id: HitId) -> RectF {
     let par = match id {
         HitId::WifiBtn | HitId::Wifi => [HitId::WifiBtn, HitId::Wifi],
         HitId::BtBtn | HitId::Bt => [HitId::BtBtn, HitId::Bt],
+        HitId::Focus | HitId::FocusText => [HitId::Focus, HitId::FocusText],
         _ => [id, id],
     };
     let mut r: Option<RectF> = None;
@@ -4826,6 +5035,7 @@ fn fantasma_arrasta(a: &Arrasto, c_: POINT) {
     let (titulo, sub, ligado) = match a.chave {
         "barra_wifi" => ("Wi‑Fi".to_string(), if st.radio[0] == 1 { if st.ssid.is_empty() { tr("Ligado") } else { st.ssid.clone() } } else { tr("Desligado") }, st.radio[0] == 1),
         "barra_bluetooth" => ("Bluetooth".to_string(), if st.radio[1] == 1 { tr("Ligado") } else { tr("Desligado") }, st.radio[1] == 1),
+        "barra_foco" => (tr("Foco"), if foco_ligado() { tr("Ligado") } else { tr("Desligado") }, foco_ligado()),
         _ => (tr("Som"), String::new(), true),
     };
     let (sym, fb) = (a.sym, a.fb);
@@ -4837,7 +5047,9 @@ fn fantasma_arrasta(a: &Arrasto, c_: POINT) {
             rt.FillRoundedRectangle(&comum::rr(rf(0.0, 0.0, wpt, hpt), 10.0, 10.0), &b);
             let d = (hpt - 12.0).min(32.0);
             let cx = 6.0 + d / 2.0;
-            b.SetColor(&if ligado { col(0.04, 0.52, 1.0, 0.85) } else { col(1.0, 1.0, 1.0, 0.25) });
+            // o Foco é índigo, como o módulo dele na Central
+            let cor_ligado = if a.chave == "barra_foco" { col(0.37, 0.36, 0.90, 0.85) } else { col(0.04, 0.52, 1.0, 0.85) };
+            b.SetColor(&if ligado { cor_ligado } else { col(1.0, 1.0, 1.0, 0.25) });
             rt.FillEllipse(&comum::ell(pt(cx, hpt / 2.0), d / 2.0, d / 2.0), &b);
             b.SetColor(&col(1.0, 1.0, 1.0, 0.9));
             fantasma_simbolo(rt, sym, fb, rf(cx - d * 0.3, hpt / 2.0 - d * 0.3, cx + d * 0.3, hpt / 2.0 + d * 0.3), &b);
@@ -4867,6 +5079,13 @@ pub fn fantasma_esconde() {
 #[cfg(test)]
 mod testes_brilho {
     use super::*;
+    #[test]
+    fn bluetooth_toggle_requires_radio_and_live_connection_state() {
+        assert_eq!(bt_toggle_target(true, Some(false)), Ok(true));
+        assert_eq!(bt_toggle_target(true, Some(true)), Ok(false));
+        assert!(bt_toggle_target(false, Some(false)).is_err());
+        assert!(bt_toggle_target(true, None).is_err());
+    }
     /// arrastando: poucos valores vão para o monitor, e o último sempre chega (PR #27 do GitHub)
     #[test]
     fn fila_do_brilho() {

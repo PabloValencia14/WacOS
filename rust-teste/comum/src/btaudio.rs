@@ -104,7 +104,9 @@ fn audio_filter_paths(address: u64) -> Vec<String> {
     let mac = format_mac(address);
     let target_cid = find_bt_container_id(&mac);
     let Ok(h) = (unsafe {
-        SetupDiGetClassDevsW(Some(&KSCATEGORY_AUDIO), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)
+        // Include registered disconnected endpoint filters too: Windows may keep the
+        // Bluetooth audio filter installed while the endpoint is not currently present.
+        SetupDiGetClassDevsW(Some(&KSCATEGORY_AUDIO), PCWSTR::null(), None, DIGCF_DEVICEINTERFACE)
     }) else {
         return Vec::new();
     };

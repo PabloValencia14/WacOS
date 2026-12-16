@@ -154,6 +154,18 @@ pub fn sequencia(h: &Habito) -> i32 {
     n
 }
 
+/// "aaaa-mm-dd hh:mm" com dígitos ASCII e separadores nos lugares certos: as fatias por byte usadas
+/// na formatação ([..10], [8..10], [5..7], [11..]) só são seguras assim
+fn quando_valido(q: &str) -> bool {
+    let b = q.as_bytes();
+    b.len() == 16
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b' '
+        && b[13] == b':'
+        && b.iter().enumerate().all(|(i, c)| matches!(i, 4 | 7 | 10 | 13) || c.is_ascii_digit())
+}
+
 fn carrega(d: &mut Dados) {
     let Ok(b) = std::fs::read(arquivo()) else { return };
     if b.is_empty() || b.len() >= 8 << 20 {
@@ -175,7 +187,13 @@ fn carrega(d: &mut Dados) {
         let c: Vec<&str> = l.split('\t').collect();
         match (c[0], c.len()) {
             ("T", n) if n >= 4 => d.tarefas.push(Tarefa { texto: c[3].into(), feita: c[1] == "1", criada: c[2].into(), prazo: c.get(4).map(|x| x.to_string()).unwrap_or_default() }),
-            ("L", n) if n >= 4 => d.lembretes.push(Lembrete { texto: c[3].into(), quando: c[1].into(), avisado: c[2] == "1" }),
+            ("L", n) if n >= 4 => {
+                if quando_valido(c[1]) {
+                    d.lembretes.push(Lembrete { texto: c[3].into(), quando: c[1].into(), avisado: c[2] == "1" });
+                } else {
+                    log!("assistente: lembrete com data inválida ignorado");
+                }
+            }
             ("H", n) if n >= 2 => d.habitos.push(Habito { nome: c[1].into(), dias: c.get(2).map(|x| x.split(',').filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default() }),
             ("M", n) if n >= 2 => d.memoria.push(c[1].into()),
             ("R", n) if n >= 3 => d.rotinas.push(Rotina { gatilho: c[1].into(), acao: c[2].into() }),
@@ -356,9 +374,12 @@ pub fn executa(cmd: &str, arg_bruto: &str) -> String {
                         texto = depois.clone();
                     }
                 } else if b.len() >= 16 && b[4] == '-' && b[7] == '-' && b[13] == ':' {
-                    quando = b[..16].iter().collect();
-                    texto = limpo(&b[16..].iter().collect::<String>());
-                } else if b.len() >= 5 && b[2] == ':' {
+                    let cand: String = b[..16].iter().collect();
+                    if quando_valido(&cand) {
+                        quando = cand;
+                        texto = limpo(&b[16..].iter().collect::<String>());
+                    }
+                } else if b.len() >= 5 && b[2] == ':' && b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[3].is_ascii_digit() && b[4].is_ascii_digit() {
                     // hh:mm: hoje, ou amanhã se já passou
                     let hm: String = b[..5].iter().collect();
                     quando = format!("{} {hm}", hoje());
@@ -574,7 +595,7 @@ fn eventos(de: i64, ate: i64) -> Vec<Ev> {
     v.sort_by_key(|e| e.ini);
     v
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ResumoDia {
     pub eventos_hoje: usize,
     pub tarefas_abertas: usize,
@@ -583,22 +604,32 @@ pub struct ResumoDia {
     pub proximo_evento: String,
     pub proximo_lembrete: String,
 }
+static RESUMO_CACHE: std::sync::Mutex<Option<(std::time::Instant, ResumoDia)>> = std::sync::Mutex::new(None);
 pub fn resumo() -> ResumoDia {
+    if let Some((at, cached)) = RESUMO_CACHE.lock().unwrap().as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(2) { return cached.clone(); }
+    }
     let d = dados();
     let mut r = ResumoDia::default();
     let agora = epoch_min();
-    let hj = eventos(meia_noite(0), meia_noite(1));
-    r.eventos_hoje = hj.len();
-    if let Some(e) = hj.iter().find(|e| e.dia || e.ini >= agora) {
-        r.proximo_evento = format!("{} {}", if e.dia { tr("o dia todo") } else { hm(e.ini) }, e.titulo);
+    let inicio = meia_noite(0);
+    let fim = meia_noite(1);
+    let agenda = calendar_events(inicio, meia_noite(366));
+    let (count, next) = select_summary_event(&agenda, inicio, fim, agora);
+    r.eventos_hoje = count;
+    if let Some(event) = next {
+        let day = if event.due < fim { String::new() } else { format!("{} · ", agenda_day_label(event.due)) };
+        let time = if event.due < agora && event.end > agora && !event.all_day { tr_pick("Ahora", "Now") } else { event.time.clone() };
+        r.proximo_evento = format!("{day}{time} {}", event.title);
     }
     r.tarefas_abertas = d.tarefas.iter().filter(|t| !t.feita).count();
     r.habitos = d.habitos.len();
     let h0 = hoje();
     r.habitos_hoje = d.habitos.iter().filter(|x| x.dias.contains(&h0)).count();
-    if let Some(l) = d.lembretes.iter().find(|l| !l.avisado) {
+    if let Some(l) = d.lembretes.iter().find(|l| !l.avisado && quando_valido(&l.quando)) {
         r.proximo_lembrete = format!("{} {}", if l.quando.get(..10) == Some(h0.as_str()) { l.quando[11..].to_string() } else { format!("{}/{}", &l.quando[8..10], &l.quando[5..7]) }, l.texto);
     }
+    *RESUMO_CACHE.lock().unwrap() = Some((std::time::Instant::now(), r.clone()));
     r
 }
 /// Native calendar snapshot for the notch: local day, overlapping events and due reminders.
@@ -607,14 +638,66 @@ pub struct NotchAgendaItem {
     pub title: String,
     pub time: String,
     pub reminder: bool,
+    pub task: bool,
     pub id: i32,
     pub due: i64,
+    pub end: i64,
+    pub all_day: bool,
 }
 pub fn notch_date(offset: i32) -> (i64, i64, i64, usize) {
     let st = unsafe { GetLocalTime() };
     let days = dias_de(st.wYear as i64, st.wMonth as i64, st.wDay as i64) + offset as i64;
     let (year, month, day) = data_de(days);
     (year, month, day, (days + 4).rem_euclid(7) as usize)
+}
+fn agenda_day_label(minute: i64) -> String {
+    let event = comum::app2d::from_min(minute);
+    let today = unsafe { GetLocalTime() };
+    let offset = dias_de(event.wYear as i64, event.wMonth as i64, event.wDay as i64)
+        - dias_de(today.wYear as i64, today.wMonth as i64, today.wDay as i64);
+    match offset {
+        0 => if comum::idioma::code() == "es" { "Hoy".into() } else { tr_pick("Hoje", "Today") },
+        1 => if comum::idioma::code() == "es" { "Mañana".into() } else { tr_pick("Amanhã", "Tomorrow") },
+        _ => format!("{:02}/{:02}", event.wDay, event.wMonth),
+    }
+}
+fn calendar_events(de: i64, ate: i64) -> Vec<NotchAgendaItem> {
+    let mut items = Vec::new();
+    if crate::shell::foto() { return items; }
+    for c in le_tsv("calendario.txt") {
+        if c.len() < 6 || c[0] != "E" { continue; }
+        let Ok(start) = c[2].parse::<i64>() else { continue };
+        let end = c[3].parse::<i64>().unwrap_or(start + 1).max(start + 1);
+        if start >= ate || end <= de { continue; }
+        let all_day = c[4] == "1";
+        items.push(NotchAgendaItem {
+            title: c[5].clone(),
+            time: if all_day { tr("o dia todo") } else { format!("{}–{}", hm(start), hm(end)) },
+            reminder: false, task: false, id: c[1].parse().unwrap_or(0), due: start.max(de), end, all_day,
+        });
+    }
+    let google = comum::google_calendar::snapshot();
+    let hidden = comum::google_calendar::hidden_calendars();
+    items.extend(google.events.iter().filter(|e| !hidden.contains(&e.calendar) && e.start < ate && e.end > de).map(|e| NotchAgendaItem {
+        title: e.title.clone(),
+        time: if e.all_day { tr("o dia todo") } else { format!("{}–{}", hm(e.start), hm(e.end)) },
+        reminder: false, task: false, id: e.id, due: e.start.max(de), end: e.end, all_day: e.all_day,
+    }));
+    items.sort_by_key(|item| item.due);
+    items
+}
+fn select_summary_event(events: &[NotchAgendaItem], de: i64, ate: i64, now: i64) -> (usize, Option<NotchAgendaItem>) {
+    let today: Vec<_> = events.iter().filter(|e| !e.reminder && !e.task && e.due < ate && e.end > de).collect();
+    let count = today.len();
+    let next = today.iter().copied().filter(|e| e.end > now).min_by_key(|e| e.due)
+        .or_else(|| events.iter().filter(|e| !e.reminder && !e.task && e.due >= ate).min_by_key(|e| e.due));
+    (count, next.cloned())
+}
+fn google_task_items_for_date(date: &str, due: i64, tasks: impl IntoIterator<Item = comum::google_calendar::GoogleTask>) -> Vec<NotchAgendaItem> {
+    tasks.into_iter().filter(|task| task.due_date == date).map(|task| NotchAgendaItem {
+        title: task.title, time: if comum::idioma::code() == "es" { "Tarea".into() } else { tr_pick("Tarefa", "Task") }, reminder: false, task: true,
+        id: 0, due, end: due, all_day: true,
+    }).collect()
 }
 /// Only explicit HTTPS meeting URLs from supported providers; never invoke arbitrary URI schemes.
 fn meeting_url(text: &str) -> Option<String> {
@@ -681,39 +764,94 @@ mod notch_meeting_tests {
     }
 }
 
+/// Upcoming events and dated tasks, read from the same local caches as Calendar.
+pub fn notch_upcoming_agenda() -> Vec<NotchAgendaItem> {
+    if crate::shell::foto() { return Vec::new(); }
+    let now = epoch_min();
+    let today = meia_noite(0);
+    let until = meia_noite(15);
+    let mut items: Vec<_> = calendar_events(today, until).into_iter().filter(|item| item.end > now).collect();
+    for task in comum::google_calendar::upcoming_tasks() {
+        let Some((year, month, day)) = parse_task_date(&task.due_date) else { continue };
+        let due = comum::app2d::to_min(&comum::windows::Win32::Foundation::SYSTEMTIME { wYear: year as u16, wMonth: month as u16, wDay: day as u16, ..Default::default() });
+        if due >= until { continue; }
+        items.extend(google_task_items_for_date(&task.due_date, due, [task.clone()]));
+    }
+    for item in &mut items {
+        let day = agenda_day_label(item.due);
+        item.time = if item.task { format!("{} · {}", day, tr("Task")) } else { format!("{} · {}", day, item.time) };
+    }
+    // Keep overdue tasks accessible without allowing them to hide upcoming appointments.
+    items.sort_by_key(|item| (item.task && item.due < today, item.due));
+    items
+}
+fn parse_task_date(date: &str) -> Option<(i64, i64, i64)> {
+    let mut parts = date.split('-');
+    let (year, month, day) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) { return None; }
+    let days = dias_de(year, month, day);
+    (data_de(days) == (year, month, day)).then_some((year, month, day))
+}
+
 pub fn notch_agenda(offset: i32) -> Vec<NotchAgendaItem> {
     let de = meia_noite(offset as i64);
     let ate = meia_noite(offset as i64 + 1);
-    let mut items: Vec<(i64, NotchAgendaItem)> = Vec::new();
+    let mut items: Vec<(i64, NotchAgendaItem)> = calendar_events(de, ate).into_iter().map(|item| (item.due, item)).collect();
     if crate::shell::foto() { return Vec::new(); }
-    for c in le_tsv("calendario.txt") {
-        if c.len() < 6 || c[0] != "E" { continue; }
-        let Ok(start) = c[2].parse::<i64>() else { continue };
-        let end = c[3].parse::<i64>().unwrap_or(start + 1).max(start + 1);
-        if start >= ate || end <= de { continue; }
-        items.push((start.max(de), NotchAgendaItem {
-            title: c[5].clone(), time: if c[4] == "1" { tr("o dia todo") } else { format!("{}–{}", hm(start), hm(end)) }, reminder: false,
-            id: c[1].parse().unwrap_or(0), due: start,
-        }));
-    }
-    // Keep Google events in the native agenda only; never inject them into AI prompts.
-    let google = comum::google_calendar::snapshot();
-    let hidden = comum::google_calendar::hidden_calendars();
-    for e in google.events.iter().filter(|e| !hidden.contains(&e.calendar) && e.start < ate && e.end > de) {
-        items.push((e.start.max(de), NotchAgendaItem {
-            title: e.title.clone(),
-            time: if e.all_day { tr("o dia todo") } else { format!("{}–{}", hm(e.start), hm(e.end)) },
-            reminder: false, id: e.id, due: e.start,
-        }));
+    let (year, month, day, _) = notch_date(offset);
+    let selected_date = format!("{year:04}-{month:02}-{day:02}");
+    for task in google_task_items_for_date(&selected_date, de, comum::google_calendar::upcoming_tasks()) {
+        items.push((de, task));
     }
     for c in le_tsv("lembretes.txt") {
         if c.len() < 6 || c[0] != "R" || c[3] == "1" { continue; }
         let due = c[4].parse::<i64>().unwrap_or(0);
         if due == 0 || due >= ate || (due < de && offset != 0) { continue; }
-        items.push((due, NotchAgendaItem { title: c[5].clone(), time: hm(due), reminder: true, id: c[1].parse().unwrap_or(0), due }));
+        items.push((due, NotchAgendaItem { title: c[5].clone(), time: hm(due), reminder: true, task: false, id: c[1].parse().unwrap_or(0), due, end: due + 1, all_day: false }));
     }
     items.sort_by_key(|(time, _)| *time);
     items.into_iter().map(|(_, item)| item).collect()
+}
+
+#[cfg(test)]
+mod notch_calendar_tests {
+    use super::*;
+
+    #[test]
+    fn summary_counts_visible_candidates_and_falls_forward_after_empty_day() {
+        let events = vec![
+            NotchAgendaItem { title: "private fixture".into(), time: "09:00–09:30".into(), reminder: false, task: false, id: 1, due: 120, end: 150, all_day: false },
+            NotchAgendaItem { title: "private fixture".into(), time: "Task".into(), reminder: false, task: true, id: 0, due: 130, end: 130, all_day: true },
+            NotchAgendaItem { title: "private fixture".into(), time: "10:00".into(), reminder: true, task: false, id: 2, due: 160, end: 161, all_day: false },
+            NotchAgendaItem { title: "private fixture".into(), time: "11:00–11:30".into(), reminder: false, task: false, id: 3, due: 2200, end: 2230, all_day: false },
+        ];
+        let (count, next) = select_summary_event(&events, 100, 200, 110);
+        assert_eq!(count, 1);
+        assert_eq!(next.map(|item| item.due), Some(120));
+        let (count, next) = select_summary_event(&events, 300, 2000, 400);
+        assert_eq!(count, 0);
+        assert_eq!(next.map(|item| item.due), Some(2200));
+    }
+
+    #[test]
+    fn task_dates_preserve_local_calendar_dates_and_reject_invalid_days() {
+        assert_eq!(parse_task_date("2026-12-12"), Some((2026, 12, 12)));
+        assert_eq!(parse_task_date("2026-02-30"), None);
+        assert_eq!(parse_task_date("2026-12-12-extra"), None);
+        assert_eq!(parse_task_date("2026-13-01"), None);
+    }
+
+    #[test]
+    fn google_tasks_are_read_only_all_day_items_for_the_selected_date() {
+        let tasks = vec![
+            comum::google_calendar::GoogleTask { title: "private fixture".into(), due_date: "2026-12-11".into(), id: "one".into() },
+            comum::google_calendar::GoogleTask { title: "private fixture".into(), due_date: "2026-12-12".into(), id: "two".into() },
+        ];
+        let selected = google_task_items_for_date("2026-12-11", 100, tasks);
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0].task && !selected[0].reminder && selected[0].all_day);
+        assert_eq!(selected[0].id, 0);
+    }
 }
 
 /// a agenda de hoje e de amanhã (Calendário do WacOS) e os lembretes do app Lembretes que vencem hoje (para as instruções)

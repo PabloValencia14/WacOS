@@ -1,0 +1,1534 @@
+diff --git a/shell/auth/authux/consolelogon/lib/macsignin.h b/shell/auth/authux/consolelogon/lib/macsignin.h
+new file mode 100644
+--- /dev/null
++++ b/shell/auth/authux/consolelogon/lib/macsignin.h
+@@ -0,0 +1,112 @@
++#pragma once
++#include <windows.h>
++#include <d2d1_1.h>
++#include <cmath>
++#include <algorithm>
++
++inline const wchar_t* MacInputName()
++{
++	switch (PRIMARYLANGID(LOWORD((UINT_PTR)GetKeyboardLayout(0))))
++	{
++	case LANG_PORTUGUESE: return L"Brasileiro";
++	case LANG_SPANISH: return L"Español";
++	default: return L"ABC";
++	}
++}
++
++namespace SignIn
++{
++	// Use client pixels for both the compositor surface and its visible bounds.
++	inline float Scale(int height, UINT dpi)
++	{
++		float d = (dpi ? dpi : 96) / 96.f;
++		// Keep room for the clock, account and recovery link in short windows.
++		if (height > 0) d = (std::min)(d, height / 560.f);
++		return (std::max)(0.5f, d);
++	}
++
++	inline SIZE FieldSize(float d)
++	{
++		return { lroundf(222.f * d), lroundf(38.f * d) };
++	}
++
++	inline RECT FieldBounds(int width, int height, float d)
++	{
++		SIZE s = FieldSize(d);
++		LONG x = (width - s.cx) / 2;
++		LONG y = (std::min)(lroundf(height * 0.905f) - s.cy / 2, height - s.cy - lroundf(45.f * d));
++		return { x, y, x + s.cx, y + s.cy };
++	}
++
++	// Windows supplies the numeric flag independently of the translated field name.
++	inline bool RejectInput(bool numbersOnly, UINT message, WPARAM value)
++	{
++		if (!numbersOnly) return false;
++		if (message == WM_PASTE) return true;
++		if (message != WM_CHAR && message != WM_IME_CHAR && message != WM_UNICHAR) return false;
++		if (message == WM_UNICHAR && value == UNICODE_NOCHAR) return false;
++		if (value == VK_BACK || value == VK_TAB || value == VK_RETURN || value == VK_ESCAPE) return false;
++		return value < L'0' || value > L'9';
++	}
++
++	struct Marks
++	{
++		int count;
++		float first, spacing, radius;
++		float Last() const { return first + (count > 0 ? count - 1 : 0) * spacing; }
++	};
++
++	inline Marks FieldMarks(float width, float d, int length, bool pin)
++	{
++		int n = (std::min)(20, (std::max)(0, length));
++		float usable = (std::max)(0.f, width - (pin ? 2 * 36.f : 18.f + 44.f) * d);
++		float spacing = (std::min)((pin ? 15.f : 11.f) * d, usable / (std::max)(1, n - 1));
++		float x = pin ? (width - (n - 1) * spacing) * .5f : 18.f * d;
++		return { n, x, spacing, (std::min)((pin ? 3.8f : 3.2f) * d, spacing * .38f) };
++	}
++
++	inline void PaintMarks(ID2D1RenderTarget* dc, ID2D1SolidColorBrush* b, D2D1_RECT_F p,
++		float d, int length, bool pin, float alpha)
++	{
++		auto m = FieldMarks(p.right - p.left, d, length, pin);
++		float cy = (p.top + p.bottom) * .5f;
++		for (int i = 0; i < m.count; ++i)
++		{
++			float fade = length > m.count && i < 2 ? .4f + .3f * i : 1.f;
++			b->SetColor(D2D1::ColorF(1, 1, 1, alpha * fade));
++			dc->FillEllipse(D2D1::Ellipse({p.left + m.first + i * m.spacing, cy}, m.radius, m.radius), b);
++		}
++	}
++
++	inline void PaintGlass(ID2D1RenderTarget* dc, ID2D1SolidColorBrush* b, D2D1_RECT_F p,
++		float d, float alpha)
++	{
++		float r = (p.bottom - p.top) * .5f;
++		auto shape = D2D1::RoundedRect(p, r, r);
++		b->SetColor(D2D1::ColorF(.025f, .036f, .068f, .44f * alpha));
++		dc->FillRoundedRectangle(shape, b);
++		b->SetColor(D2D1::ColorF(1, 1, 1, .14f * alpha));
++		dc->FillRoundedRectangle(shape, b);
++		float stroke = (std::max)(1.f, d);
++		float inset = stroke * .5f;
++		auto edge = D2D1::RoundedRect(D2D1::RectF(p.left + inset, p.top + inset,
++			p.right - inset, p.bottom - inset), r - inset, r - inset);
++		b->SetColor(D2D1::ColorF(1, 1, 1, .34f * alpha));
++		dc->DrawRoundedRectangle(edge, b, stroke);
++	}
++
++	inline void PaintAccounts(ID2D1RenderTarget* dc, float x, float y, float d)
++	{
++		ID2D1SolidColorBrush* b = nullptr;
++		if (FAILED(dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, .96f), &b))) return;
++		for (int i = 1; i >= 0; --i)
++		{
++			float cx = x + (i ? 4.f : -3.2f) * d, s = i ? .82f * d : d;
++			b->SetOpacity(i ? .75f : 1.f);
++			dc->FillEllipse(D2D1::Ellipse({cx, y - 3.2f * s}, 2.8f * s, 2.8f * s), b);
++			dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 5.f*s, y + .5f*s,
++				cx + 5.f*s, y + 6.f*s), 3.f*s, 3.f*s), b);
++		}
++		b->Release();
++	}
++}
+diff --git a/shell/auth/authux/consolelogon/lib/macwallpaper.h b/shell/auth/authux/consolelogon/lib/macwallpaper.h
+new file mode 100644
+--- /dev/null
++++ b/shell/auth/authux/consolelogon/lib/macwallpaper.h
+@@ -0,0 +1,55 @@
++#pragma once
++#include <windows.h>
++#include <wincodec.h>
++#include <algorithm>
++
++static HBITMAP MacLoadJpg(const wchar_t* path)
++{
++	HBITMAP out = nullptr;
++	IWICImagingFactory* wic = nullptr;
++	IWICBitmapDecoder* dec = nullptr;
++	IWICBitmapFrameDecode* fr = nullptr;
++	IWICFormatConverter* conv = nullptr;
++	IWICBitmapScaler* scaler = nullptr;
++	UINT w = 0, h = 0;
++	do
++	{
++		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))
++			|| FAILED(wic->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec))
++			|| FAILED(dec->GetFrame(0, &fr)) || FAILED(fr->GetSize(&w, &h)) || !w || !h
++			|| FAILED(wic->CreateFormatConverter(&conv))) break;
++		// Cap the cached BGRA bitmap before conversion. Prefer native half-size JPEG decoding.
++		IWICBitmapSource* source = fr;
++		UINT longest = (std::max)(w, h);
++		if (longest > 4096)
++		{
++			UINT target = longest >= 6144 ? (std::min)(4096u, longest / 2u + longest % 2u) : 4096u;
++			w = (std::max)(1u, (UINT)(((UINT64)w * target + longest / 2) / longest));
++			h = (std::max)(1u, (UINT)(((UINT64)h * target + longest / 2) / longest));
++			if (FAILED(wic->CreateBitmapScaler(&scaler)) ||
++				FAILED(scaler->Initialize(fr, w, h, WICBitmapInterpolationModeLinear))) break;
++			source = scaler;
++		}
++		if (FAILED(conv->Initialize(source, GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone,
++			nullptr, 0, WICBitmapPaletteTypeCustom))) break;
++		BITMAPINFO bi = {};
++		bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++		bi.bmiHeader.biWidth = w;
++		bi.bmiHeader.biHeight = -(LONG)h;
++		bi.bmiHeader.biPlanes = 1;
++		bi.bmiHeader.biBitCount = 32;
++		void* bits = nullptr;
++		out = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
++		if (out && FAILED(conv->CopyPixels(nullptr, w * 4, w * h * 4, (BYTE*)bits)))
++		{
++			DeleteObject(out);
++			out = nullptr;
++		}
++	} while (false);
++	if (conv) conv->Release();
++	if (scaler) scaler->Release();
++	if (fr) fr->Release();
++	if (dec) dec->Release();
++	if (wic) wic->Release();
++	return out;
++}
+diff --git a/shell/auth/authux/consolelogon/lib/maccomp.cpp b/shell/auth/authux/consolelogon/lib/maccomp.cpp
+--- a/shell/auth/authux/consolelogon/lib/maccomp.cpp
++++ b/shell/auth/authux/consolelogon/lib/maccomp.cpp
+@@ -32,6 +32,8 @@
+ #include <share.h>
+ #include "macidioma.h"
+ #include "macsimbolo.h"
++#include "macsignin.h"
++#include "macappearance.h"
+ #pragma comment(lib, "shlwapi.lib")
+ #pragma comment(lib, "d3d11.lib")
+ #pragma comment(lib, "d2d1.lib")
+@@ -50,18 +52,7 @@
+ 
+ void MacCompLog(const wchar_t* msg);  // logonframe.cpp
+ 
+-// escala dos elementos para qualquer resolução: tamanho em pontos (DPI) como no Mac, ajustado de leve pela altura
+-// lógica da tela (1080 = 1; 768 -> 0,85; 1440 -> 1,15; 2160 lógico -> 1,25). Posições ficam em fração da altura.
+-static float MacEscala(int alturaPx, UINT dpi)
+-{
+-	float k = (dpi ? dpi : 96) / 96.f;
+-	// como no Mac: tamanhos fixos em pontos, só seguem o DPI (antes cresciam/encolhiam com a altura da tela;
+-	// em 1440x900 o relógio e a pílula ficavam menores que os do macOS 27)
+-	(void)alturaPx;
+-	return k;
+-}
+-
+-
++void MacCompCaret(bool restart);
+ void MacCompTryFadeIn(bool force);
+ namespace
+ {
+@@ -160,6 +151,8 @@
+ 		POINT off{};
+ 		if (FAILED(interop->BeginDraw(nullptr, __uuidof(ID2D1DeviceContext), dc.put_void(), &off)))
+ 			return;
++		// BeginDraw returns an atlas offset in pixels. All geometry is already DPI-scaled.
++		dc->SetDpi(96.f, 96.f);
+ 		dc->SetTransform(D2D1::Matrix3x2F::Translation((float)off.x, (float)off.y));
+ 		dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+ 		dc->Clear(D2D1::ColorF(0, 0, 0, 0));
+@@ -193,6 +186,7 @@
+ 		D2D1_POINT_2F p{ cx - boxW / 2, cy - (top + bottom) / 2 };
+ 		com_ptr<ID2D1SolidColorBrush> br;
+ 		dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.22f * a), br.put());
++		if (!br) return;
+ 		dc->DrawTextLayout({ p.x, p.y + g.d }, l.get(), br.get());
+ 		br->SetColor(D2D1::ColorF(1, 1, 1, 0.96f * a));
+ 		dc->DrawTextLayout(p, l.get(), br.get());
+@@ -250,13 +244,15 @@
+ 			return;
+ 		float w = (float)(g.pillRc.right - g.pillRc.left), h = (float)(g.pillRc.bottom - g.pillRc.top);
+ 		float d = g.d;
++		if (w <= 0 || h <= 0) return;
+ 		int dots = g.dots;
+ 		Draw(g.pillS, [&](ID2D1DeviceContext* dc) {
+ 			float rad = h / 2;
+ 			D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(0, 0, w, h), rad, rad);
+ 			com_ptr<ID2D1SolidColorBrush> br;
+ 			dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), br.put());
+-			if (g.glassPix)
++			if (!br) return;
++			if (g.glassPix && g.glassW == (int)w && g.glassH == (int)h)
+ 			{
+ 				com_ptr<ID2D1Bitmap> glass;
+ 				dc->CreateBitmap(D2D1::SizeU(g.glassW, g.glassH), g.glassPix, g.glassW * 4,
+@@ -269,66 +265,26 @@
+ 						dc->FillRoundedRectangle(rr, gb.get());
+ 				}
+ 			}
+-			br->SetColor(D2D1::ColorF(0, 0, 0, 0.22f));  // vidro escuro, como no Mac
+-			dc->FillRoundedRectangle(rr, br.get());
+-			br->SetColor(D2D1::ColorF(1, 1, 1, 0.12f));
+-			dc->FillRoundedRectangle(rr, br.get());
+-			br->SetColor(D2D1::ColorF(1, 1, 1, 0.10f));
+-			dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), rad - 0.5f, rad - 0.5f), br.get(), 1.f);
+-			float my = h / 2;
+-			if (dots == 0)
+-			{
+-				const wchar_t* hintIn = MacTxt(g.pin ? MT_DigitePin : MT_DigiteSenha);
+-				float fs = 12.5f * d;
+-				if (auto l = Layout(hintIn, L"SF Pro Text", fs, DWRITE_FONT_WEIGHT_REGULAR, 200 * d))
+-				{
+-					DWRITE_TEXT_METRICS tm{};
+-					l->GetMetrics(&tm);
+-					DWRITE_LINE_METRICS lm{};
+-					UINT32 lines = 0;
+-					l->GetLineMetrics(&lm, 1, &lines);
+-					// centro pela altura das maiúsculas (como o Mac): a perna do "g" não puxa o texto para cima
+-					float cap = 0.70f * fs;
+-					com_ptr<IDWriteFontCollection> fc;
+-					if (SUCCEEDED(g.dw->GetSystemFontCollection(fc.put())))
+-					{
+-						UINT32 idx = 0;
+-						BOOL exists = FALSE;
+-						com_ptr<IDWriteFontFamily> fam;
+-						com_ptr<IDWriteFont> font;
+-						if (SUCCEEDED(fc->FindFamilyName(L"SF Pro Text", &idx, &exists)) && exists
+-							&& SUCCEEDED(fc->GetFontFamily(idx, fam.put()))
+-							&& SUCCEEDED(fam->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, font.put())))
+-						{
+-							DWRITE_FONT_METRICS fm{};
+-							font->GetMetrics(&fm);
+-							if (fm.designUnitsPerEm)
+-								cap = fs * fm.capHeight / fm.designUnitsPerEm;
+-						}
+-					}
+-					br->SetColor(D2D1::ColorF(1, 1, 1, 0.62f));
+-					// começa logo depois do cursor (que fica em 15d), no mesmo lugar da primeira bolinha
+-					float left = 19 * d;
+-					dc->DrawTextLayout({ left + tm.width / 2 - 100 * d, my + cap / 2 - lm.baseline }, l.get(), br.get());
+-				}
+-			}
+-			br->SetColor(D2D1::ColorF(1, 1, 1, 0.97f));
+-			for (int i = 0; i < dots && i < 16 && 18 * d + i * 11 * d < w - 34 * d; ++i)
+-				dc->FillEllipse(D2D1::Ellipse({ 18 * d + i * 11 * d, my }, 3.2f * d, 3.2f * d), br.get());
+-			if (dots == 0 || g.busy)
+-				return;  // seta só com algo digitado (e não enquanto confere: lá fica o girador)
+-			// arrow.right.circle (SF Symbols, de dentro da SF Pro)
+-			{ auto s = MacSimbolo(g.dw.get(), L"\xDBC0\xDC7C"); Text(dc, s.texto, s.familia, rad * 1.25f, DWRITE_FONT_WEIGHT_REGULAR, w - rad, my, 0.62f, rad * 4); }
++			SignIn::PaintGlass(dc, br.get(), rr.rect, d, 1.f);
++			if (!dots && !g.busy)
++			{
++				auto hint = MacTxt(g.pin ? MT_DigitePin : MT_DigiteSenha);
++				Text(dc, hint, L"Segoe UI", 14.f * d, DWRITE_FONT_WEIGHT_SEMI_BOLD,
++					w * .5f, h * .5f, .93f, w - 24.f * d);
++			}
++			else
++				SignIn::PaintMarks(dc, br.get(), rr.rect, d, dots, g.pin, .98f);
+ 		});
+ 	}
+ 
+ 	void RedrawStatic()
+ 	{
+ 		float d = g.d;
+-		float aw = 55 * d;
++		float aw = 68 * d;
+ 		Draw(g.avatarS, [&](ID2D1DeviceContext* dc) {
+ 			com_ptr<ID2D1SolidColorBrush> br;
+ 			dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.16f), br.put());
++			if (!br) return;
+ 			float c = aw / 2 + 2 * d, r = aw / 2;
+ 			dc->FillEllipse(D2D1::Ellipse({ c, c + 1.5f * d }, r + 0.5f * d, r + 0.5f * d), br.get());
+ 			com_ptr<ID2D1Bitmap> bmp;
+@@ -341,20 +297,23 @@
+ 			{
+ 				br->SetColor(D2D1::ColorF(0.62f, 0.62f, 0.66f, 1));
+ 				dc->FillEllipse(D2D1::Ellipse({ c, c }, r, r), br.get());
+-			}
++				SignIn::PaintAccounts(dc, c, c, 2.4f * d);
++			}
++			br->SetColor(D2D1::ColorF(1, 1, 1, .40f));
++			dc->DrawEllipse(D2D1::Ellipse({ c, c }, r - .5f * d, r - .5f * d), br.get(), d);
+ 		});
+ 		Draw(g.nameS, [&](ID2D1DeviceContext* dc) {
+-			Text(dc, g.userName.c_str(), L"SF Pro Text", 14 * d, DWRITE_FONT_WEIGHT_BOLD, 200 * d, 14 * d, 1.f, 400 * d);
++			Text(dc, g.userName.c_str(), L"Segoe UI", 16 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200 * d, 14 * d, 1.f, 400 * d);
+ 		});
+ 		Draw(g.linkS, [&](ID2D1DeviceContext* dc) {
+ 			if (!g.aviso.empty())
+-				Text(dc, g.aviso.c_str(), L"SF Pro Text", 11 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200 * d, 14 * d, 0.9f, 400 * d);
++				Text(dc, g.aviso.c_str(), L"Segoe UI", 13 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200 * d, 14 * d, 0.9f, 400 * d);
+ 			else
+-				Text(dc, MacTxt(MT_EsqueciPin), L"SF Pro Text", 11 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200 * d, 14 * d, 0.8f, 400 * d);
++				Text(dc, MacTxt(MT_EsqueciPin), L"Segoe UI", 13 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200 * d, 14 * d, 0.8f, 400 * d);
+ 		});
+ 		Draw(g.hintS, [&](ID2D1DeviceContext* dc) {
+ 			const wchar_t* h = MacTxt(g.pin ? MT_DigitePin : MT_DigiteSenha);
+-			Text(dc, h, L"SF Pro Text", 11 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200 * d, 14 * d, 0.85f, 400 * d);
++			Text(dc, h, L"Segoe UI", 13 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200 * d, 14 * d, 0.85f, 400 * d);
+ 		});
+ 	}
+ 
+@@ -364,15 +323,14 @@
+ 		float d = g.d;
+ 		float pw = (float)(g.pillRc.right - g.pillRc.left), ph = (float)(g.pillRc.bottom - g.pillRc.top);
+ 		g.block.Offset({ (float)g.pillRc.left, (float)g.pillRc.top + (g.revealed ? 0.f : g.lift), 0 });
+-		float aw = 55 * d + 4 * d;
+-		// relativo ao topo da pílula (aberto, 1080p): foto centro 896, nome 950, pílula 986 (referência do MacBook)
+-		// fechado (bloco 21 px abaixo): foto 917, nome 971, dica 1011
+-		g.avatar.Offset({ pw / 2 - aw / 2, -77 * d - aw / 2, 0 });
++		float aw = 72 * d;
++		g.avatar.Offset({ pw / 2 - aw / 2, -82 * d - aw / 2, 0 });
+ 		g.name.Offset({ pw / 2 - 200 * d, -23 * d - 14 * d, 0 });
+-		g.hint.Offset({ pw / 2 - 200 * d, 17 * d - 14 * d, 0 });
++		g.hint.Offset({ pw / 2 - 200 * d, ph / 2 - 14 * d, 0 });
+ 		g.link.Offset({ pw / 2 - 200 * d, ph + 16 * d - 14 * d, 0 });  // "esqueci o PIN" embaixo da pílula
+ 		g.pill.Offset({ 0, 0, 0 });
+ 		g.pill.Size({ pw, ph });
++		g.pill.CenterPoint({ pw / 2, ph / 2, 0 });
+ 	}
+ }
+ 
+@@ -407,8 +365,8 @@
+ 		UINT dpi = GetDpiForWindow(host);
+ 		RECT hrc;
+ 		GetClientRect(host, &hrc);
+-		g.d = MacEscala(hrc.bottom > 0 ? hrc.bottom : 1080, dpi);
+-		g.lift = 21 * g.d;  // fechado: o bloco fica 36 px abaixo e sobe ao abrir (medidas das referências)
++		g.d = SignIn::Scale(hrc.bottom > 0 ? hrc.bottom : 1080, dpi);
++		g.lift = 14 * g.d;
+ 		g.root = g.compositor.CreateContainerVisual();
+ 		g.root.RelativeSizeAdjustment({ 1, 1 });  // a raiz tem o tamanho da janela (o preto usa tamanho relativo)
+ 		g.target.Root(g.root);
+@@ -442,15 +400,16 @@
+ 		g.black.Opacity(1.f);
+ 		g.root.Children().InsertAtTop(g.black);
+ 		float d = g.d;
+-		g.avatarS = NewSurface(60 * d, 62 * d);
++		g.avatarS = NewSurface(72 * d, 74 * d);
+ 		g.nameS = NewSurface(400 * d, 28 * d);
+ 		g.hintS = NewSurface(400 * d, 28 * d);
+-		g.pillS = NewSurface(155 * d, 26 * d);
++		auto field = SignIn::FieldSize(d);
++		g.pillS = NewSurface((float)field.cx, (float)field.cy);
+ 		g.linkS = NewSurface(400 * d, 28 * d);
+-		g.avatar = Sprite(g.avatarS, 60 * d, 62 * d);
++		g.avatar = Sprite(g.avatarS, 72 * d, 74 * d);
+ 		g.name = Sprite(g.nameS, 400 * d, 28 * d);
+ 		g.hint = Sprite(g.hintS, 400 * d, 28 * d);
+-		g.pill = Sprite(g.pillS, 155 * d, 26 * d);
++		g.pill = Sprite(g.pillS, (float)field.cx, (float)field.cy);
+ 		g.link = Sprite(g.linkS, 400 * d, 28 * d);
+ 		g.link.Opacity(0.f);
+ 		g.caret = g.compositor.CreateSpriteVisual();
+@@ -497,6 +456,7 @@
+ 	if (!g.ok || pin == g.pin)
+ 		return;
+ 	g.pin = pin;
++	MacCompCaret(false);
+ 	RedrawStatic();
+ 	RedrawPill();
+ }
+@@ -522,21 +482,20 @@
+ 	GetClientRect(g.host, &hrc);
+ 	if (hrc.bottom <= 0)
+ 		return;
+-	float d = MacEscala(hrc.bottom, GetDpiForWindow(g.host));
++	float d = SignIn::Scale(hrc.bottom, GetDpiForWindow(g.host));
+ 	if (fabsf(d - g.d) < 0.01f)
+ 		return;
+ 	Log(L"escala %.2f -> %.2f (%dx%d)", g.d, d, (int)hrc.right, (int)hrc.bottom);
+ 	g.d = d;
+-	g.lift = 21 * d;
++	g.lift = 14 * d;
+ 	auto remake = [&](wuc::SpriteVisual& v, wuc::CompositionDrawingSurface& srf, float w, float h) {
+ 		srf = NewSurface(w, h);
+ 		v.Brush(g.compositor.CreateSurfaceBrush(srf));
+ 		v.Size({ w, h });
+ 	};
+-	remake(g.avatar, g.avatarS, 60 * d, 62 * d);
++	remake(g.avatar, g.avatarS, 72 * d, 74 * d);
+ 	remake(g.name, g.nameS, 400 * d, 28 * d);
+ 	remake(g.hint, g.hintS, 400 * d, 28 * d);
+-	remake(g.pill, g.pillS, 155 * d, 26 * d);
+ 	remake(g.link, g.linkS, 400 * d, 28 * d);
+ 	g.caret.Size({ 1.6f * d, 15 * d });
+ }
+@@ -548,6 +507,7 @@
+ 	if (!visible)  // só esconde: não refaz nada (quem esconde pode não ter a posição, ex.: na lista de usuários)
+ 	{
+ 		g.visible = false;
++		MacCompCaret(false);
+ 		MacCompBusy(false);
+ 		g.block.Opacity(0.f);  // sempre: outra parte pode ter mostrado o bloco no meio tempo
+ 		return;
+@@ -555,6 +515,22 @@
+ 	float before = g.d;
+ 	Rescale();
+ 	bool changed = !EqualRect(&pillClient, &g.pillRc) || before != g.d;
++	if (IsRectEmpty(&pillClient)) return;
++	if (changed)
++	{
++		float w = (float)(pillClient.right - pillClient.left);
++		float h = (float)(pillClient.bottom - pillClient.top);
++		auto actual = g.pillS.Size();
++		if (actual.Width != w || actual.Height != h)
++		{
++			// A sprite resize cannot enlarge the backing drawing surface.
++			auto surface = NewSurface(w, h);
++			auto brush = g.compositor.CreateSurfaceBrush(surface);
++			brush.Stretch(wuc::CompositionStretch::None);
++			g.pill.Brush(brush);
++			g.pillS = surface;
++		}
++	}
+ 	g.pillRc = pillClient;
+ 	if (changed)
+ 	{
+@@ -563,12 +539,12 @@
+ 		Place();
+ 		// o cursor fica no meio da altura da pílula: se ele foi posto antes de o campo ter tamanho (altura 0, no
+ 		// logon depois de escolher a conta), ficava 7 px acima da pílula até a primeira tecla
+-		void MacCompCaret(bool restart);
+ 		MacCompCaret(false);
+ 	}
+ 	if (visible != g.visible)
+ 	{
+ 		g.visible = visible;
++		MacCompCaret(false);
+ 		g.block.Opacity(visible ? 1.f : 0.f);
+ 		if (visible)
+ 		{
+@@ -584,7 +560,6 @@
+ 		return;
+ 	g.dots = n;
+ 	RedrawPill();
+-	void MacCompCaret(bool restart);
+ 	MacCompCaret(true);
+ }
+ 
+@@ -603,7 +578,7 @@
+ 		switch (kind)
+ 		{
+ 		case 1: return 1 - powf(1 - u, 4);                          // sai rápido e assenta (ease-out quart)
+-		case 2: return u < 0.5f ? 4 * u * u * u : 1 - powf(-2 * u + 2, 3) / 2;  // in-out cúbico
++		case 2: return u * u * u * (10.f + u * (6.f * u - 15.f));  // in-out cúbico
+ 		default: return u;
+ 		}
+ 	}
+@@ -699,6 +674,11 @@
+ 		for (auto& t : g_tw)
+ 			if (t.on && t.prop == p)
+ 				t.on = false;
++		if (Appearance::Style() & 8)
++		{
++			SetProp(p, ease == 9 ? 0.f : to);
++			return;
++		}
+ 		for (auto& t : g_tw)
+ 			if (!t.on)
+ 			{
+@@ -731,7 +711,7 @@
+ 	g.revealed = reveal;
+ 	float pw = (float)(g.pillRc.right - g.pillRc.left), ph = (float)(g.pillRc.bottom - g.pillRc.top);
+ 	g.pill.CenterPoint({ pw / 2, ph / 2, 0 });
+-	float aw = 60 * g.d;
++	float aw = 72 * g.d;
+ 	g.avatar.CenterPoint({ aw / 2, aw / 2, 0 });
+ 	StopAll();
+ 	if (!reveal)
+@@ -745,16 +725,14 @@
+ 		g.avatar.Scale({ 1, 1, 1 });
+ 		g.hint.Opacity(1.f);
+ 		g.name.Opacity(1.f);
+-		void MacCompCaret(bool restart);
+ 		MacCompCaret(false);
+ 		return;
+ 	}
+-	Animate(BlockY, g.lift, 0, 0, 550, 1);
+-	Animate(AvatarScale, 0.92f, 1, 0, 550, 1);
+-	Animate(HintOpacity, 1, 0, 0, 180, 2);
+-	Animate(PillOpacity, 0, 1, 140, 380, 2);
+-	Animate(PillScale, 0.88f, 1, 140, 420, 1);
+-	void MacCompCaret(bool restart);
++	Animate(BlockY, g.lift, 0, 0, 280, 2);
++	Animate(AvatarScale, 0.98f, 1, 0, 280, 2);
++	Animate(HintOpacity, 1, 0, 0, 80, 2);
++	Animate(PillOpacity, 0, 1, 50, 180, 2);
++	Animate(PillScale, 0.98f, 1, 35, 245, 2);
+ 	MacCompCaret(true);
+ }
+ 
+@@ -836,6 +814,7 @@
+ 	if (busy != g.busy)
+ 	{
+ 		g.busy = busy;
++		MacCompCaret(false);
+ 		RedrawPill();
+ 	}
+ 	ShowSpin(busy && g.revealed && g.visible);
+@@ -890,12 +869,17 @@
+ 	float W = (float)rc.right, H = (float)rc.bottom;
+ 	if (W <= 0 || H <= 0)
+ 		return;
+-	if (mask == g.barMask && W == g.barW && H == g.barH && g.d == g.barD && EqualRect(&options, &g.barOpts))
++	const UINT dpi = GetDpiForWindow(g.host);
++	const float d = (dpi ? dpi : 96) / 96.f;
++	const HKL layout = GetKeyboardLayout(0);
++	static HKL lastLayout = nullptr;
++	if (layout == lastLayout && mask == g.barMask && W == g.barW && H == g.barH && d == g.barD && EqualRect(&options, &g.barOpts))
+ 		return;
+ 	g.barMask = mask;
+ 	g.barW = W;
+ 	g.barH = H;
+-	g.barD = g.d;
++	lastLayout = layout;
++	g.barD = d;
+ 	g.barOpts = options;
+ 	for (auto& r : g.barHit)
+ 		SetRectEmpty(&r);
+@@ -909,47 +893,21 @@
+ 		g.bar.Opacity(0.f);
+ 		return;
+ 	}
+-	float d = g.d, box = 32 * d;
+-	// à esquerda dos ícones do Windows fica o indicador de teclado ("Brasileiro ⌨"), que o sistema desenha por
+-	// cima e não aparece para a gente: desconta a largura dele (nome do teclado + ícone + espaços, medidos no 1080p)
+-	float kbd = 0;
+-	{
+-		wchar_t klid[KL_NAMELENGTH] = L"";
+-		wchar_t nome[128] = L"";
+-		if (GetKeyboardLayoutNameW(klid))
+-		{
+-			wchar_t key[160];
+-			swprintf_s(key, L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts\\%s", klid);
+-			wchar_t ind[256] = L"";
+-			DWORD cb = sizeof(ind);
+-			if (RegGetValueW(HKEY_LOCAL_MACHINE, key, L"Layout Display Name", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, ind, &cb) == ERROR_SUCCESS)
+-				SHLoadIndirectString(ind, nome, ARRAYSIZE(nome), nullptr);
+-			if (!*nome)
+-			{
+-				cb = sizeof(nome);
+-				RegGetValueW(HKEY_LOCAL_MACHINE, key, L"Layout Text", RRF_RT_REG_SZ, nullptr, nome, &cb);
+-			}
+-		}
+-		// o nome do registro ("Portuguese (Brazil ABNT2)") é mais comprido que o rótulo curto que aparece na tela
+-		// ("Brasileiro"); a largura do indicador, medida na tela de bloqueio em 1080p, é de 89 px até os ícones
+-		if (*klid)
+-			kbd = 89 * d;
+-		static float s_kbd = -1;
+-		if (s_kbd != kbd)
+-		{
+-			s_kbd = kbd;
+-			Log(L"indicador de teclado \"%s\": %.0f px", nome, kbd);
+-		}
+-	}
+-	// mesma linha do "Brasileiro ⌨": o meio dos botões fica 1,5 px abaixo do meio do texto do sistema (medido na VM)
+-	float cx = options.left - kbd - 18 * d, cy = (options.top + options.bottom) / 2.f - 1.5f * d;
++	const float box = 32 * d;
++	float labelWidth = 72 * d;
++	if (auto l = Layout(MacInputName(), L"Segoe UI", 13 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200 * d))
++	{
++		DWRITE_TEXT_METRICS metrics{};
++		if (SUCCEEDED(l->GetMetrics(&metrics))) labelWidth = metrics.width;
++	}
++	// Match the keyboard and label in the static and transparent clock layers.
++	float cx = W - 156 * d - labelWidth, cy = 18 * d;
+ 	g.barS = NewSurface(box, box);
+ 	g.bar.Brush(g.compositor.CreateSurfaceBrush(g.barS));
+ 	g.bar.Size({ box, box });
+ 	g.bar.Offset({ cx - box / 2, cy - box / 2, 0 });
+ 	Draw(g.barS, [&](ID2D1DeviceContext* dc) {
+-		// person.2 (SF Symbols, de dentro da SF Pro), no tamanho dos ícones ao lado
+-		{ auto s = MacSimbolo(g.dw.get(), L"\xDBC0\xDE6B"); Text(dc, s.texto, s.familia, 13 * d, DWRITE_FONT_WEIGHT_REGULAR, box / 2, box / 2, 0.95f, box); }
++		SignIn::PaintAccounts(dc, box / 2, box / 2, d);
+ 	});
+ 	g.barHit[0] = { (LONG)(cx - 14 * d), (LONG)(cy - 14 * d), (LONG)(cx + 14 * d), (LONG)(cy + 14 * d) };
+ 	g.bar.Opacity(1.f);
+@@ -1692,13 +1650,14 @@
+ 	void PlaceCaret()
+ 	{
+ 		float d = g.d, h = (float)(g.pillRc.bottom - g.pillRc.top);
+-		float x = g.dots > 0 ? 18 * d + (std::min)(g.dots, 16) * 11 * d - 4 * d : 15 * d;
++		auto marks = SignIn::FieldMarks((float)(g.pillRc.right - g.pillRc.left), d, g.dots, false);
++		float x = g.dots > 0 ? marks.Last() + 7.f * d : 15.f * d;
+ 		g.caret.Offset({ x, h / 2 - 7.5f * d, 0 });
+ 	}
+ 	VOID CALLBACK CaretTick(HWND, UINT, UINT_PTR, DWORD)
+ 	{
+ 		g.caretOn = !g.caretOn;
+-		g.caret.Opacity(g.revealed && g.caretOn ? 1.f : 0.f);
++		g.caret.Opacity(!g.pin && g.visible && !g.busy && g.revealed && g.caretOn ? 1.f : 0.f);
+ 	}
+ }
+ 
+@@ -1706,8 +1665,7 @@
+ {
+ 	if (!g.ok)
+ 		return;
+-	PlaceCaret();
+-	if (!g.revealed)
++	if (g.pin || !g.revealed || !g.visible || g.busy)
+ 	{
+ 		g.caret.Opacity(0.f);
+ 		if (g.caretTimer)
+@@ -1717,6 +1675,7 @@
+ 		}
+ 		return;
+ 	}
++	PlaceCaret();
+ 	if (restart || !g.caretTimer)
+ 	{
+ 		g.caretOn = true;
+diff --git a/shell/auth/authux/consolelogon/lib/macoverlay.inl b/shell/auth/authux/consolelogon/lib/macoverlay.inl
+--- a/shell/auth/authux/consolelogon/lib/macoverlay.inl
++++ b/shell/auth/authux/consolelogon/lib/macoverlay.inl
+@@ -20,12 +20,12 @@
+ }
+ 
+ void MacCompSetPin(bool pin);
+-void MacSetFieldHint(const wchar_t* fieldLabel)
+-{
+-	// campo do PIN (Windows Hello) ou de senha: a dica da pílula acompanha
+-	bool pin = fieldLabel && (wcsstr(fieldLabel, L"PIN") || wcsstr(fieldLabel, L"pin"));
+-	if (g_macCompOk)
+-		MacCompSetPin(pin);
++static bool g_macPin = true;
++void MacSetFieldHint(const wchar_t* fieldLabel, bool numeric)
++{
++	// A translated label may change the hint, but never the accepted character set.
++	g_macPin = numeric || (fieldLabel && StrStrIW(fieldLabel, L"PIN"));
++	if (g_macCompOk) MacCompSetPin(g_macPin);
+ }
+ 
+ void MacSetAvatar(const BYTE* pbgra, int size)
+@@ -70,14 +70,25 @@
+ 	g_ov.glassSource = nullptr;
+ }
+ 
+-static float MacD() { UINT d = GetDpiForSystem(); return (d ? d : 96) / 96.f; }
++static float MacD()
++{
++	auto frame = CLogonFrame::GetSingleton();
++	HWND h = frame ? frame->GetHWND() : nullptr;
++	RECT r{};
++	if (h) GetClientRect(h, &r);
++	return SignIn::Scale(r.bottom, h ? GetDpiForWindow(h) : GetDpiForSystem());
++}
+ 
+ static HWND MacVisibleEdit()
+ {
++	HWND focused = GetFocus(), first = nullptr;
+ 	for (auto& e : g_macEdits)
+ 		if (e.hwnd && IsWindow(e.hwnd) && IsWindowVisible(e.hwnd))
+-			return e.hwnd;
+-	return nullptr;
++		{
++			if (e.hwnd == focused) return focused;
++			if (!first) first = e.hwnd;
++		}
++	return first;
+ }
+ 
+ static bool MacOverlayPrepare(HWND frameHwnd)
+@@ -106,11 +117,11 @@
+ static bool MacOverlayLayout(HWND frameHwnd, HWND edit)
+ {
+ 	float d = MacD();
+-	RECT er;
+-	GetWindowRect(edit, &er);
+-	int cx = (er.left + er.right) / 2, cy = (er.top + er.bottom) / 2;
+-	int pw = (int)(176 * d), ph = (int)(30 * d);
+-	RECT pill = { cx - pw / 2, cy - ph / 2, cx - pw / 2 + pw, cy - ph / 2 + ph };
++	RECT host{};
++	if (!GetClientRect(frameHwnd, &host) || host.right <= 0 || host.bottom <= 0) return false;
++	RECT pill = SignIn::FieldBounds(host.right, host.bottom, d);
++	MapWindowPoints(frameHwnd, nullptr, (POINT*)&pill, 2);
++	int cx = (pill.left + pill.right) / 2;
+ 	RECT rc = { cx - (int)(220 * d), pill.top - (int)(150 * d), cx + (int)(220 * d), pill.bottom + (int)(MacLift() + 24 * d) };
+ 	bool moved = !EqualRect(&rc, &g_ov.rc) || g_ov.edit != edit;
+ 	g_ov.pill = pill;
+@@ -298,7 +309,10 @@
+ 		tried = true;
+ 		g_macCompOk = MacCompInit(fh);
+ 		if (g_macCompOk)
++		{
+ 			MacCompSetUser(g_macUserName, g_macAvatarPix, g_macAvatarSize);
++			MacCompSetPin(g_macPin);
++		}
+ 	}
+ 	if (!g_macCompOk)
+ 	{
+@@ -317,9 +331,6 @@
+ 		}
+ 	static DWORD goneSince = 0;  // desde quando o campo sumiu (0 = está na tela)
+ 	static RECT lastPill = {};
+-	static RECT lockedPill = {};
+-	static bool locked = false;
+-	static DWORD lockShownAt = 0;
+ 	static HBITMAP lastBg = nullptr;
+ 	if (!edit || !IsWindowVisible(fh))
+ 	{
+@@ -336,29 +347,11 @@
+ 		return;
+ 	}
+ 	goneSince = 0;
+-	// posição pela tela, nas proporções do Mac (pílula com centro a 91,2% da altura, 144 x 23 em 1080p)
+-	RECT frc;
+-	GetClientRect(fh, &frc);
+-	float d = MacEscala(frc.bottom, GetDpiForSystem());
+-	int cx = frc.right / 2, cy = (int)lroundf(frc.bottom * 0.913f);
+-	int pw = (int)lroundf(155 * d), ph = (int)lroundf(26 * d);
+-	RECT pill = { cx - pw / 2, cy - ph / 2, cx - pw / 2 + pw, cy - ph / 2 + ph };
+-	if (lockShownAt != g_macShownAt)
+-	{
+-		locked = false;
+-		lockShownAt = g_macShownAt;
+-	}
+-	// com o campo aberto (ou enviando) a posição fica travada: depois de um PIN errado o Windows recria vários
+-	// campos e eles nascem por um instante em outro lugar — seguir isso fazia o bloco pular
+-	if (locked && (g_macRevealed || g_macStatus))
+-		pill = lockedPill;
+-	else if (locked && abs(pill.top - lockedPill.top) < (int)(80 * d) && abs(pill.left - lockedPill.left) < (int)(80 * d))
+-		pill = lockedPill;  // pequenos deslocamentos do layout do Windows: ignora
+-	else
+-	{
+-		lockedPill = pill;
+-		locked = true;
+-	}
++	// The host bounds are stable across field recreation. Never retain a previous monitor's rectangle.
++	RECT frc{};
++	if (!GetClientRect(fh, &frc) || frc.right <= 0 || frc.bottom <= 0) return;
++	float d = SignIn::Scale(frc.bottom, GetDpiForWindow(fh));
++	RECT pill = SignIn::FieldBounds(frc.right, frc.bottom, d);
+ 	if (!EqualRect(&pill, &lastPill) || lastBg != g_macBackground)
+ 	{
+ 		lastPill = pill;
+@@ -400,8 +393,7 @@
+ 	dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &br);
+ 	if (br)
+ 	{
+-		// foto (53 pt) e nome: sobem juntos
+-		float ar = 28 * d, acy = pill.top - 66 * d + dy;
++		float ar = 34 * d, acy = pill.top - 82 * d + dy;
+ 		D2D1_ELLIPSE av = D2D1::Ellipse({ cx, acy }, ar, ar);
+ 		br->SetColor(D2D1::ColorF(0, 0, 0, 0.16f));
+ 		dc->FillEllipse(D2D1::Ellipse({ cx, acy + 1.5f * d }, ar + 0.5f * d, ar + 0.5f * d), br);
+@@ -411,11 +403,14 @@
+ 		{
+ 			br->SetColor(D2D1::ColorF(0.62f, 0.62f, 0.66f, 1));
+ 			dc->FillEllipse(av, br);
+-		}
+-		MacText(dc, g_ov.dw, g_macUserName, L"SF Pro Text", 14 * d, DWRITE_FONT_WEIGHT_BOLD, cx, pill.top - 21 * d + dy, br, 1.f, true);
++			SignIn::PaintAccounts(dc, cx, acy, 2.4f * d);
++		}
++		br->SetColor(D2D1::ColorF(1, 1, 1, .40f));
++		dc->DrawEllipse(D2D1::Ellipse({ cx, acy }, ar - d*.5f, ar - d*.5f), br, d);
++		MacText(dc, g_ov.dw, g_macUserName, L"Segoe UI", 16 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD, cx, pill.top - 23 * d + dy, br, 1.f, true);
+ 
+ 		// dica antes de abrir: "Enter Password" no lugar da pílula (some quando a pílula aparece)
+-		MacText(dc, g_ov.dw, MacTxt(MT_DigiteSenha), L"SF Pro Text", 11 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD,
++		MacText(dc, g_ov.dw, MacTxt(g_macPin ? MT_DigitePin : MT_DigiteSenha), L"Segoe UI", 13 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+ 			cx, (pill.top + pill.bottom) / 2 + dy, br, 0.85f * (1 - pa), true);
+ 
+ 		// pílula: vidro desfocado + véu + fio de luz; o jiggle mexe só ela
+@@ -435,35 +430,13 @@
+ 					glass->Release();
+ 				}
+ 			}
+-			br->SetColor(D2D1::ColorF(1, 1, 1, 0.26f * pa));
+-			dc->FillRoundedRectangle(rr, br);
+-			br->SetColor(D2D1::ColorF(1, 1, 1, 0.24f * pa));
+-			dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(p.left + 0.5f, p.top + 0.5f, p.right - 0.5f, p.bottom - 0.5f), rad - 0.5f, rad - 0.5f), br, 1.f);
+-
+-			int len = GetWindowTextLengthW(edit);
+-			float my = (p.top + p.bottom) / 2;
+-			if (len == 0)
+-			{
+-				if (auto* l = MacLayout(g_ov.dw, L"PIN", L"SF Pro Text", 12 * d, DWRITE_FONT_WEIGHT_MEDIUM, 200 * d))
+-				{
+-					DWRITE_TEXT_METRICS tm{};
+-					l->GetMetrics(&tm);
+-					br->SetColor(D2D1::ColorF(1, 1, 1, 0.62f * pa));
+-					MacDrawInkCentered(dc, l, p.left + 14 * d + tm.width / 2, my, br);
+-					l->Release();
+-				}
+-			}
+-			br->SetColor(D2D1::ColorF(1, 1, 1, 0.97f * pa));
+-			for (int i = 0; i < len && p.left + 18 * d + i * 11 * d < p.right - 34 * d; ++i)
+-				dc->FillEllipse(D2D1::Ellipse({ p.left + 18 * d + i * 11 * d, my }, 3.2f * d, 3.2f * d), br);
+-			// seta num círculo
+-			float ccx = p.right - rad, cr = rad * 0.62f;
+-			br->SetColor(D2D1::ColorF(1, 1, 1, 0.6f * pa));
+-			dc->DrawEllipse(D2D1::Ellipse({ ccx, my }, cr, cr), br, 1.2f * d);
+-			float a = cr * 0.45f;
+-			dc->DrawLine({ ccx - a, my }, { ccx + a, my }, br, 1.3f * d);
+-			dc->DrawLine({ ccx + a * 0.1f, my - a * 0.85f }, { ccx + a, my }, br, 1.3f * d);
+-			dc->DrawLine({ ccx + a * 0.1f, my + a * 0.85f }, { ccx + a, my }, br, 1.3f * d);
++			SignIn::PaintGlass(dc, br, p, d, pa);
++			int length = GetWindowTextLengthW(edit);
++			if (!length)
++				MacText(dc, g_ov.dw, MacTxt(g_macPin ? MT_DigitePin : MT_DigiteSenha), L"Segoe UI", 14*d,
++					DWRITE_FONT_WEIGHT_SEMI_BOLD, (p.left+p.right)/2, (p.top+p.bottom)/2, br, .93f*pa, true);
++			else
++				SignIn::PaintMarks(dc, br, p, d, length, g_macPin, pa);
+ 		}
+ 		br->Release();
+ 	}
+diff --git a/shell/auth/authux/consolelogon/lib/macfundo.h b/shell/auth/authux/consolelogon/lib/macfundo.h
+--- a/shell/auth/authux/consolelogon/lib/macfundo.h
++++ b/shell/auth/authux/consolelogon/lib/macfundo.h
+@@ -10,6 +10,8 @@
+ #include <wchar.h>
+ #include "macidioma.h"
+ #include "macsimbolo.h"
++#include "macsignin.h"
++#include "macappearance.h"
+ #pragma comment(lib, "d2d1.lib")
+ #pragma comment(lib, "dwrite.lib")
+ #pragma comment(lib, "windowscodecs.lib")
+@@ -53,24 +55,16 @@
+ 	}
+ 	else
+ 	{
+-		const wchar_t* fmt = L"ddd d MMM";  // es, fr, it, pl, ru, tr, vi: "jeu. 10 sept."
+-		if (lg == ML_en) fmt = L"ddd MMM d";
++		const wchar_t* fmt = L"ddd d MMM";
++		if (lg == ML_es) fmt = L"dddd, d 'de' MMMM";
++		else if (lg == ML_en) fmt = L"ddd MMM d";
+ 		else if (lg == ML_de) fmt = L"ddd d. MMM";
+ 		else if (lg == ML_ja || lg == ML_zh) fmt = L"M月d日 ddd";
+ 		else if (lg == ML_ko) fmt = L"M월 d일 ddd";
+-		GetDateFormatEx(loc, 0, &st, fmt, dateText, (int)dateLen, nullptr);
+-	}
+-	swprintf_s(timeText, timeLen, L"%d:%02d", st.wHour, st.wMinute);
+-}
+-
+-static const wchar_t* MacInputName()
+-{
+-	switch (PRIMARYLANGID(LOWORD((UINT_PTR)GetKeyboardLayout(0))))
+-	{
+-	case LANG_PORTUGUESE: return L"Brasileiro";
+-	case LANG_SPANISH: return L"Español";
+-	default: return L"ABC";
+-	}
++		if (GetDateFormatEx(loc, 0, &st, fmt, dateText, (int)dateLen, nullptr) && lg == ML_es)
++			CharUpperBuffW(dateText, 1);
++	}
++	swprintf_s(timeText, timeLen, L"%02d:%02d", st.wHour, st.wMinute);
+ }
+ 
+ static IDWriteTextLayout* MacLayout(IDWriteFactory* dw, const wchar_t* s, const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight, float boxW)
+@@ -138,17 +132,29 @@
+ 		shadow->SetValue(D2D1_SHADOW_PROP_COLOR, D2D1::Vector4F(0, 0, 0, 0.16f));
+ 		dc->DrawImage(shadow, D2D1::Point2F(0, 3 * sc));
+ 	}
+-	// corpo: o papel de parede desfocado e clareado através do algarismo, mais um véu branco leve
++	// Offset the wallpaper sample inside the glyphs to create a refracted edge.
+ 	if (vib)
+ 	{
+-		vib->SetOpacity(1.f);
++		D2D1_MATRIX_3X2_F saved;
++		vib->GetTransform(&saved);
++		vib->SetTransform(saved * D2D1::Matrix3x2F::Translation(0, -8.f * sc));
++		vib->SetOpacity(0.94f);
+ 		MacDrawAt(dc, l, cx, base, vib);
+-	}
+-	// véu branco por cima do vidro: o relógio fica encorpado e legível mesmo em papel claro (antes 0 com vidro)
+-	// macOS 27: os algarismos são o papel clareado e tingido, não brancos. Medido na captura: sobre um fundo
+-	// (95,75,60) o algarismo é (205,180,165), ~55-60% de branco por cima da cor do papel — o "vib" já traz 55%
+-	white->SetOpacity(vib ? 0.08f : 0.85f);
+-	MacDrawAt(dc, l, cx, base, white);
++		vib->SetTransform(saved);
++	}
++	const D2D1_GRADIENT_STOP stops[] = {
++		{0.f, D2D1::ColorF(1,1,1,0.65f)}, {0.32f, D2D1::ColorF(1,1,1,0.28f)},
++		{0.68f, D2D1::ColorF(0.86f,0.94f,1,0.10f)}, {1.f, D2D1::ColorF(1,1,1,0.47f)}
++	};
++	ID2D1GradientStopCollection* highlights = nullptr;
++	ID2D1LinearGradientBrush* shine = nullptr;
++	if (vib && SUCCEEDED(dc->CreateGradientStopCollection(stops, ARRAYSIZE(stops), &highlights)))
++		dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(
++			{cx, base - 96 * sc}, {cx, base + 3 * sc}), highlights, &shine);
++	white->SetOpacity(vib ? 0.26f : 0.85f);
++	MacDrawAt(dc, l, cx, base, shine ? static_cast<ID2D1Brush*>(shine) : white);
++	SafeRelease(&shine);
++	SafeRelease(&highlights);
+ 	if (erode && ring)  // o fio de luz: a máscara menos ela mesma encolhida
+ 	{
+ 		UINT32 r = max(1u, (UINT32)(3 * sc + 0.5f));
+@@ -159,7 +165,7 @@
+ 		ring->SetInput(0, mask);
+ 		ring->SetInputEffect(1, erode);
+ 		ring->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_DESTINATION_OUT);
+-		dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.f), nullptr);
++		dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.67f), nullptr);
+ 		dc->DrawImage(ring);
+ 		dc->PopLayer();
+ 	}
+@@ -174,17 +180,9 @@
+ 
+ // escala dos elementos para qualquer resolução: tamanho em pontos (DPI) como no Mac, ajustado de leve pela altura
+ // lógica da tela (1080 = 1; 768 -> 0,85; 1440 -> 1,15; 2160 lógico -> 1,25). Posições ficam em fração da altura.
+-static float MacEscala(int alturaPx, UINT dpi)
+-{
+-	float k = (dpi ? dpi : 96) / 96.f;
+-	// como no Mac: tamanhos fixos em pontos, só seguem o DPI (veja maccomp.cpp)
+-	(void)alturaPx;
+-	return k;
+-}
+-
+ static bool g_macFundoCamada = false;  // true: só relógio/data/teclado em fundo transparente (vai por cima do vídeo)
+ 
+-static HBITMAP MacComposeBackground(HBITMAP wallpaper, int W, int H, const RECT* pills, int pillCount, int mode, void (*log)(const wchar_t*))
++static HBITMAP MacComposeBackground(HBITMAP wallpaper, int W, int H, const RECT* pills, int pillCount, int mode, void (*log)(const wchar_t*), UINT hostDpi = 0, UINT style = Appearance::Style(), int previewHour = -1)
+ {
+ 	HBITMAP result = nullptr;
+ 	IWICImagingFactory* wic = nullptr;
+@@ -201,8 +199,11 @@
+ 	ID2D1Image* mainTarget = nullptr;
+ 	ID2D1SolidColorBrush* br = nullptr;
+ 	ID2D1BitmapBrush* vib = nullptr;
+-	float sc = MacEscala(H, GetDpiForSystem());  // tamanhos
+-	float sy = H / 1080.f;                       // posições
++	if (!hostDpi) hostDpi = GetDpiForSystem();
++	float sc = SignIn::Scale(H, hostDpi);
++	SYSTEMTIME local{};
++	GetLocalTime(&local);
++	auto scene = Appearance::At(style, previewHour < 0 ? local.wHour + local.wMinute / 60.f : (float)previewHour);
+ 
+ 	do
+ 	{
+@@ -225,7 +226,7 @@
+ 		if (src)
+ 		{
+ 			float s = max(W / ss.width, H / ss.height);
+-			cover = D2D1::Matrix3x2F::Scale(s, s) * D2D1::Matrix3x2F::Translation((W - ss.width * s) / 2, (H - ss.height * s) / 2);
++			cover = D2D1::Matrix3x2F::Scale(s, s) * D2D1::Matrix3x2F::Translation((W - ss.width * s) * scene.x, (H - ss.height * s) * scene.y);
+ 		}
+ 
+ 		// o papel de parede desfocado (28 px): vidro da pílula; com 42% de branco por cima: tinta do relógio.
+@@ -275,7 +276,7 @@
+ 			dc->BeginDraw();
+ 			dc->DrawBitmap(blurBmp);
+ 			ID2D1SolidColorBrush* veil = nullptr;
+-			dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.55f), &veil);  // tinta: cor do papel, bem clara
++			dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.32f), &veil);  // tinta: cor do papel, bem clara
+ 			if (veil) { dc->FillRectangle(D2D1::RectF(0, 0, (float)qw, (float)qh), veil); veil->Release(); }
+ 			if (FAILED(dc->EndDraw()))
+ 				SafeRelease(&vibBmp);
+@@ -296,9 +297,8 @@
+ 			dc->DrawBitmap(src, D2D1::RectF(0, 0, ss.width, ss.height), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+ 			dc->SetTransform(D2D1::Matrix3x2F::Identity());
+ 		}
+-		// a janela de login do macOS 27 escurece o papel: medido no mesmo papel (Golden Gate claro), em 8 pontos, o
+-		// do Mac sai ~16% mais escuro que o nosso com 4% -> 19%
+-		dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.19f), &br);
++		// A light scrim keeps the original wallpaper detail visible.
++		dc->CreateSolidColorBrush(D2D1::ColorF(scene.red, scene.green, scene.blue, scene.opacity), &br);
+ 		if (br)
+ 		{
+ 			if (!g_macFundoCamada)
+@@ -360,37 +360,43 @@
+ 			{
+ 			wchar_t dateText[128] = L"", timeText[32] = L"";
+ 			MacDateTime(dateText, ARRAYSIZE(dateText), timeText, ARRAYSIZE(timeText));
++			if (previewHour >= 0) swprintf_s(timeText, L"%02d:00", previewHour);
+ 			if (vibBmp && SUCCEEDED(dc->CreateBitmapBrush(vibBmp, &vib)))
+ 				vib->SetTransform(D2D1::Matrix3x2F::Scale((float)q, (float)q));  // a tinta é 1/4 do tamanho
+-			// medidas do macOS 27 (Login-Window do 512 Pixels, 2x): data em 27 pt com a base a 104 pt do topo, relógio
+-			// em 128 pt (algarismos de 90 pt) com a base a 211 pt. Tamanho fixo em pontos, como no Mac: não cresce nem
+-			// encolhe com a altura da tela. A data é branca um pouco translúcida, sem sombra.
+-			if (auto* l = MacLayout(dw, dateText, L"SF Pro Display", 27 * sc, DWRITE_FONT_WEIGHT_SEMI_BOLD, (float)W))
+-			{
+-				br->SetColor(D2D1::ColorF(1, 1, 1, 0.80f));
+-				MacDrawAt(dc, l, W / 2.f, 104 * sc, br);
++			if (auto* l = MacLayout(dw, dateText, L"Segoe UI", 24 * sc, DWRITE_FONT_WEIGHT_SEMI_BOLD, (float)W))
++			{
++				br->SetColor(D2D1::ColorF(0, 0, 0, .35f));
++				MacDrawAt(dc, l, W / 2.f, 93 * sc, br);
++				br->SetColor(D2D1::ColorF(1, 1, 1, .94f));
++				MacDrawAt(dc, l, W / 2.f, 92 * sc, br);
+ 				l->Release();
+ 			}
+-			if (auto* l = MacLayout(dw, timeText, L"SF Pro Display", 128 * sc, DWRITE_FONT_WEIGHT_SEMI_BOLD, (float)W))
+-			{
+-				MacGlassText(dc, l, W / 2.f, 211 * sc, vib, sc);
++			if (auto* l = MacLayout(dw, timeText, L"Segoe UI", 132 * sc, (style & 6) == 2 ? DWRITE_FONT_WEIGHT_LIGHT : DWRITE_FONT_WEIGHT_SEMI_BOLD, (float)W))
++			{
++				if ((style & 6) == 4)
++				{
++					br->SetColor(D2D1::ColorF(0, 0, 0, .42f));
++					MacDrawAt(dc, l, W / 2.f, 213 * sc, br);
++					br->SetColor(D2D1::ColorF(1, 1, 1, .98f));
++					MacDrawAt(dc, l, W / 2.f, 211 * sc, br);
++				}
++				else MacGlassText(dc, l, W / 2.f, 211 * sc, vib, sc);
+ 				l->Release();
+ 			}
+-			(void)sy;
+ 
+ 			// canto de cima: fonte de entrada e o ícone do teclado, na mesma linha dos botões de acessibilidade/energia
+ 			// do layout (que ficam à direita: 30 de altura, 3 do topo, ~104 de largura; medidas em DIP, seguem o DPI)
+ 			br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f));
+-			UINT dpi = GetDpiForSystem();
+-			float d = (dpi ? dpi : 96) / 96.f;
++			float d = hostDpi / 96.f;
+ 			float cy = 18 * d, gx = W - 122 * d;
+-			MacSimb teclado = MacSimbolo(dw, L"\xDBC0\xDDF3");
+-			if (auto* l = MacLayout(dw, teclado.texto, teclado.familia, 13 * d, DWRITE_FONT_WEIGHT_NORMAL, 60 * d))  // keyboard (SF Symbols)
+-			{
+-				MacDrawInkCentered(dc, l, gx, cy, br);
+-				l->Release();
+-			}
+-			if (auto* l = MacLayout(dw, MacInputName(), L"SF Pro Text", 12 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200 * d))
++			// A vector keyboard stays visible without private-use fonts on the secure desktop.
++			dc->DrawRoundedRectangle(D2D1::RoundedRect(
++				D2D1::RectF(gx-8*d, cy-5*d, gx+8*d, cy+5*d), 2*d, 2*d), br, 1.15f*d);
++			for (int row = 0; row < 2; ++row)
++				for (int key = -2; key <= 2; ++key)
++					dc->FillEllipse(D2D1::Ellipse({gx+key*2.7f*d, cy+(row*2.4f-2.2f)*d}, .72f*d, .72f*d), br);
++			dc->DrawLine({gx-4*d,cy+2.6f*d}, {gx+4*d,cy+2.6f*d}, br, 1.1f*d);
++			if (auto* l = MacLayout(dw, MacInputName(), L"Segoe UI", 13 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200 * d))
+ 			{
+ 				DWRITE_TEXT_METRICS tm{};
+ 				l->GetMetrics(&tm);
+diff --git a/shell/auth/authux/consolelogon/lib/macsimbolo.h b/shell/auth/authux/consolelogon/lib/macsimbolo.h
+--- a/shell/auth/authux/consolelogon/lib/macsimbolo.h
++++ b/shell/auth/authux/consolelogon/lib/macsimbolo.h
+@@ -5,41 +5,29 @@
+ // senão, o ícone parecido da Segoe Fluent Icons, que vem no Windows 11.
+ #include <windows.h>
+ #include <dwrite.h>
++#include <initializer_list>
+ 
+ struct MacSimb { const wchar_t* texto; const wchar_t* familia; };
+ 
+-// a família SF com o símbolo (código do plano 16 em UTF-16), ou nullptr
+-inline const wchar_t* MacFamiliaSF(IDWriteFactory* dw, const wchar_t* sf)
++// Resolve against the system font collection used by the secure desktop.
++inline bool MacHasGlyph(IDWriteFactory* dw, const wchar_t* name, UINT32 code)
+ {
+-	if (!dw || !sf || !sf[0] || !sf[1])
+-		return nullptr;
+-	UINT32 cp = 0x10000 + (((UINT32)sf[0] - 0xD800) << 10) + ((UINT32)sf[1] - 0xDC00);
+-	IDWriteFontCollection* col = nullptr;
+-	if (FAILED(dw->GetSystemFontCollection(&col, FALSE)) || !col)
+-		return nullptr;
+-	const wchar_t* achou = nullptr;
+-	for (const wchar_t* fam : { L"SF Pro Text", L"SF Pro" })
+-	{
+-		UINT32 i = 0;
+-		BOOL existe = FALSE;
+-		if (FAILED(col->FindFamilyName(fam, &i, &existe)) || !existe)
+-			continue;
+-		IDWriteFontFamily* ff = nullptr;
+-		IDWriteFont* f = nullptr;
+-		BOOL tem = FALSE;
+-		if (SUCCEEDED(col->GetFontFamily(i, &ff)) && ff &&
+-			SUCCEEDED(ff->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &f)) && f)
+-			f->HasCharacter(cp, &tem);
+-		if (f) f->Release();
+-		if (ff) ff->Release();
+-		if (tem)
+-		{
+-			achou = fam;
+-			break;
+-		}
+-	}
+-	col->Release();
+-	return achou;
++	if (!dw) return false;
++	IDWriteFontCollection* fonts = nullptr;
++	if (FAILED(dw->GetSystemFontCollection(&fonts, FALSE))) return false;
++	UINT32 index = 0;
++	BOOL found = FALSE, supported = FALSE;
++	IDWriteFontFamily* family = nullptr;
++	IDWriteFont* font = nullptr;
++	if (SUCCEEDED(fonts->FindFamilyName(name, &index, &found)) && found &&
++		SUCCEEDED(fonts->GetFontFamily(index, &family)) &&
++		SUCCEEDED(family->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_REGULAR,
++			DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &font)))
++		font->HasCharacter(code, &supported);
++	if (font) font->Release();
++	if (family) family->Release();
++	fonts->Release();
++	return supported != FALSE;
+ }
+ 
+ inline MacSimb MacSimbolo(IDWriteFactory* dw, const wchar_t* sf)
+@@ -57,22 +45,20 @@
+ 		{ L"\xDBC1\xDFD6", L"\xE8D7" },  // key.fill -> Permissions
+ 		{ L"\xDBC1\xDC8A", L"\xE711" },  // xmark.octagon.fill -> Cancel
+ 	};
+-	// a resposta não muda enquanto o LogonUI está aberto: guarda por símbolo
++	// Use a verified system glyph even if an incomplete SF font is installed.
+ 	static const wchar_t* cache[ARRAYSIZE(mapa)] = {};
+-	static bool feito[ARRAYSIZE(mapa)] = {};
+ 	for (size_t i = 0; i < ARRAYSIZE(mapa); ++i)
+ 	{
+-		if (wcscmp(sf, mapa[i].sf) != 0)
+-			continue;
+-		if (!feito[i])
++		if (wcscmp(sf, mapa[i].sf) != 0) continue;
++		if (!cache[i])
+ 		{
+-			cache[i] = MacFamiliaSF(dw, sf);
+-			feito[i] = true;
++			for (auto family : { L"Segoe Fluent Icons", L"Segoe MDL2 Assets" })
++				if (MacHasGlyph(dw, family, mapa[i].fluent[0])) { cache[i] = family; break; }
+ 		}
+-		if (cache[i])
+-			return { sf, cache[i] };
+-		return { mapa[i].fluent, L"Segoe Fluent Icons" };
++		if (cache[i]) return { mapa[i].fluent, cache[i] };
++		static const wchar_t* fallback[] = { L"\u2192", L"U", L"U", L"ABC", L"!", L"L", L"U", L"\u2192", L"*", L"\u00d7" };
++		static_assert(ARRAYSIZE(fallback) == ARRAYSIZE(mapa));
++		return { fallback[i], L"Segoe UI" };
+ 	}
+-	const wchar_t* fam = MacFamiliaSF(dw, sf);  // símbolo fora do mapa
+-	return { sf, fam ? fam : L"SF Pro Text" };
++	return { L"?", L"Segoe UI" };
+ }
+diff --git a/shell/auth/authux/consolelogon/lib/usertileelement.cpp b/shell/auth/authux/consolelogon/lib/usertileelement.cpp
+--- a/shell/auth/authux/consolelogon/lib/usertileelement.cpp
++++ b/shell/auth/authux/consolelogon/lib/usertileelement.cpp
+@@ -672,19 +672,18 @@
+ 
+ 	RETURN_IF_FAILED(restrictedEdit->SetAccessible(true));
+ 	RETURN_IF_FAILED(restrictedEdit->SetAccRole(42));
+-	RETURN_IF_FAILED(restrictedEdit->SetAccName(content.GetRawBuffer(nullptr)));
+-
+-	if (bIsPasswordField)
+-		RETURN_IF_FAILED(restrictedEdit->SetAccValue(content.GetRawBuffer(nullptr)));
+-
++	// Never publish a protected field value as accessibility metadata.
++	RETURN_IF_FAILED(restrictedEdit->SetAccName(label.GetRawBuffer(nullptr)));
+ 	StringStringAllocCopy(label.GetRawBuffer(nullptr), &restrictedEdit->m_hintText);
+-
+-	LOG_HR_MSG(E_FAIL,"Creating Edit field %s\n",label.GetRawBuffer(0));
+ 
+ 	const wchar_t* textClass = L"ClearTextEdit";
+ 	if (bIsPasswordField)
+ 		textClass = L"PasswordEdit";
+ 
++	// Respect the active provider. Alphanumeric PINs and passwords must remain usable.
++	BOOLEAN numbersOnly = FALSE;
++	restrictedEdit->m_numbersOnly = bIsPasswordField &&
++		SUCCEEDED(editFieldData->get_IsNumbersOnly(&numbersOnly)) && numbersOnly;
+ 	restrictedEdit->m_maxTextLength = 127;
+ 
+ 	RETURN_IF_FAILED(restrictedEdit->SetClass(textClass));
+diff --git a/shell/auth/authux/consolelogon/lib/restrictededit.cpp b/shell/auth/authux/consolelogon/lib/restrictededit.cpp
+--- a/shell/auth/authux/consolelogon/lib/restrictededit.cpp
++++ b/shell/auth/authux/consolelogon/lib/restrictededit.cpp
+@@ -1,5 +1,6 @@
+ ﻿#include "pch.h"
+ #include "restrictededit.h"
++#include "macsignin.h"
+ #include <windowsx.h>
+ 
+ #include "usertileelement.h"
+@@ -205,8 +206,8 @@
+ 		if (first && MacRevealed() && uMsg == WM_KEYDOWN && (wParam == VK_RETURN || wParam == VK_ESCAPE))
+ 			return 0;
+ 	}
+-	if (uMsg == WM_CHAR)
+-		MacLogChar(hWnd, (wchar_t)wParam);
++	if (SignIn::RejectInput(edit->m_numbersOnly, uMsg, wParam))
++		return 0;
+ 	// estilo Mac: o campo do Windows é invisível, mas a seleção dele aparecia como um quadrado azul (clicar,
+ 	// arrastar, Ctrl+A, Shift+setas). Nada seleciona: o cursor fica sempre no fim.
+ 	if (uMsg == EM_SETSEL)
+@@ -235,7 +236,7 @@
+ 	}
+ 	if (uMsg == WM_SETFOCUS)
+ 	{
+-		MacSetFieldHint(edit->m_hintText);  // a pílula diz "Digite o PIN" ou "Digite a Senha" conforme o campo
++		MacSetFieldHint(edit->m_hintText, edit->m_numbersOnly);
+ 
+ 		// estilo Mac pedido: sem o cursor de texto piscando no campo
+ 		LRESULT r = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+@@ -262,7 +263,7 @@
+ 	{
+ 	case WM_DESTROY:
+ 		MacUnregisterEdit(hWnd);
+-		RemoveWindowSubclass(hWnd, (SUBCLASSPROC)CDUIRestrictedEdit::_sSubclassProc, dwRefData);
++		RemoveWindowSubclass(hWnd, (SUBCLASSPROC)CDUIRestrictedEdit::_sSubclassProc, uIdSubclass);
+ 		edit->m_hwnd = 0;
+ 		return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+ 	case WM_SETTEXT:
+@@ -343,8 +344,8 @@
+ 		|| inputEvent->nCode == DirectUI::GMOUSE_MOVE && keyboardEvent->ch == VK_DELETE// VK_DELETE
+ 		|| inputEvent->nCode == DirectUI::GMOUSE_UP && keyboardEvent->ch != VK_TAB )
+ 		{
+-			WCHAR inputText[256];
+-			inputText[0] = '\0';
++			WCHAR inputText[256] = {};
++			auto clearText = wil::scope_exit([&] { SecureZeroMemory(inputText, sizeof(inputText)); });
+ 
+ 			DirectUI::Value* classVal;
+ 			auto editclass = GetClass(&classVal);
+@@ -374,11 +375,10 @@
+ 
+ 					LOG_IF_FAILED(editField->put_Content(content));
+ 
+-					LOG_HR_MSG(E_FAIL, "Put content %s",inputText);
+ 				}
+ 				else
+ 				{
+-					LOG_HR(E_FAIL, "Failed to get editField");
++					LOG_HR_MSG(E_FAIL, "Failed to get editField");
+ 				}
+ 			}
+ 		}
+diff --git a/shell/auth/authux/consolelogon/lib/restrictededit.h b/shell/auth/authux/consolelogon/lib/restrictededit.h
+--- a/shell/auth/authux/consolelogon/lib/restrictededit.h
++++ b/shell/auth/authux/consolelogon/lib/restrictededit.h
+@@ -53,6 +53,7 @@
+ 	DWORD m_maxTextLength;
+ 	LCPD::CredProvScenario m_scenario;
+ 	bool m_bIsCapslockPressed;
++	bool m_numbersOnly = false;
+ 
+ 	Microsoft::WRL::ComPtr<LCPD::ICredentialField> m_fieldData;
+ 	int m_index;
+diff --git a/shell/auth/authux/consolelogon/lib/logonframe.cpp b/shell/auth/authux/consolelogon/lib/logonframe.cpp
+--- a/shell/auth/authux/consolelogon/lib/logonframe.cpp
++++ b/shell/auth/authux/consolelogon/lib/logonframe.cpp
+@@ -1589,12 +1589,6 @@
+ 
+ int MacFailCount() { return g_macFails; }
+ 
+-void MacLogChar(HWND hwnd, wchar_t c)
+-{
+-	UNREFERENCED_PARAMETER(hwnd);
+-	UNREFERENCED_PARAMETER(c);  // sem log por tecla
+-}
+-
+ static void MacHideLinks()
+ {
+ 	if (g_macFails >= 3)
+@@ -1718,41 +1712,7 @@
+ 	return true;
+ }
+ 
+-// papel dinâmico: C:\Windows\Web\Screen\macOS\tahoe-claro|escuro.mp4 (e .jpg com o 1º quadro, usado no vidro)
+-static HBITMAP MacLoadJpg(const wchar_t* path)
+-{
+-	HBITMAP out = nullptr;
+-	IWICImagingFactory* wic = nullptr;
+-	IWICBitmapDecoder* dec = nullptr;
+-	IWICBitmapFrameDecode* fr = nullptr;
+-	IWICFormatConverter* conv = nullptr;
+-	if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))
+-		&& SUCCEEDED(wic->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec))
+-		&& SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(wic->CreateFormatConverter(&conv))
+-		&& SUCCEEDED(conv->Initialize(fr, GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
+-	{
+-		UINT w = 0, h = 0;
+-		conv->GetSize(&w, &h);
+-		BITMAPINFO bi = {};
+-		bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+-		bi.bmiHeader.biWidth = w;
+-		bi.bmiHeader.biHeight = -(LONG)h;
+-		bi.bmiHeader.biPlanes = 1;
+-		bi.bmiHeader.biBitCount = 32;
+-		void* bits = nullptr;
+-		out = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+-		if (out && FAILED(conv->CopyPixels(nullptr, w * 4, w * h * 4, (BYTE*)bits)))
+-		{
+-			DeleteObject(out);
+-			out = nullptr;
+-		}
+-	}
+-	SafeRelease(&conv);
+-	SafeRelease(&fr);
+-	SafeRelease(&dec);
+-	SafeRelease(&wic);
+-	return out;
+-}
++#include "macwallpaper.h"
+ 
+ static void MacDrawTopIcons(HBITMAP top)
+ {
+@@ -1775,15 +1735,16 @@
+ 		POINT p0 = { 0, 0 }, p;
+ 		frame->MapElementPoint(el, &p0, &p);
+ 		int ew = el->GetWidth(), eh = el->GetHeight();
+-		HBITMAP g = (HBITMAP)LoadImageW(HINST_THISCOMPONENT, MAKEINTRESOURCEW(ic.res), IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
+-		DIBSECTION gs = {};
+-		if (!g || GetObjectW(g, sizeof(gs), &gs) != sizeof(gs) || !gs.dsBm.bmBits)
+-		{
+-			if (g) DeleteObject(g);
+-			continue;
+-		}
+-		int gw = gs.dsBm.bmWidth, gh = abs(gs.dsBmih.biHeight);
+-		bool bottomUp = gs.dsBmih.biHeight > 0;
++		// Read the original 32-bit bitmap. GDI conversions can discard its alpha channel.
++		HRSRC res = FindResourceW(HINST_THISCOMPONENT, MAKEINTRESOURCEW(ic.res), MAKEINTRESOURCEW(2));
++		if (!res || SizeofResource(HINST_THISCOMPONENT, res) < sizeof(BITMAPINFOHEADER)) continue;
++		auto info = static_cast<const BITMAPINFOHEADER*>(LockResource(LoadResource(HINST_THISCOMPONENT, res)));
++		if (!info || info->biSize != sizeof(BITMAPINFOHEADER) || info->biCompression != BI_RGB ||
++			info->biBitCount != 32 || info->biWidth != 16 || abs(info->biHeight) != 16 ||
++			SizeofResource(HINST_THISCOMPONENT, res) < sizeof(BITMAPINFOHEADER) + 16 * 16 * 4) continue;
++		const BYTE* pixels = reinterpret_cast<const BYTE*>(info + 1);
++		int gw = max(1, MulDiv(16, GetDpiForWindow(frame->GetHWND()), 96)), gh = gw;
++		bool bottomUp = info->biHeight > 0;
+ 		// como no authui*.xml: 8rp de folga embaixo (de 30rp) põem o glifo na linha do "Brasileiro ⌨" (o Windows não
+ 		// deixa mudar o lugar da caixa do botão: margem, altura e folga da linha não mexem nela)
+ 		int ox = p.x + (ew - gw) / 2, oy = p.y + (eh - eh * 8 / 30 - gh) / 2;
+@@ -1793,14 +1754,14 @@
+ 				int tx = ox + x, ty = oy + y;
+ 				if (tx < 0 || ty < 0 || tx >= W || ty >= H)
+ 					continue;
+-				const BYTE* s = (const BYTE*)gs.dsBm.bmBits + (bottomUp ? (gh - 1 - y) : y) * gs.dsBm.bmWidthBytes + x * 4;
++				int sy = y * 16 / gh;
++				const BYTE* s = pixels + ((bottomUp ? 15 - sy : sy) * 16 + x * 16 / gw) * 4;
+ 				BYTE* d = dst + ty * ds.dsBm.bmWidthBytes + tx * 4;
+ 				int a = s[3];
+ 				for (int c = 0; c < 3; ++c)  // glifo branco (alfa direto) sobre a camada pré-multiplicada
+ 					d[c] = (BYTE)(s[c] * a / 255 + d[c] * (255 - a) / 255);
+ 				d[3] = (BYTE)(a + d[3] * (255 - a) / 255);
+ 			}
+-		DeleteObject(g);
+ 	}
+ }
+ 
+@@ -1915,6 +1876,7 @@
+ 
+ 	RECT rc = {};
+ 	GetClientRect(GetHWND(), &rc);
++	const UINT hostDpi = GetDpiForWindow(GetHWND());
+ 	int W = rc.right, H = rc.bottom;
+ 	if (W <= 0 || H <= 0)
+ 	{
+@@ -1936,7 +1898,7 @@
+ 	{
+ 		SYSTEMTIME st;
+ 		GetLocalTime(&st);
+-		int n = swprintf_s(chave, L"%p %d %llx %dx%d %02d%02d %p %d", g_macWallpaper, g_macThemeLoaded, g_macPapelCarimbo, W, H,
++		int n = swprintf_s(chave, L"%p %d %llx %dx%d %u %02d%02d %p %d", g_macWallpaper, g_macThemeLoaded, g_macPapelCarimbo, W, H, hostDpi,
+ 			st.wHour, st.wMinute, GetKeyboardLayout(0), pillCount);
+ 		for (int i = 0; i < pillCount && n > 0 && n < 540; ++i)
+ 			n += swprintf_s(chave + n, ARRAYSIZE(chave) - n, L" %ld,%ld,%ld,%ld", pills[i].left, pills[i].top, pills[i].right, pills[i].bottom);
+@@ -1949,7 +1911,7 @@
+ 		MacLog(L"fundo Mac %dx%d -> reaproveitado em %llu ms", W, H, GetTickCount64() - t0);
+ 	else
+ 	{
+-		bitmap = MacComposeBackground(g_macWallpaper, W, H, pills, pillCount, 2, [](const wchar_t* m) { MacLog(L"%s", m); });
++		bitmap = MacComposeBackground(g_macWallpaper, W, H, pills, pillCount, 2, [](const wchar_t* m) { MacLog(L"%s", m); }, hostDpi);
+ 		MacLog(L"fundo Mac %dx%d -> %s em %llu ms", W, H, bitmap ? L"ok" : L"falhou (usa o papel puro)", GetTickCount64() - t0);
+ 		if (s_fundo)
+ 			DeleteObject(s_fundo);
+@@ -1969,7 +1931,7 @@
+ 	if (g_macCompOk && dynamic)
+ 	{
+ 		g_macFundoCamada = true;
+-		HBITMAP top = MacComposeBackground(g_macWallpaper, W, H, nullptr, 0, 2, nullptr);
++		HBITMAP top = MacComposeBackground(g_macWallpaper, W, H, nullptr, 0, 2, nullptr, hostDpi);
+ 		g_macFundoCamada = false;
+ 		if (top)
+ 		{
+diff --git a/shell/auth/authux/consolelogon/lib/logonframe.h b/shell/auth/authux/consolelogon/lib/logonframe.h
+--- a/shell/auth/authux/consolelogon/lib/logonframe.h
++++ b/shell/auth/authux/consolelogon/lib/logonframe.h
+@@ -16,11 +16,10 @@
+ bool MacOnCredentialError(LONG status, LONG subStatus);
+ bool MacOnSerializationError(const wchar_t* message);
+ int MacFailCount();
+-void MacLogChar(HWND hwnd, wchar_t c);
+ void MacOverlayDraw();
+ void MacSetUserName(const wchar_t* name);
+ void MacSetAvatar(const BYTE* pbgra, int size);
+-void MacSetFieldHint(const wchar_t* fieldLabel);  // rótulo do campo com foco ("PIN", "Senha"...)
++void MacSetFieldHint(const wchar_t* fieldLabel, bool numeric);  // rótulo do campo com foco ("PIN", "Senha"...)
+ void MacShowHiddenLinks();  // usertileelement.cpp
+ void MacUnreveal();
+ void MacSetListaAberta(bool aberta);  // lista de usuários na tela (Trocar Usuário) até escolher um
+diff --git a/resources/authui.xml b/resources/authui.xml
+--- a/resources/authui.xml
++++ b/resources/authui.xml
+@@ -217,10 +217,10 @@
+ 					<button background="resbmp(12262,7,-1,0,0,1,1)"/>
+ 				</if>
+ 			</if>
+-			<if id="atom(ShutdownFrame)">
++			<if id="atom(ShutDownFrame)">
+ 				<element margin="rect(0rp, 0rp, 0rp, 0rp)"/>
+ 			</if>
+-			<if id="atom(Shutdown)">
++			<if id="atom(ShutDown)">
+ 				<button width="30rp" height="30rp" padding="rect(0rp,0rp,0rp,8rp)" margin="rect(2rp,0rp,2rp,0rp)" content="resbmp(12215,2,-1,0,0,0,1)" contentalign="middlecenter" borderthickness="rect(0,0,0,0)" background="argb(0,0,0,0)"/>
+ 				<if keyfocused="true">
+ 					<button background="resbmp(13004,7,-1,0,0,1,1)"/>
+@@ -232,7 +232,7 @@
+ 					<button background="resbmp(13003,7,-1,0,0,1,1)"/>
+ 				</if>
+ 			</if>
+-			<if id="atom(ShutdownOptions)">
++			<if id="atom(ShutDownOptions)">
+ 				<button width="54rp" height="30rp" padding="rect(0,0,0,0)" margin="rect(2rp,0rp,2rp,0rp)" borderthickness="rect(0,0,0,0)" background="argb(0,0,0,0)"/>
+ 			</if>
+ 			<if id="atom(CancelPLAP)">
+diff --git a/resources/authui2.xml b/resources/authui2.xml
+--- a/resources/authui2.xml
++++ b/resources/authui2.xml
+@@ -217,10 +217,10 @@
+ 					<button background="resbmp(12262,7,-1,0,0,1,1)"/>
+ 				</if>
+ 			</if>
+-			<if id="atom(ShutdownFrame)">
++			<if id="atom(ShutDownFrame)">
+ 				<element margin="rect(0rp, 0rp, 0rp, 0rp)"/>
+ 			</if>
+-			<if id="atom(Shutdown)">
++			<if id="atom(ShutDown)">
+ 				<button width="30rp" height="30rp" padding="rect(0rp,0rp,0rp,8rp)" margin="rect(2rp,0rp,2rp,0rp)" content="resbmp(12215,2,-1,0,0,0,1)" contentalign="middlecenter" borderthickness="rect(0,0,0,0)" background="argb(0,0,0,0)"/>
+ 				<if keyfocused="true">
+ 					<button background="resbmp(13004,7,-1,0,0,1,1)"/>
+@@ -232,7 +232,7 @@
+ 					<button background="resbmp(13003,7,-1,0,0,1,1)"/>
+ 				</if>
+ 			</if>
+-			<if id="atom(ShutdownOptions)">
++			<if id="atom(ShutDownOptions)">
+ 				<button width="54rp" height="30rp" padding="rect(0,0,0,0)" margin="rect(2rp,0rp,2rp,0rp)" borderthickness="rect(0,0,0,0)" background="argb(0,0,0,0)"/>
+ 			</if>
+ 			<if id="atom(CancelPLAP)">
+diff --git a/resources/authui3.xml b/resources/authui3.xml
+--- a/resources/authui3.xml
++++ b/resources/authui3.xml
+@@ -217,10 +217,10 @@
+ 					<button background="resbmp(12262,7,-1,0,0,1,1)"/>
+ 				</if>
+ 			</if>
+-			<if id="atom(ShutdownFrame)">
++			<if id="atom(ShutDownFrame)">
+ 				<element margin="rect(0rp, 0rp, 0rp, 0rp)"/>
+ 			</if>
+-			<if id="atom(Shutdown)">
++			<if id="atom(ShutDown)">
+ 				<button width="30rp" height="30rp" padding="rect(0rp,0rp,0rp,8rp)" margin="rect(2rp,0rp,2rp,0rp)" content="resbmp(12215,2,-1,0,0,0,1)" contentalign="middlecenter" borderthickness="rect(0,0,0,0)" background="argb(0,0,0,0)"/>
+ 				<if keyfocused="true">
+ 					<button background="resbmp(13004,7,-1,0,0,1,1)"/>
+@@ -232,7 +232,7 @@
+ 					<button background="resbmp(13003,7,-1,0,0,1,1)"/>
+ 				</if>
+ 			</if>
+-			<if id="atom(ShutdownOptions)">
++			<if id="atom(ShutDownOptions)">
+ 				<button width="54rp" height="30rp" padding="rect(0,0,0,0)" margin="rect(2rp,0rp,2rp,0rp)" borderthickness="rect(0,0,0,0)" background="argb(0,0,0,0)"/>
+ 			</if>
+ 			<if id="atom(CancelPLAP)">
+diff --git a/shell/auth/authux/consolelogon/lib/macappearance.h b/shell/auth/authux/consolelogon/lib/macappearance.h
+new file mode 100644
+--- /dev/null
++++ b/shell/auth/authux/consolelogon/lib/macappearance.h
+@@ -0,0 +1,27 @@
++#pragma once
++#include <windows.h>
++#include <cmath>
++
++namespace Appearance {
++    constexpr wchar_t File[] = L"C:\\Windows\\Web\\Screen\\macOS\\WacOS-appearance.ini";
++    constexpr wchar_t Photo[] = L"C:\\Windows\\Web\\Screen\\macOS\\personalizado.jpg";
++    // Bit 0 enables the daily cycle, bits 1-2 choose the clock and bit 3 reduces motion.
++    inline UINT Read() {
++        UINT v = GetPrivateProfileIntW(L"Appearance", L"Style", 1, File);
++        return v < 16 && (v & 6) != 6 ? v : 1;
++    }
++    inline UINT Style() {
++        static const UINT style = Read();
++        return style;
++    }
++    struct Scene { float x, y, red, green, blue, opacity; };
++    inline Scene At(UINT style, float hour) {
++        if (!(style & 1)) return {.5f, .5f, 0, 0, 0, .09f};
++        const float phase = (hour - 13.f) * .261799388f;
++        const float day = .5f + .5f * cosf(phase);
++        const float twilight = 4.f * day * (1.f - day);
++        return {.5f + .08f * sinf(phase), .46f + .08f * day,
++            .43f * twilight, .045f + .11f * twilight, .16f + .04f * twilight,
++            .19f - .14f * day + .05f * twilight};
++    }
++}

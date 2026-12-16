@@ -1,0 +1,18 @@
+[package]
+name = "wacos-quickshare"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "WacOSQuickShare"
+path = "src/main.rs"
+
+[dependencies]
+rqs_lib = { git = "https://github.com/asulwer/rquickshare", rev = "77932801356b696e54e053c78a78fe0d68b54ca7", default-features = false }
+tokio = { version = "1", features = ["macros","rt-multi-thread","sync","io-std","io-util","time"] }
+serde_json = "1"
+

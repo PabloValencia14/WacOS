@@ -4,7 +4,7 @@
 //! para reordenar e o "puf", soltar arquivos, ocultação (comum e inteligente).
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -68,10 +68,12 @@ struct It {
     ghost: i32,
     /// índice em FOLDERS (Folder)
     folder: i32,
+    /// índice em DIVISORIAS (Sep de usuário); -1 nas demais
+    sep: i32,
 }
 impl It {
     fn new(kind: Kind, app: i32) -> It {
-        It { kind, app, cx: 0.0, size: 0.0, win: HWND::default(), leaving: false, ghost: -1, folder: -1 }
+        It { kind, app, cx: 0.0, size: 0.0, win: HWND::default(), leaving: false, ghost: -1, folder: -1, sep: -1 }
     }
 }
 
@@ -122,6 +124,51 @@ fn save_folders() {
         let _ = std::fs::remove_file(&tmp);
     }
 }
+// ---- divisórias extras (pedido do usuário): uma por linha em %APPDATA%\Shell\dock-divisorias.txt. Cada linha é o id
+// do app fixo que a divisória segue ("*" = antes do primeiro app fixo). Botão direito num espaço vazio do Dock >
+// "Adicionar divisória" a põe onde está o ponteiro; sem app fixo, ela vai depois dos apps abertos. Se o app fixo é
+// desafixado, a divisória some do Dock mas continua na linha, e volta quando o app é fixado de novo.
+static DIVISORIAS: Global<Vec<String>> = Global::new(Vec::new());
+fn divisorias() -> &'static mut Vec<String> {
+    DIVISORIAS.get()
+}
+fn divisorias_file() -> String {
+    let d = format!("{}\\Shell", menubar::known_folder(&FOLDERID_RoamingAppData));
+    let _ = std::fs::create_dir_all(&d);
+    format!("{d}\\dock-divisorias.txt")
+}
+fn load_divisorias() {
+    let v = divisorias();
+    v.clear();
+    let Ok(t) = std::fs::read_to_string(divisorias_file()) else { return };
+    for line in t.trim_start_matches('\u{feff}').lines() {
+        let s = line.trim();
+        if !s.is_empty() {
+            v.push(s.to_string());
+        }
+    }
+}
+fn save_divisorias() {
+    if shell::foto() {
+        return;
+    }
+    let s: String = divisorias().iter().map(|p| format!("{p}\n")).collect();
+    let arq = divisorias_file();
+    let tmp = format!("{arq}.tmp");
+    if std::fs::write(&tmp, format!("\u{feff}{s}")).is_ok() && std::fs::rename(&tmp, &arq).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+/// as divisórias que seguem o app `ancora` (ou o início do Dock, com "*")
+fn push_divisorias(items: &mut Vec<It>, ancora: &str) {
+    for (k, a) in divisorias().iter().enumerate() {
+        if a == ancora {
+            let mut s = It::new(Kind::Sep, -1);
+            s.sep = k as i32;
+            items.push(s);
+        }
+    }
+}
 /// Fixa pastas no lado direito do Dock (issue #469: arrastar uma pasta para o Dock, ou "Adicionar ao Dock" no Finder
 /// e na mesa). As que já estão ficam onde estão. Devolve quantas entraram.
 pub fn fixar_pastas(paths: &[String]) -> usize {
@@ -143,12 +190,19 @@ fn atualiza_previa(hv: i32) {
         crate::previa::solta();
         return;
     }
-    let it = st.items[hv as usize];
+    let Some(&it) = st.items.get(hv as usize) else {
+        crate::previa::solta();
+        return;
+    };
     if it.kind != Kind::App {
         crate::previa::solta();
         return;
     }
-    let wins: Vec<(HWND, String)> = apps::list().get(it.app as usize).map(|a| a.wins.iter().map(|w| (w.hwnd, w.title.clone())).collect()).unwrap_or_default();
+    let wins = apps::list()
+        .get(it.app as usize)
+        .map(|a| a.wins.iter().map(|w| (w.hwnd, w.title.as_str())))
+        .into_iter()
+        .flatten();
     // centrada no ícone como está agora (ampliado e deslocado pela ampliação), logo acima dele
     let topo = st.bg.top + pad_top() + st.tile - it.size.max(st.tile);
     crate::previa::quer(wins, to_screen(it.cx, topo - 4.0), pos(), sc());
@@ -200,6 +254,13 @@ struct Ghost {
     t0: f64,
     pos: usize,
 }
+struct WirelessBatteryAlert {
+    details: String,
+    id: String,
+    name: String,
+    icon: String,
+    level: i32,
+}
 #[derive(Clone, Copy, Default)]
 struct Poof {
     x: f32,
@@ -212,11 +273,24 @@ const SLOT_MS: f64 = 300.0;
 const POOF_MS: f64 = 420.0;
 const WM_DOCKFRAME: u32 = WM_APP + 40;
 const WM_DOCKSTACK: u32 = WM_APP + 43;
+const WM_DOCKSHOWBACK: u32 = WM_APP + 44;
 const TIMER_HIDECHECK: usize = 7101;
 /// confere se o ponteiro ainda está no Dock enquanto ele acha que está (a ampliação não fica presa)
 const TIMER_SAIDA: usize = 7103;
 /// o monte de neve voltando a crescer (neve=1)
 const TIMER_NEVE: usize = 7104;
+const TIMER_WIRELESS_BATTERY_ALERT: usize = 7105;
+const WIRELESS_BATTERY_ALERT_MS: u32 = 5000;
+const LOW_WIRELESS_BATTERY: i32 = 20;
+
+#[derive(Clone)]
+pub struct WirelessBatteryState {
+    pub details: String,
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub level: i32,
+}
 
 struct D {
     tile: f32,
@@ -265,10 +339,19 @@ struct D {
     nudge: HashMap<String, f64>,
     bounce_tail: HashMap<String, (f64, f64, f32)>,
     last_badge: HashMap<String, i32>,
+    paired_audio: Option<std::collections::HashMap<String, (String, String, u8)>>,
+    low_wireless_batteries: HashSet<String>,
+    wireless_battery_alerts: VecDeque<WirelessBatteryAlert>,
+    wireless_battery_until: u32,
     sb: ui::Surface,
     gi: ui::GpuSurface,
+    drag_wnd: HWND,
+    drag_gi: ui::GpuSurface,
+    drag_bm: Option<ID2D1Bitmap>,
     win: RECT,
     last_bg: RectF,
+    /// ícones de vidro com o vidro pela GPU: a lente de cada um (px da janela de fundo, raio) para o backdrop
+    lentes: Vec<(RectF, f32)>,
     items: Vec<It>,
     bmps: HashMap<String, Option<ID2D1Bitmap>>,
     bmp_rt: usize,
@@ -423,10 +506,18 @@ fn new_d() -> D {
         nudge: HashMap::new(),
         bounce_tail: HashMap::new(),
         last_badge: HashMap::new(),
+        paired_audio: None,
+        low_wireless_batteries: HashSet::new(),
+        wireless_battery_alerts: VecDeque::new(),
+        wireless_battery_until: 0,
         sb: ui::Surface::default(),
         gi: ui::GpuSurface::default(),
+        drag_wnd: HWND::default(),
+        drag_gi: ui::GpuSurface::default(),
+        drag_bm: None,
         win: RECT::default(),
         last_bg: rf(0.0, 0.0, 0.0, 0.0),
+        lentes: Vec::new(),
         items: Vec::new(),
         bmps: HashMap::new(),
         bmp_rt: 0,
@@ -465,6 +556,90 @@ fn new_d() -> D {
         stack_style: String::new(),
         foto: None,
         mon: 0,
+    }
+}
+
+/// Accepts one already-refreshed device snapshot. The caller may be a sensor worker.
+/// Device data is copied to the shell UI thread before changing Dock state.
+pub fn update_wireless_battery_source(source: &'static str, devices: Vec<WirelessBatteryState>) {
+    if shell::foto() {
+        return;
+    }
+    shell::na_interface(Box::new(move || {
+        let _view = UseView::new(0);
+        let st = d();
+        let prefix = format!("{source}/");
+        let present: HashSet<String> = devices.iter().map(|device| format!("{prefix}{}", device.id)).collect();
+        if source == "bluetooth" {
+            // Require two snapshots before declaring a disconnect. Skip the initial inventory.
+            let initial = st.paired_audio.is_none();
+            let audio = st.paired_audio.get_or_insert_with(Default::default);
+            let mut notices = Vec::new();
+            audio.retain(|id,(name,icon,misses)| {
+                if present.contains(id) { *misses = 0; return true; }
+                *misses += 1;
+                if *misses < 2 { return true; }
+                notices.push((name.clone(),icon.clone(),-1,String::new()));
+                false
+            });
+            for device in &devices {
+                let key = format!("{prefix}{}",device.id);
+                if !(device.icon.contains("headphone") || device.icon.contains("airpod") ||
+                     device.name.to_lowercase().contains("airpods")) { continue; }
+                if audio.insert(key,(device.name.clone(),device.icon.clone(),0)).is_none()
+                    && !initial && device.level > LOW_WIRELESS_BATTERY {
+                    notices.push((device.name.clone(),device.icon.clone(),device.level,device.details.clone()));
+                }
+            }
+            if st.wireless_battery_until == 0 && !devices.iter().any(|d| (0..=LOW_WIRELESS_BATTERY).contains(&d.level)) {
+                if let Some((name,icon,level,details))=notices.pop() {
+                    crate::ilha::peripheral_alert(&name,&icon,level,&details);
+                }
+            }
+        }
+        st.low_wireless_batteries.retain(|id| !id.starts_with(&prefix) || present.contains(id));
+        st.wireless_battery_alerts.retain(|alert| !alert.id.starts_with(&prefix) || present.contains(&alert.id));
+
+        for device in devices {
+            let id = format!("{prefix}{}", device.id);
+            if device.level < 0 || device.level > 100 {
+                st.low_wireless_batteries.remove(&id);
+                st.wireless_battery_alerts.retain(|alert| alert.id != id);
+                continue;
+            }
+            if device.level > LOW_WIRELESS_BATTERY {
+                st.low_wireless_batteries.remove(&id);
+                st.wireless_battery_alerts.retain(|alert| alert.id != id);
+                continue;
+            }
+            if st.low_wireless_batteries.insert(id.clone()) {
+                st.wireless_battery_alerts.push_back(WirelessBatteryAlert {
+                    details: device.details,
+                    id,
+                    name: device.name,
+                    icon: device.icon,
+                    level: device.level,
+                });
+            }
+        }
+
+        if st.wireless_battery_alerts.is_empty() {
+            st.wireless_battery_until = 0;
+            unsafe { let _ = KillTimer(st.icons, TIMER_WIRELESS_BATTERY_ALERT); }
+        } else if st.wireless_battery_until == 0 {
+            show_next_battery(st);
+            st.wireless_battery_until = unsafe { GetTickCount() }.wrapping_add(WIRELESS_BATTERY_ALERT_MS);
+            unsafe { let _ = SetTimer(st.icons, TIMER_WIRELESS_BATTERY_ALERT, WIRELESS_BATTERY_ALERT_MS, None); }
+        }
+        if !st.icons.0.is_null() && !st.desligado {
+            ui::frame_clock(st.icons, WM_DOCKFRAME, true);
+        }
+    }));
+}
+
+fn show_next_battery(st: &D) {
+    if let Some(item) = st.wireless_battery_alerts.front() {
+        crate::ilha::peripheral_alert(&item.name, &item.icon, item.level, &item.details);
     }
 }
 // ---- medidas (vídeo e capturas do Sequoia; Tahoe pelo guia macOS26-Theme-Reference; Leopard pelas fotos do 10.5)
@@ -508,18 +683,10 @@ fn dock_radius() -> f32 {
     }
 }
 fn art_pack() -> f32 {
-    if leo() {
-        1.25
-    } else {
-        1.0
-    }
+    0.92
 }
 fn art_win() -> f32 {
-    if leo() {
-        1.0
-    } else {
-        0.80
-    }
+    0.92
 }
 fn tile_art(a: &App) -> bool {
     a.mac || (!a.finder && tahoe() && shell::setting("dock_icones_cinza", "1") == "1")
@@ -714,6 +881,64 @@ fn to_screen(x: f32, y: f32) -> POINT {
     let p = to_win(x, y);
     POINT { x: s.left + (p.x * k).round() as i32, y: s.top + (p.y * k).round() as i32 }
 }
+/// ícone sendo arrastado: uma janela própria, em camadas, que segue o ponteiro (issue #208). Antes ele era
+/// pintado dentro da faixa do Dock e sumia assim que o ponteiro saía da faixa
+unsafe fn arrasta_paint() {
+    let st = d();
+    if st.press < 0 || (st.press as usize) >= st.items.len() || st.items[st.press as usize].kind != Kind::App {
+        return;
+    }
+    let ai = st.items[st.press as usize].app as usize;
+    let k = sc();
+    let art = st.tile * if st.custom_icon.get(&apps::list()[ai].id) == Some(&true) || apps::list()[ai].mac { art_pack() } else { art_win() };
+    let label = st.drag_out && !apps::list()[ai].finder;
+    let lh = if label { 34.0 } else { 0.0 };
+    let (ww, wh) = (((art * k).ceil() as i32).max(1), (((art + lh) * k).ceil() as i32).max(1));
+    if st.drag_wnd.0.is_null() {
+        let hi = HINSTANCE(comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|m| m.0).unwrap_or_default());
+        st.drag_wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP, w!("ShellDockArrasto"), w!(""), WS_POPUP, 0, 0, ww, wh, None, None, hi, None).unwrap_or_default();
+        if st.drag_wnd.0.is_null() {
+            return; // sem a janela, o desenho de sempre dentro da faixa continua
+        }
+        st.drag_gi.hwnd = st.drag_wnd;
+    }
+    let mut c = POINT::default();
+    let _ = GetCursorPos(&mut c);
+    let _ = SetWindowPos(st.drag_wnd, HWND_TOPMOST, c.x - ww / 2, c.y - ((lh + art / 2.0) * k) as i32, ww, wh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let Some(dc) = ui::gpu_begin(&mut st.drag_gi, ww, wh, k) else { return };
+    let rt: ID2D1RenderTarget = dc.cast().unwrap();
+    if st.drag_bm.is_none() {
+        let a = &mut apps::list()[ai];
+        apps::ensure_icon(a, (art * k) as i32);
+        st.drag_bm = ui::bitmap(&rt, a.iw, a.ih, &a.icon);
+    }
+    if let Some(b) = &st.drag_bm {
+        rt.DrawBitmap(b, Some(&rf(0.0, lh, art, lh + art)), if st.drag_out { 0.5 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+    }
+    if label {
+        if let (Some(tfl), Ok(br)) = (st.tf_label.clone(), rt.CreateSolidColorBrush(&col(1.0, 1.0, 1.0, 0.92), None)) {
+            let t = tr("Remover");
+            let tw = ui::text_width(&tfl, &t) + 22.0;
+            let cx = ww as f32 / k / 2.0;
+            let r = rf(cx - tw / 2.0, 2.0, cx + tw / 2.0, 26.0);
+            br.SetColor(&col(0.17, 0.17, 0.18, 0.92));
+            rt.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), &br);
+            br.SetColor(&col(1.0, 1.0, 1.0, 0.92));
+            rt.DrawText(&w_(&t), &tfl, &r, &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+    ui::gpu_end(&mut st.drag_gi);
+}
+/// fim do arrasto: esconde a janela do ícone e solta o bitmap (recriado no arrasto seguinte)
+fn arrasta_fim() {
+    let st = d();
+    st.drag_bm = None;
+    if !st.drag_wnd.0.is_null() {
+        unsafe {
+            let _ = ShowWindow(st.drag_wnd, SW_HIDE);
+        }
+    }
+}
 fn to_screen_rect(local: RectF) -> RECT {
     let (s, k) = (strip(), sc());
     let r = rect_to_win(local);
@@ -748,13 +973,26 @@ fn build_items() {
     let st = d();
     st.items.clear();
     let l = apps::list();
+    // as divisórias do usuário: depois do app fixo que seguem ("*": antes do primeiro app fixo)
+    let mut tem_star = false;
     for (i, a) in l.iter().enumerate() {
+        let fixo = a.pinned && !a.finder;
+        if fixo && !tem_star {
+            push_divisorias(&mut st.items, "*");
+            tem_star = true;
+        }
         if !(a.finder && !st.mostra_finder && a.wins.is_empty()) {
             st.items.push(It::new(Kind::App, i as i32));
         }
         if a.finder && !leo() && st.mostra_launchpad {
             st.items.push(It::new(Kind::Launchpad, -1));
         }
+        if fixo {
+            push_divisorias(&mut st.items, &a.id);
+        }
+    }
+    if !tem_star {
+        push_divisorias(&mut st.items, "*");
     }
     // quem entrou e quem saiu desde a última vez
     let now0 = anim::now();
@@ -881,6 +1119,14 @@ fn build_items() {
         st.items.push(It::new(Kind::Mesa, -1));
     }
     st.items.push(It::new(Kind::Trash, -1));
+    // a lista pode ter encolhido (uma janela minimizada que saiu do Dock): o ícone sob o ponteiro e o apertado não podem
+    // apontar para além do fim, senão a prévia e o arrastar liam fora da lista e o Shell caía
+    if st.hover >= st.items.len() as i32 {
+        st.hover = -1;
+    }
+    if st.press >= st.items.len() as i32 {
+        st.press = -1;
+    }
     pedir_lixeira();
     fit_tile();
 }
@@ -1309,7 +1555,7 @@ pub fn cela_em(n: u32, img: ui::Img, dark: bool) -> ui::Img {
     let mut d = (n as f32 * 0.70).round() as u32;
     d -= (n - d) % 2; // margens iguais dos dois lados
     let i = if img.w.max(img.h) == d { img } else { ui::reduz(img, d) };
-    let mut px = fundo_da_cela(n, n, dark);
+    let mut px = fundo_da_cela(n, n, dark, &i.px);
     let (ox, oy) = ((n - i.w.min(n)) / 2, (n - i.h.min(n)) / 2);
     for y in 0..i.h.min(n) {
         for x in 0..i.w.min(n) {
@@ -1322,7 +1568,8 @@ pub fn cela_em(n: u32, img: ui::Img, dark: bool) -> ui::Img {
     }
     ui::Img { w: n, h: n, px }
 }
-fn fundo_da_cela(w: u32, h: u32, dark: bool) -> Vec<u8> {
+fn fundo_da_cela(w: u32, h: u32, dark: bool, source: &[u8]) -> Vec<u8> {
+    let accent = crate::appearance::tile_accent(source);
     let mut out = vec![0u8; (w * h * 4) as usize];
     let (ww, hh) = (w as f32, h as f32);
     let r = ww * 0.225;
@@ -1337,19 +1584,22 @@ fn fundo_da_cela(w: u32, h: u32, dark: bool) -> Vec<u8> {
                 continue;
             }
             let t = py / hh;
-            let c = if dark { 0.26 - 0.08 * t } else { 0.97 - 0.09 * t };
+            let light = (1.0 - 0.65 * t - 0.35 * px / ww).clamp(0.0, 1.0);
+            let edge = (1.5 - dd.abs()).clamp(0.0, 1.0);
+            let neutral = if dark { 0.205 + 0.13 * light } else { 0.89 + 0.095 * light };
+            let tint = if dark { 0.14 } else { 0.105 };
             let o = ((y * w + x) * 4) as usize;
-            let v = (c * 255.0 * cov).round() as u8;
-            out[o] = v;
-            out[o + 1] = v;
-            out[o + 2] = v;
+            for channel in 0..3 {
+                let value = neutral + tint * accent[channel] + edge * light * 0.14;
+                out[o + channel] = (value.clamp(0.0, 1.0) * 255.0 * cov).round() as u8;
+            }
             out[o + 3] = (255.0 * cov).round() as u8;
         }
     }
     out
 }
 fn jail(w: u32, h: u32, src: &[u8], dark: bool) -> Vec<u8> {
-    let mut out = fundo_da_cela(w, h, dark);
+    let mut out = fundo_da_cela(w, h, dark, src);
     let (ww, hh) = (w as f32, h as f32);
     let (mut x0, mut y0, mut x1, mut y1) = (w as i32, h as i32, -1i32, -1i32);
     for y in 0..h {
@@ -1365,7 +1615,7 @@ fn jail(w: u32, h: u32, src: &[u8], dark: bool) -> Vec<u8> {
     if x1 < 0 { return out; }
     let (bw, bh) = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
     let (scx, scy) = (x0 as f32 + bw / 2.0, y0 as f32 + bh / 2.0);
-    let s = ((ww.min(hh) * 0.66) / bw.max(bh).max(1.0)).min(2.0);
+    let s = ((ww.min(hh) * 0.74) / bw.max(bh).max(1.0)).min(2.0);
     let (dcx, dcy) = (ww / 2.0, hh / 2.0);
     for y in 0..h {
         for x in 0..w {
@@ -1455,7 +1705,7 @@ fn fixo_proprio(rt: &ID2D1RenderTarget, nome: &str) -> Option<ID2D1Bitmap> {
 fn fixo_proprio_styled(rt: &ID2D1RenderTarget, nome: &str, tinted: bool) -> Option<ID2D1Bitmap> {
     reset_bmps(rt);
     let low = nome.to_lowercase();
-    let bk = if tinted { format!("proprio:{}:{low}", tinted_style_key()) } else { format!("proprio:{low}") };
+    let bk = format!("proprio:{}:{low}", if tinted { tinted_style_key() } else { ui::icon_style_key() });
     if let Some(b) = d().bmps.get(&bk) {
         return b.clone();
     }
@@ -1486,7 +1736,8 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
 }
 fn icon_bitmap_styled(rt: &ID2D1RenderTarget, a: &mut App, tinted: bool) -> Option<ID2D1Bitmap> {
     reset_bmps(rt);
-    let pk = if tinted { format!("proprio:{}:{}", tinted_style_key(), a.id) } else { format!("proprio:{}", a.id) };
+    let (st, style_key) = if tinted { ("tingido".to_owned(), tinted_style_key()) } else { ui::estilo_memo() };
+    let pk = format!("proprio:{style_key}:{}", a.id);
     if let Some(b) = d().bmps.get(&pk) {
         return b.clone();
     }
@@ -1495,7 +1746,6 @@ fn icon_bitmap_styled(rt: &ID2D1RenderTarget, a: &mut App, tinted: bool) -> Opti
         let img = if f.is_empty() { None } else { apps::load_custom_icon(&f) };
         d().custom_icon.insert(a.id.clone(), img.is_some());
         if let Some(mut img) = img {
-            let st = if tinted { "tingido".to_string() } else { ui::icon_style() };
             if st != "padrao" {
                 ui::style_icon(img.w, img.h, &mut img.px, &st);
             }
@@ -1528,10 +1778,12 @@ fn icon_bitmap_styled(rt: &ID2D1RenderTarget, a: &mut App, tinted: bool) -> Opti
             d().bmps.retain(|k, _| !k.ends_with(&format!(":{}", a.id))); // o bitmap do ícone pequeno sai do cache
         }
     }
-    let jail_on = !a.mac && tile_art(a);
-    let st = if tinted { "tingido".to_string() } else { ui::icon_style() };
-    let style_key = if tinted { tinted_style_key() } else { ui::icon_style_key() };
-    let key = format!("{}{}{}", style_key, if jail_on { "|j:" } else { ":" }, a.id);
+    // Keep Windows icons in the same rounded-square Dock language in every theme.
+    // Source icons that already have that shape are only corner-checked above.
+    let jail_on = !a.mac;
+    let dark_tile = st == "escuro" || style_key == "padrao/e";
+    let suffix = if !jail_on { ":" } else if dark_tile { "|jd:" } else { "|j:" };
+    let key = format!("{style_key}{suffix}{}", a.id);
     if let Some(b) = d().bmps.get(&key) {
         return b.clone();
     }
@@ -1542,7 +1794,7 @@ fn icon_bitmap_styled(rt: &ID2D1RenderTarget, a: &mut App, tinted: bool) -> Opti
                 arredonda_cantos(a.iw, a.ih, &mut base);
             }
         } else {
-            base = jail(a.iw, a.ih, &base, st == "escuro");
+            base = jail(a.iw, a.ih, &base, dark_tile);
         }
     }
     if st != "padrao" {
@@ -1755,6 +2007,25 @@ fn window_over_dock() -> bool {
 }
 /// Hide automatically or only when covered; the edge pixel reveals the Dock,
 /// and the Dock stays visible while the pointer is over its input region.
+#[path = "dock_pointer.rs"]
+mod pointer;
+
+/// The animation window includes labels, shadows and empty space across the monitor.
+/// Only the glass and the currently drawn icon tops should keep the Dock active.
+fn over_content(x: f32, y: f32) -> bool {
+    let st = d();
+    let bg = st.bg;
+    let tolerance = 2.0 / sc().max(0.5);
+    let baseline = bg.top + pad_top() + st.tile;
+    pointer::contains(
+        x, y, [bg.left, bg.top, bg.right, bg.bottom], margin(), tolerance,
+        st.items.iter().filter(|it| !matches!(it.kind, Kind::Sep | Kind::Ghost)).map(|it| {
+            let half = it.size * 0.46;
+            (it.cx, baseline - it.size * 0.5, half)
+        }),
+    )
+}
+
 fn want_hidden() -> bool {
     let mut c = POINT::default();
     unsafe {
@@ -1772,7 +2043,8 @@ fn want_hidden() -> bool {
         false
     } else {
         let hit = unsafe { WindowFromPoint(c) };
-        hit == dock || unsafe { GetAncestor(hit, GA_ROOT) } == dock
+        let p = screen_to_local(c);
+        (hit == dock || unsafe { GetAncestor(hit, GA_ROOT) } == dock) && over_content(p.x, p.y)
     };
     let near_edge = (along && dist == 0) || over_dock;
     let now = unsafe { GetTickCount() };
@@ -1780,7 +2052,7 @@ fn want_hidden() -> bool {
         d().cover_at = now;
         d().covered = window_over_dock();
     }
-    (!d().smart || d().covered) && !near_edge && d().press < 0 && d().ext_x < 0.0
+    (!d().smart || d().covered) && !near_edge && d().press < 0 && !d().dragging && !d().resizing && d().ext_x < 0.0
 }
 fn bounce_animating(nw: f64) -> bool {
     let launch_anim = shell::setting("animar_abertura", "1") == "1";
@@ -1875,18 +2147,39 @@ fn paint_back() {
     unsafe {
         if st.reveal <= 0.01 || leo() {
             let _ = ShowWindow(st.back, SW_HIDE);
+            backdrop::suspend_real(st.back);
             st.last_bg = rf(0.0, 0.0, 0.0, 0.0);
             return;
         }
+        let was_visible = IsWindowVisible(st.back).as_bool();
         let same = st.bg.left == st.last_bg.left && st.bg.top == st.last_bg.top && st.bg.right == st.last_bg.right && st.bg.bottom == st.last_bg.bottom;
-        if same && IsWindowVisible(st.back).as_bool() {
+        if same && was_visible {
             return;
         }
+        // Ao reaparecer (ex.: ocultar automático sobre app maximizado/tela cheia), garante que o Dock volte ao topo
+        // (o Windows pode rebaixar janelas TOPMOST atrás de apps DirectComposition/Mica em primeiro plano).
+        if !was_visible {
+            let _ = SetWindowPos(st.icons, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            menus_por_cima();
+        }
+        // Só posiciona o vidro atrás de thumb_wnd quando thumb_wnd está realmente visível; quando escondida,
+        // thumb_wnd fica no fundo da ordem Z e puxava o vidro do Dock para trás das janelas dos outros apps.
+        let after = if !st.thumb_wnd.0.is_null() && IsWindowVisible(st.thumb_wnd).as_bool() {
+            let _ = SetWindowPos(st.thumb_wnd, st.icons, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            st.thumb_wnd
+        } else {
+            st.icons
+        };
         st.last_bg = st.bg;
         let rad = dock_radius();
         if st.glass {
-            let _ = SetWindowPos(st.back, if st.thumb_wnd.0.is_null() { st.icons } else { st.thumb_wnd }, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let behind = after;
+            let hidden = !IsWindowVisible(st.back).as_bool();
+            let _ = SetWindowPos(st.back, behind, x, y, w, h, SWP_NOACTIVATE);
             backdrop::set(st.back, w as f32, h as f32, rad * k, glass_tint());
+            if hidden {
+                let _ = PostMessageW(st.icons, WM_DOCKSHOWBACK, WPARAM(0), LPARAM(0));
+            }
             return;
         }
         // sem a Composição: acrílico com o canto de 8 do DWM, encolhido para caber dentro da curva
@@ -1895,7 +2188,7 @@ fn paint_back() {
         y += inn;
         w -= 2 * inn;
         h -= 2 * inn;
-        let _ = SetWindowPos(st.back, if st.thumb_wnd.0.is_null() { st.icons } else { st.thumb_wnd }, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = SetWindowPos(st.back, after, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let Some(rt) = ui::begin(&mut st.sb, w, h, k) else { return };
         let dark = ui::dark();
         let mut fill = if dark { col(0.11, 0.11, 0.12, 0.30) } else { col(1.0, 1.0, 1.0, 0.20) };
@@ -2123,7 +2416,7 @@ fn is_calendar_app(a: &App) -> bool {
     }
     a.exe.to_lowercase().ends_with(&comum::nomes::EXE_CALENDAR.to_lowercase())
 }
-unsafe fn draw_calendar_date(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, iw: RectF) {
+unsafe fn draw_calendar_date(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, iw: RectF, vidro_gpu: bool) {
     thread_local! {
         static TF: (IDWriteTextFormat, IDWriteTextFormat) = (
             ui::format(58.0, DWRITE_FONT_WEIGHT_LIGHT, false, DWRITE_TEXT_ALIGNMENT_CENTER),
@@ -2160,7 +2453,12 @@ unsafe fn draw_calendar_date(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, 
                 (false, false) => 0.36,
                 (false, true) => 0.40,
             };
-            (col(g, g, g + 0.02, 1.0), col(1.0, 1.0, 1.0, 0.80), col(1.0, 1.0, 1.0, 0.96))
+            if vidro_gpu {
+                // com a lente do shader atrás (o Dock não desenha o ícone do pacote): só um véu, como os vizinhos
+                (col(1.0, 1.0, 1.0, if ui::dark() { 0.05 } else { 0.07 }), col(1.0, 1.0, 1.0, 0.75), col(1.0, 1.0, 1.0, 0.88))
+            } else {
+                (col(g, g, g + 0.02, 1.0), col(1.0, 1.0, 1.0, 0.80), col(1.0, 1.0, 1.0, 0.96))
+            }
         }
         _ => (col(1.0, 1.0, 1.0, 1.0), col(0.96, 0.23, 0.21, 1.0), col(0.16, 0.16, 0.17, 1.0)),
     };
@@ -2327,6 +2625,9 @@ pub fn paint() {
 }
 fn paint_v() {
     let st = d();
+    if st.dragging {
+        unsafe { arrasta_paint() };
+    }
     if !st.icons.0.is_null() && st.desligado && st.foto.is_none() {
         // Dock desligado (issue #179): tudo escondido, sem reserva na área de trabalho
         unsafe {
@@ -2452,6 +2753,9 @@ fn paint_v() {
         }
     }
     paint_back();
+    if !st.back.0.is_null() {
+        backdrop::set_lentes(st.back, &st.lentes);
+    }
     update_thumbs(st.bg.top + pad_top() + st.tile);
 }
 /// The hidden Dock's translucent edge indicator occupies one physical pixel.
@@ -2615,6 +2919,11 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
     }
     let baseline = bg.top + pad_top() + tile;
     let l = apps::list();
+    // ícones de vidro (Transparente/Tingido) com o vidro pela GPU: cada ícone ganha uma lente do shader atrás, na
+    // janela de fundo do Dock (o corpo do ícone é 80 % do quadro, cantos de 22,5 %, como a grade do macOS)
+    let com_lentes = !leo && st.glass && st.foto.is_none() && backdrop::real() && backdrop::vidro_gpu() && matches!(ui::icon_style().as_str(), "transparente" | "tingido");
+    let bgw = rect_to_win(bg);
+    st.lentes.clear();
     for i in 0..st.items.len() {
         let it = st.items[i];
         // um app saiu da lista e o Dock pintou antes de refazer os ícones: o índice velho derrubava o Shell
@@ -2800,7 +3109,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                 ui::draw_trash(rt, iw, st.trash_full);
             }
             if b.is_some() && mac && !leo && it.kind == Kind::App && is_calendar_app(&l[it.app as usize]) {
-                draw_calendar_date(rt, &br, iw); // issue #357
+                draw_calendar_date(rt, &br, iw, false); // issue #357
             }
             if it.kind == Kind::App {
                 let n = badge_count(&l[it.app as usize]);
@@ -2836,14 +3145,15 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                         col(0.05, 0.07, 0.20, 0.85)
                     }
                 } else if dark {
-                    col(1.0, 1.0, 1.0, 0.55)
+                    col(1.0, 1.0, 1.0, 0.70) // Sequoia: cinza claro no escuro, como no Mac
                 } else {
-                    col(0.0, 0.0, 0.0, 0.50)
+                    col(0.0, 0.0, 0.0, 0.55)
                 });
                 // issue #444: "Grande" (dock_indicador_tamanho) para quem não enxerga o ponto do Mac
                 let grande = if st.indicador_grande { 1.7 } else { 1.0 };
-                let dr = (tile * if th { 0.028 } else { 0.034 }).max(1.25) * grande;
-                let dyy = bg.bottom - tile * if th { 0.088 } else { 0.068 };
+                // como no Mac: o ponto um pouco maior e um pouco mais alto, longe da borda de baixo do Dock (48 pt: ~4 pt de diâmetro)
+                let dr = (tile * if th { 0.038 } else { 0.042 }).max(1.5) * grande;
+                let dyy = bg.bottom - tile * if th { 0.12 } else { 0.10 };
                 if st.indicador == 1 {
                     let hw = tile * 0.16;
                     rt.FillRoundedRectangle(&comum::rr(rf(it.cx - hw, dyy - dr * 0.8, it.cx + hw, dyy + dr * 0.8), dr * 0.8, dr * 0.8), &br);
@@ -2853,6 +3163,8 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             }
         }
     }
+    rt.SetTransform(&dock_t);
+
     if st.poof.t0 > 0.0 && anim::now() - st.poof.t0 < POOF_MS {
         // o "puf": bolinhas de fumaça que se abrem e somem
         let u = ((anim::now() - st.poof.t0) / POOF_MS) as f32;
@@ -2915,7 +3227,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         }
     }
     // ícone sendo arrastado
-    if st.dragging && st.press >= 0 && (st.press as usize) < st.items.len() && st.items[st.press as usize].kind == Kind::App {
+    if st.drag_wnd.0.is_null() && st.dragging && st.press >= 0 && (st.press as usize) < st.items.len() && st.items[st.press as usize].kind == Kind::App {
         if let Some(a) = usize::try_from(st.items[st.press as usize].app).ok().and_then(|idx| l.get_mut(idx)) {
             let strip = strip();
             let mut c = POINT::default();
@@ -2948,14 +3260,14 @@ fn hit_sep(x: f32, y: f32) -> bool {
     if y < st.bg.top || y > st.bg.bottom {
         return false;
     }
-    st.items.iter().any(|it| it.kind == Kind::Sep && (x - it.cx).abs() < sep_w() / 2.0)
+    st.items.iter().any(|it| it.kind == Kind::Sep && it.sep < 0 && (x - it.cx).abs() < sep_w() / 2.0)
 }
 fn hit_test(x: f32, y: f32) -> i32 {
     if itens_velhos() {
         layout(); // refaz os itens e as posições antes de dizer qual está sob o mouse
     }
     let st = d();
-    if y < st.bg.top - if st.magnify { st.large - st.tile } else { 0.0 } || y > st.bg.bottom + margin() {
+    if !over_content(x, y) {
         return -1;
     }
     for (i, it) in st.items.iter().enumerate() {
@@ -3309,13 +3621,30 @@ fn context_menu(i: usize) {
         let w = ap.wins[(id - 3000) as usize].hwnd;
         unsafe {
             if IsIconic(w).as_bool() {
-                shell::restaurar(w);
+                if !genio::restore_auto(w) {
+                    shell::restaurar(w);
+                    let _ = SetForegroundWindow(w);
+                }
+            } else {
+                let _ = SetForegroundWindow(w);
             }
-            let _ = SetForegroundWindow(w);
         }
     }
 }
-fn background_menu() {
+/// o app fixo mais à esquerda do ponteiro (x em pt, ao longo do Dock): a divisória nova segue ele; "*" se nenhum
+fn anchor_at(x: f32) -> String {
+    let mut a = "*".to_string();
+    for it in &d().items {
+        if it.kind == Kind::App && it.cx < x {
+            let ap = &apps::list()[it.app as usize];
+            if ap.pinned && !ap.finder {
+                a = ap.id.clone();
+            }
+        }
+    }
+    a
+}
+fn background_menu(x: f32) {
     let mut c = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut c);
@@ -3328,7 +3657,14 @@ fn background_menu() {
     }
     let tema = shell::setting("tema", "auto");
     let st = d();
-    let items = [
+    // "Remover" só com o ponteiro sobre uma divisória do usuário
+    let sob = st.items.iter().find(|it| it.kind == Kind::Sep && it.sep >= 0 && (x - it.cx).abs() < sep_w() / 2.0).map(|it| it.sep);
+    let mut items = vec![mi(&tr("Add Divider"), 8)];
+    if sob.is_some() {
+        items.push(mi(&tr("Remove Divider"), 9));
+    }
+    items.push(MItem::sep());
+    items.extend([
         mi(&tr("Ativar Ocultação"), 1).checked(st.autohide && !st.smart),
         mi(&tr("Ocultação Inteligente"), 7).checked(st.smart),
         mi(&tr("Ativar Ampliação"), 2).checked(st.magnify),
@@ -3338,7 +3674,7 @@ fn background_menu() {
         mi(&tr("Aparência Escura"), 6).checked(tema == "escuro"),
         MItem::sep(),
         mi(&tr("Ajustes do Dock…"), 3),
-    ];
+    ]);
     let id = ctxmenu::show_items(st.owner, c, &items);
     unsafe {
         let _ = ShowWindow(st.owner, SW_HIDE);
@@ -3348,6 +3684,16 @@ fn background_menu() {
         apply_theme();
         menubar::apply_theme();
         return;
+    }
+    if id == 8 || id == 9 {
+        if id == 8 {
+            let a = anchor_at(x);
+            divisorias().push(a);
+        } else if let Some(k) = sob {
+            divisorias().remove(k as usize);
+        }
+        save_divisorias();
+        build_items();
     }
     if id == 1 || id == 7 {
         let smart = if id == 7 { !st.smart } else { false };
@@ -3363,6 +3709,8 @@ fn background_menu() {
     }
     if id == 2 {
         st.magnify = !st.magnify;
+        // como os outros itens deste menu: a escolha fica gravada, senão a próxima recarga dos ajustes a desfazia
+        shell::set_setting("ampliacao", if st.magnify { "1" } else { "0" });
     }
     if id == 3 {
         shell::open_settings("dock");
@@ -3489,6 +3837,54 @@ struct DockDrop {
     /// PR #355: o Dock desta janela (0 = o principal)
     view: usize,
 }
+/// GitHub #199: a operação de arquivo do Dock numa thread própria; no fim, o ícone da Lixeira (cheia/vazia) é relido
+fn operacao_de_arquivo(func: u32, from: Vec<u16>, to: Vec<u16>, flags: u16) {
+    let dono = d().icons.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let ci = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let mut op = SHFILEOPSTRUCTW { hwnd: HWND(dono as *mut c_void), wFunc: func, pFrom: PCWSTR(from.as_ptr()), pTo: PCWSTR(to.as_ptr()), fFlags: flags, ..Default::default() };
+        let r = SHFileOperationW(&mut op);
+        if r != 0 {
+            log!("dock: operação de arquivo {func} terminou com {r:#x}");
+        } else if func == FO_DELETE && !op.fAnyOperationsAborted.as_bool() {
+            shell::na_interface(Box::new(|| shell::sound("move_to_trash")));
+        }
+        if ci.is_ok() {
+            CoUninitialize();
+        }
+        shell::na_interface(Box::new(|| {
+            pedir_lixeira();
+        }));
+    });
+}
+/// os nomes de destino que a origem pede (formato "FileNameMapW": um por arquivo do CF_HDROP, na mesma ordem). A
+/// Lixeira manda os nomes originais por ele, já que no CF_HDROP vão os arquivos $Rxxxx de dentro dela.
+pub(crate) fn nomes_mapeados(dobj: Option<&IDataObject>) -> Option<Vec<String>> {
+    let dobj = dobj?;
+    unsafe {
+        let cf = comum::windows::Win32::System::DataExchange::RegisterClipboardFormatW(w!("FileNameMapW"));
+        if cf == 0 {
+            return None;
+        }
+        let fe = FORMATETC { cfFormat: cf as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+        let mut sm = dobj.GetData(&fe).ok()?;
+        let tam = comum::windows::Win32::System::Memory::GlobalSize(sm.u.hGlobal) / 2;
+        let p = comum::windows::Win32::System::Memory::GlobalLock(sm.u.hGlobal) as *const u16;
+        let mut nomes = Vec::new();
+        if !p.is_null() {
+            let v = std::slice::from_raw_parts(p, tam);
+            for nome in v.split(|&c| c == 0) {
+                if nome.is_empty() {
+                    break; // fim da lista (dois nulos)
+                }
+                nomes.push(String::from_utf16_lossy(nome));
+            }
+            let _ = comum::windows::Win32::System::Memory::GlobalUnlock(sm.u.hGlobal);
+        }
+        ReleaseStgMedium(&mut sm);
+        (!nomes.is_empty()).then_some(nomes)
+    }
+}
 pub(crate) fn files_of(dobj: Option<&IDataObject>) -> Vec<String> {
     let mut files = Vec::new();
     let Some(dobj) = dobj else { return files };
@@ -3595,9 +3991,13 @@ impl IDropTarget_Impl for DockDrop_Impl {
         if !files.is_empty() && i >= 0 && d().items[i as usize].kind == Kind::Folder {
             // pasta do usuário no Dock (issue #108, PR #110): move para ela
             if let Some(dest) = folder_at(&d().items[i as usize]) {
+                // itens arrastados da Lixeira chegam com o nome do arquivo nela ($Rxxxx.ext); o nome de verdade vem no
+                // FileNameMapW (o mesmo que o Explorador usa): sem ele o arquivo "devolvido" ficava com o nome $R
+                let mapa = nomes_mapeados(d_).filter(|m| m.len() == files.len());
                 let mut from: Vec<u16> = Vec::new();
+                let mut to: Vec<u16> = Vec::new();
                 let mut n = 0;
-                for f in &files {
+                for (k, f) in files.iter().enumerate() {
                     // issue #100: pasta especial ou raiz de disco não é movida (nem por engano)
                     if shell::pasta_protegida(f) {
                         log!("dock: '{f}' é uma pasta do sistema: não é movida");
@@ -3605,17 +4005,24 @@ impl IDropTarget_Impl for DockDrop_Impl {
                     }
                     from.extend(f.encode_utf16());
                     from.push(0);
+                    if let Some(m) = &mapa {
+                        to.extend(format!("{}\\{}", dest.trim_end_matches('\\'), m[k]).encode_utf16());
+                        to.push(0);
+                    }
                     n += 1;
                 }
                 from.push(0);
-                let mut to: Vec<u16> = dest.encode_utf16().collect();
-                to.extend([0, 0]);
+                let multi = mapa.is_some();
+                if !multi {
+                    to.extend(dest.encode_utf16());
+                    to.push(0);
+                }
+                to.push(0);
                 if n > 0 {
-                    // com desfazer, como na Lixeira
-                    let mut op = SHFILEOPSTRUCTW { hwnd: d().icons, wFunc: FO_MOVE, pFrom: PCWSTR(from.as_ptr()), pTo: PCWSTR(to.as_ptr()), fFlags: FOF_ALLOWUNDO.0 as u16, ..Default::default() };
-                    unsafe {
-                        SHFileOperationW(&mut op);
-                    }
+                    // com desfazer, como na Lixeira; numa thread (GitHub #199: o SHFileOperation segurava o Dock e a mesa)
+                    let flags = FOF_ALLOWUNDO.0 as u16 | if multi { FOF_MULTIDESTFILES.0 as u16 } else { 0 };
+                    operacao_de_arquivo(FO_MOVE, from, to, flags);
+                    unsafe { *e = DROPEFFECT_NONE }; // feito por nós: a origem não apaga nada depois
                 }
             }
         } else if !files.is_empty() && i >= 0 && d().items[i as usize].kind == Kind::Trash {
@@ -3628,6 +4035,9 @@ impl IDropTarget_Impl for DockDrop_Impl {
                     log!("dock: '{f}' é uma pasta do sistema: não vai para a Lixeira");
                     continue;
                 }
+                if f.to_ascii_lowercase().contains("\\$recycle.bin\\") {
+                    continue; // já está na Lixeira (arrastado da Lixeira do Finder): apagar daqui seria apagar de vez
+                }
                 log!("dock: para a Lixeira (soltado na Lixeira do Dock): {f}");
                 from.extend(f.encode_utf16());
                 from.push(0);
@@ -3635,10 +4045,11 @@ impl IDropTarget_Impl for DockDrop_Impl {
             }
             from.push(0);
             if n > 0 {
-                let mut op = SHFILEOPSTRUCTW { hwnd: d().icons, wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: FOF_ALLOWUNDO.0 as u16, ..Default::default() };
-                unsafe {
-                    SHFileOperationW(&mut op);
-                }
+                // GitHub #199: numa thread. Aqui dentro do arrastar da mesa (a mesma thread), o SHFileOperation travava a
+                // mesa, o Dock e a barra até o fim, e o progresso do Windows aparecia sem o visual do Mac. Pergunta antes
+                // de apagar de vez o que não cabe na Lixeira (FOF_WANTNUKEWARNING); o desfazer continua (FOF_ALLOWUNDO).
+                operacao_de_arquivo(FO_DELETE, from, vec![0, 0], (FOF_ALLOWUNDO.0 | FOF_WANTNUKEWARNING.0) as u16);
+                unsafe { *e = DROPEFFECT_NONE }; // feito por nós: a origem não apaga nada depois
             }
             build_items();
         } else if !files.is_empty() && i >= 0 && d().items[i as usize].kind == Kind::App {
@@ -3709,6 +4120,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let it = st.items[st.press as usize];
                 if ((c.x - st.press_pt.x).abs() + (c.y - st.press_pt.y).abs()) as f32 > 6.0 * k && it.kind == Kind::App && !apps::list()[it.app as usize].finder {
                     st.dragging = true;
+                    st.drag_bm = None;
                     ui::frame_clock(st.icons, WM_DOCKFRAME, true);
                 }
             }
@@ -3719,24 +4131,36 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             // acima dos ícones (fora da ampliação) já é fora do Dock: solta a faixa na hora
-            let head = if st.magnify { st.large - st.tile } else { 0.0 };
-            if y < st.bg.top - head || x < st.bg.left - st.tile || x > st.bg.right + st.tile {
+            // Dock oculto também é fora: o mouse perto da barrinha ampliava os ícones, que apareciam na borda e sumiam
+            // sem parar (o TIMER_SAIDA desfazia e o próximo movimento ampliava de novo)
+            if (st.hidden && st.reveal < 0.5) || !over_content(x, y) {
                 if st.mouse_x >= 0.0 || st.hover >= 0 {
+                    let _ = KillTimer(h, TIMER_SAIDA);
                     st.mouse_x = -1.0;
                     st.hover = -1;
                     crate::previa::solta();
-                    if animating() {
+                    if st.autohide || animating() {
                         ui::frame_clock(st.icons, WM_DOCKFRAME, true);
                     }
                     paint();
                 }
                 return LRESULT(0);
             }
+            // o ponteiro acabou de entrar com a ampliação ligada: o Dock sobe para o topo antes de os ícones crescerem.
+            // Uma janela "sempre por cima" que veio para a frente depois do Dock (vídeo ou jogo em tela inteira, por
+            // exemplo) ficava por cima dele e os ícones ampliados apareciam cortados, embaixo dela
+            if st.magnify && st.mouse_x < 0.0 {
+                sobe_para_ampliar();
+            }
+            let entering = st.mouse_x < 0.0;
             st.mouse_x = x;
             st.last_mouse_x = x;
             // o ponteiro pode sair sem WM_MOUSELEAVE (depois do clique com captura, ou o Dock descendo por baixo dele
             // quando um app abre e ele se esconde): a ampliação ficava enorme. Uma olhada a cada 150 ms resolve
-            SetTimer(h, TIMER_SAIDA, 150, None);
+            if entering {
+                SetTimer(h, TIMER_SAIDA, 150, None);
+                keep_magnification_visible(st);
+            }
             if animating() {
                 ui::frame_clock(st.icons, WM_DOCKFRAME, true);
             }
@@ -3756,10 +4180,10 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         WM_MOUSELEAVE => {
             crate::previa::solta(); // fica aberta se o ponteiro foi para ela
             crate::neve::dock_solta();
-            if !st.dragging {
+            if !st.dragging && !st.resizing {
                 st.mouse_x = -1.0;
                 st.hover = -1;
-                if animating() {
+                if st.autohide || animating() {
                     ui::frame_clock(st.icons, WM_DOCKFRAME, true);
                 }
                 paint();
@@ -3784,6 +4208,20 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             paint();
             return LRESULT(0);
         }
+        WM_CAPTURECHANGED if st.dragging || st.resizing || st.press >= 0 => {
+            // Outro aplicativo tomou a captura: não haverá botão solto para encerrar o arrasto.
+            st.resizing = false;
+            st.press = -1;
+            st.dragging = false;
+            st.drag_out = false;
+            st.drag_to = -1;
+            st.mouse_x = -1.0;
+            st.hover = -1;
+            arrasta_fim();
+            ui::frame_clock(st.icons, WM_DOCKFRAME, true);
+            paint();
+            return LRESULT(0);
+        }
         WM_LBUTTONUP => {
             if st.resizing {
                 st.resizing = false;
@@ -3793,11 +4231,12 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 paint();
                 return LRESULT(0);
             }
+            // ReleaseCapture também manda WM_CAPTURECHANGED; já consome o estado deste botão solto.
+            let p = std::mem::replace(&mut st.press, -1);
+            let dragging = std::mem::take(&mut st.dragging);
             let _ = ReleaseCapture();
-            let p = st.press;
-            st.press = -1;
-            if st.dragging {
-                st.dragging = false;
+            if dragging {
+                arrasta_fim();
                 if p >= 0 && st.items[p as usize].kind == Kind::App {
                     let ai = st.items[p as usize].app;
                     let a = &apps::list()[ai as usize];
@@ -3850,6 +4289,18 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             let it = st.items[i as usize];
             match it.kind {
                 Kind::App => {
+                    // opção do Dock (desligada por padrão): o botão do meio fecha o app
+                    if shell::setting("dock_meio_fecha", "0") == "1" {
+                        let id = apps::list()[it.app as usize].id.clone();
+                        if let Some(ap) = apps::find_by_id(&id) {
+                            if !ap.wins.is_empty() {
+                                apps::quit(ap);
+                                update();
+                                paint();
+                                return LRESULT(0);
+                            }
+                        }
+                    }
                     let a = &mut apps::list()[it.app as usize];
                     let exe = a.exe.rsplit('\\').next().unwrap_or("").to_lowercase();
                     let chromium = ["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "thorium.exe"].contains(&exe.as_str());
@@ -3876,13 +4327,20 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             if i >= 0 {
                 context_menu(i as usize);
             } else if lp.y >= st.bg.top {
-                background_menu();
+                background_menu(lp.x);
             }
             paint();
             return LRESULT(0);
         }
         WM_DOCKSTACK => {
             paint();
+            return LRESULT(0);
+        }
+        WM_DOCKSHOWBACK => {
+            let st = d();
+            if st.reveal > 0.01 && !leo() && st.glass && !IsWindowVisible(st.back).as_bool() {
+                let _ = ShowWindow(st.back, SW_SHOWNOACTIVATE);
+            }
             return LRESULT(0);
         }
         WM_TIMER if w.0 == TIMER_DISPLAYS => {
@@ -3897,14 +4355,16 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let _ = KillTimer(h, TIMER_SAIDA);
                 return LRESULT(0);
             }
-            if st.dragging || st.press >= 0 {
+            if st.dragging || st.resizing || st.press >= 0 {
                 return LRESULT(0);
             }
+            keep_magnification_visible(st);
             let mut c = POINT::default();
             let _ = GetCursorPos(&mut c);
             let sob = WindowFromPoint(c);
             let fora = sob != h && GetAncestor(sob, GA_ROOT) != h;
-            if fora || st.reveal < 0.5 {
+            let p = screen_to_local(c);
+            if fora || st.reveal < 0.5 || !over_content(p.x, p.y) {
                 log!("dock: o ponteiro saiu sem aviso; a ampliação volta");
                 let _ = KillTimer(h, TIMER_SAIDA);
                 crate::previa::solta();
@@ -3921,6 +4381,22 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             if !crate::neve::dock_crescendo() {
                 let _ = KillTimer(h, TIMER_NEVE);
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if w.0 == TIMER_WIRELESS_BATTERY_ALERT => {
+            let now = GetTickCount();
+            if st.wireless_battery_until != 0 && (now.wrapping_sub(st.wireless_battery_until) as i32) >= 0 {
+                st.wireless_battery_alerts.pop_front();
+                if st.wireless_battery_alerts.is_empty() {
+                    st.wireless_battery_until = 0;
+                    let _ = KillTimer(h, TIMER_WIRELESS_BATTERY_ALERT);
+                } else {
+                    show_next_battery(st);
+                    st.wireless_battery_until = now.wrapping_add(WIRELESS_BATTERY_ALERT_MS);
+                    let _ = SetTimer(h, TIMER_WIRELESS_BATTERY_ALERT, WIRELESS_BATTERY_ALERT_MS, None);
+                }
+                paint_v();
             }
             return LRESULT(0);
         }
@@ -4070,6 +4546,7 @@ pub fn reserved_height() -> i32 {
 }
 fn read_settings() {
     load_folders(); // o dock-pastas.txt pode ter mudado (issue #108)
+    load_divisorias();
     let st = d();
     let num = |k: &str, def: f32| {
         let v = shell::setting(k, "");
@@ -4213,6 +4690,7 @@ fn reload_settings_v() {
         if st.resizing || st.dragging || st.press >= 0 {
             st.resizing = false;
             st.dragging = false;
+            arrasta_fim();
             st.drag_out = false;
             st.press = -1;
             unsafe {
@@ -4370,6 +4848,7 @@ pub fn create(hi: HINSTANCE) -> bool {
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(back_proc), hInstance: hi, lpszClassName: w!("ShellDockFundo"), ..Default::default() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(icons_proc), hInstance: hi, lpszClassName: w!("ShellDock"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(def_proc), hInstance: hi, lpszClassName: w!("ShellDockDono"), ..Default::default() });
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(def_proc), hInstance: hi, lpszClassName: w!("ShellDockArrasto"), ..Default::default() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(thumb_proc), hInstance: hi, lpszClassName: w!("ShellDockMinimizadas"), ..Default::default() });
         if !create_windows(hi) {
             return false;
@@ -4382,6 +4861,24 @@ pub fn create(hi: HINSTANCE) -> bool {
         ui::frame_clock(d().icons, WM_DOCKFRAME, true);
     }
     true
+}
+/// tela: de onde a janela minimizada `h` sai ao voltar pelo gênio (miniatura no Dock, ou ícone do app, ou alvo padrão)
+pub fn restore_origin(h: HWND) -> RECT {
+    if FUNDO.load(Ordering::Relaxed) == 0 && !EXTRA.get().is_empty() && !h.0.is_null() {
+        if let Some(v) = view_of_monitor(unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) }) {
+            let _g = UseView::new(v);
+            return restore_origin(h);
+        }
+    }
+    if let Some(mw) = d().items.iter().find(|x| x.kind == Kind::MinWin && x.win == h).copied() {
+        let (sz, top) = (mw.size, d().bg.top + pad_top() + d().tile - mw.size);
+        return to_screen_rect(rf(mw.cx - sz / 2.0, top, mw.cx + sz / 2.0, top + sz));
+    }
+    let ic = app_icon_target(h);
+    if ic.right > ic.left {
+        return ic;
+    }
+    minimize_target(h)
 }
 /// tela: onde a janela minimizada vai parar (no ícone do app com dock_minimizar_no_icone)
 pub fn minimize_target(h: HWND) -> RECT {
@@ -4489,8 +4986,8 @@ fn redraw_updated_v() {
 }
 /// app em tela cheia na frente: some (as miniaturas das minimizadas também)
 /// PR #355: tela cheia no monitor `fm` (ou tela travada): some o Dock daquele monitor
-pub fn set_fullscreen_mon(locked: bool, fs: bool, fm: HMONITOR) {
-    each(|| set_fullscreen_v(locked || (fs && fm == dock_mon())));
+pub fn set_fullscreen_mon(locked: bool, cheios: &[HMONITOR]) {
+    each(|| set_fullscreen_v(locked || cheios.contains(&dock_mon())));
 }
 pub fn set_fullscreen(on: bool) {
     each(|| set_fullscreen_v(on));
@@ -4594,6 +5091,80 @@ pub fn external_drop(p: POINT) -> Option<i32> {
     }
     r
 }
+/// a ampliação começou: o Dock (vidro, ícones e miniaturas) e os menus do Shell vão para o topo da faixa "sempre por
+/// cima" só se alguma janela de outro programa estiver acima do Dock e cobrir a faixa dele. Diferente do raise(), as
+/// alheias não voltam por cima: enquanto o ponteiro está no Dock, os ícones ampliados precisam ficar visíveis
+fn sobe_para_ampliar() {
+    let st = d();
+    if st.icons.0.is_null() {
+        return;
+    }
+    unsafe {
+        let mut faixa = RECT::default();
+        let _ = GetWindowRect(st.icons, &mut faixa);
+        let eu = comum::windows::Win32::System::Threading::GetCurrentProcessId();
+        let mut cobre = false;
+        let mut w = GetTopWindow(None).unwrap_or_default();
+        while !w.0.is_null() && w != st.icons {
+            if IsWindowVisible(w).as_bool() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(w, Some(&mut pid));
+                let mut r = RECT::default();
+                let mut x = RECT::default();
+                if pid != eu && GetWindowRect(w, &mut r).is_ok() && IntersectRect(&mut x, &r, &faixa).as_bool() && !["tooltips_class32", "#32768"].contains(&shell::class_name(w).as_str()) {
+                    cobre = true;
+                    break;
+                }
+            }
+            w = GetWindow(w, GW_HWNDNEXT).unwrap_or_default();
+        }
+        if !cobre {
+            return;
+        }
+        let _ = SetWindowPos(st.back, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetWindowPos(st.icons, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if !st.thumb_wnd.0.is_null() {
+            let _ = SetWindowPos(st.thumb_wnd, st.icons, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+    menus_por_cima();
+}
+fn covers_magnification(area: RECT, window: RECT, class: &str) -> bool {
+    !matches!(class, "#32768" | "tooltips_class32" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+        && window.left.max(area.left) < window.right.min(area.right)
+        && window.top.max(area.top) < window.bottom.min(area.bottom)
+}
+
+fn keep_magnification_visible(st: &D) {
+    if !st.magnify || st.mouse_x < 0.0 || st.reveal < 0.5 || st.fullscreen || st.desligado || st.icons.0.is_null() {
+        return;
+    }
+    let area = to_screen_rect(rf(st.bg.left, 0.0, st.bg.right, st.bg.bottom));
+    unsafe {
+        let mut above = st.icons;
+        for _ in 0..256 {
+            let Ok(w) = GetWindow(above, GW_HWNDPREV) else { break };
+            if w.0.is_null() || w == st.icons {
+                break;
+            }
+            above = w;
+            if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() || shell::nossa(w) {
+                continue;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(w, &mut r).is_err() || !covers_magnification(area, r, &shell::class_name(w)) {
+                continue;
+            }
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4);
+            if cloaked == 0 {
+                raise_layers(st);
+                break;
+            }
+        }
+    }
+}
+
 /// por cima de janelas de tela inteira nossas (Launchpad)
 pub fn raise() {
     each(raise_v); // PR #355: em todos os Docks
@@ -4604,15 +5175,21 @@ fn raise_v() {
         return;
     }
     let alheias = shell::alheias_no_topo();
+    raise_layers(st);
+    shell::devolve_alheias(&alheias);
+}
+fn raise_layers(st: &D) {
     unsafe {
-        let _ = SetWindowPos(st.back, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         let _ = SetWindowPos(st.icons, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        if !st.thumb_wnd.0.is_null() {
+        let after = if !st.thumb_wnd.0.is_null() && IsWindowVisible(st.thumb_wnd).as_bool() {
             let _ = SetWindowPos(st.thumb_wnd, st.icons, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); // miniaturas acima do vidro
-        }
+            st.thumb_wnd
+        } else {
+            st.icons
+        };
+        let _ = SetWindowPos(st.back, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     menus_por_cima();
-    shell::devolve_alheias(&alheias);
 }
 /// modo foto: o Dock desenhado na tela da foto (tela: px; escala), com o mouse opcional sobre um app (etiqueta e
 /// ampliação)
@@ -4651,6 +5228,26 @@ fn label_of_an_app_index_outside_the_list_is_empty() {
 #[cfg(test)]
 mod dock_physics_tests {
     use super::*;
+
+    #[test]
+    fn magnification_detects_overlap_above_the_glass() {
+        let area = RECT { left: 315, top: 873, right: 1605, bottom: 1074 };
+        let app = RECT { left: 0, top: 30, right: 1920, bottom: 985 };
+        assert!(covers_magnification(area, app, "Chrome_WidgetWin_1"));
+        assert!(!covers_magnification(area, RECT { bottom: area.top, ..app }, "App"));
+        assert!(!covers_magnification(area, RECT { left: area.right, ..app }, "App"));
+        for class in ["#32768", "tooltips_class32", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+            assert!(!covers_magnification(area, app, class));
+        }
+    }
+
+    #[test]
+    fn magnification_handles_side_docks_on_negative_monitors() {
+        let area = RECT { left: -240, top: 220, right: 0, bottom: 880 };
+        let app = RECT { left: -1920, top: 0, right: -92, bottom: 1080 };
+        assert!(covers_magnification(area, app, "App"));
+        assert!(!covers_magnification(area, RECT { top: 881, ..app }, "App"));
+    }
 
     #[test]
     fn end_of_hop_lands_cleanly_at_ground() {

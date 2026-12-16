@@ -9,7 +9,7 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use comum::ctxmenu::{self, Item as MItem};
@@ -156,6 +156,8 @@ struct S {
     /// os retângulos dos widgets da última arrumação (issue #504)
     widgets_vistos: Vec<RECT>,
     live: bool,
+    // janela posta na frente pelo botao direito com papel de parede animado: o menu abre com ela de dona
+    ctx_dono: HWND,
     live_last: u32,
     force_rebuild: bool,
     rebuild_later: bool,
@@ -228,6 +230,7 @@ fn s() -> &'static mut S {
         blocked: Vec::new(),
         widgets_vistos: Vec::new(),
         live: false,
+        ctx_dono: HWND::default(),
         live_last: 0,
         force_rebuild: false,
         rebuild_later: false,
@@ -292,7 +295,13 @@ fn livre() -> bool {
     shell::setting("mesa_grade", "0") != "1"
 }
 fn icones_on() -> bool {
-    shell::setting("mesa_icones", "1") != "0"
+    if shell::setting("mesa_icones", "1") == "0" {
+        return false;
+    }
+    if crate::palco::on() && shell::setting("palco_mesa_icones", "1") == "0" && !crate::revelar::active() {
+        return false;
+    }
+    true
 }
 fn lower(t: &str) -> String {
     t.to_lowercase()
@@ -529,6 +538,24 @@ fn bump_pulse() {
 unsafe extern "system" fn pulse_timer(_: HWND, _: u32, _: usize, _: u32) {
     bump_pulse();
 }
+/// arrastando um arquivo (SHDoDragDrop/DoDragDrop): o laço do arraste é do Windows e segura a thread da interface
+/// enquanto o botão está apertado. Sem avisar o vigia, um arraste demorado (mais de 15 s com o botão apertado)
+/// parecia um Shell travado e o vigia derrubava o Shell no meio do arraste
+pub fn arrastando(on: bool) {
+    static EV: AtomicIsize = AtomicIsize::new(0);
+    unsafe {
+        if EV.load(Ordering::Relaxed) == 0 {
+            let n = wz(&format!("SequoiaShellArraste-{}", GetCurrentProcessId()));
+            if let Ok(h) = CreateEventW(None, true, false, pc(&n)) {
+                EV.store(h.0 as isize, Ordering::Relaxed);
+            }
+        }
+        let h = HANDLE(EV.load(Ordering::Relaxed) as _);
+        if !h.is_invalid() {
+            let _ = if on { SetEvent(h) } else { ResetEvent(h) };
+        }
+    }
+}
 fn start_watchdog(handoff: Option<&str>) {
     let st = s();
     unsafe {
@@ -740,6 +767,7 @@ fn load_wallpapers() {
         }
         m.wall = nb;
         invalidate(m);
+        crate::backdrop::rg::papel_novo(); // idem: o papel da mesa chegou depois da montagem
     }
     log!("mesa: papel de parede {} (estilo {}{})", wl.path, wl.style, if wl.tile { ", lado a lado" } else { "" });
     menubar::apply_theme(); // a barra (transparente no Tahoe) refaz a cor do texto
@@ -759,7 +787,8 @@ fn work() -> RECT {
 }
 fn cols() -> i32 {
     let (w, k, m) = (work(), sc(), &s().m);
-    (((w.right - w.left) as f32 - 2.0 * MARGIN_R * k) / (m.cell_w * k)).max(1.0) as i32
+    // margem só à direita: reservar também à esquerda jogava fora uma coluna inteira por poucos pixels
+    (((w.right - w.left) as f32 - MARGIN_R * k) / (m.cell_w * k)).max(1.0) as i32
 }
 fn rows() -> i32 {
     let (w, k, m) = (work(), sc(), &s().m);
@@ -956,7 +985,10 @@ fn arrange(forget_saved: bool) {
     // barra ainda sem o tamanho) vai para outro lugar só por enquanto: o lugar guardado não é apagado
     let mut provisorio: Vec<usize> = Vec::new();
     let lv = livre();
-    for i in 0..st.items.len() {
+    // quem já está na tela fica com a casa dele: um item novo com um lugar velho guardado (de um arquivo apagado com o
+    // mesmo nome) tomava a casa e o dono dela ia para o lugar do clique, parecendo que os dois trocaram de lugar
+    let ordem: Vec<usize> = (0..st.items.len()).filter(|&i| st.items[i].col >= 0).chain((0..st.items.len()).filter(|&i| st.items[i].col < 0)).collect();
+    for i in ordem {
         let it = &mut st.items[i];
         if forget_saved {
             (it.col, it.row, it.ox, it.oy) = (-1, -1, 0.0, 0.0);
@@ -1306,10 +1338,21 @@ fn reload() {
     }
 }
 fn queue_icons() {
+    queue_icons_em(false);
+}
+/// relê os ícones de todos sem tirar os atuais da tela (take_icons troca cada um quando o novo chega)
+fn renova_icones() {
+    ICON_GEN.fetch_add(1, Ordering::Relaxed);
+    for it in s().items.iter_mut() {
+        it.loading = false;
+    }
+    queue_icons_em(true);
+}
+fn queue_icons_em(todos: bool) {
     let st = s();
     let mut todo = Vec::new();
     for it in st.items.iter_mut() {
-        if !it.stack && it.px.is_empty() && !it.loading {
+        if !it.stack && (todos || it.px.is_empty()) && !it.loading {
             it.loading = true;
             todo.push((it.path.clone(), it.disco));
         }
@@ -1559,13 +1602,13 @@ unsafe fn draw_icons(rt: &ID2D1RenderTarget) {
         let it = &st.items[i];
         let lb = label_box(it);
         let Ok(lay) = ui::dw().CreateTextLayout(&w(&it.name), &tf, lb.right - lb.left, lb.bottom - lb.top) else { continue };
-        let claro = !it.sel && label_on_light(&lb);
+        let claro = !it.sel && nome_escuro() && label_on_light(&lb);
         let la = if it.hidden { if it.sel { 0.85 } else { 0.55 } } else { 1.0 };
         if it.sel {
             let mut tm = DWRITE_TEXT_METRICS::default();
             let _ = lay.GetMetrics(&mut tm);
             let h = tm.height.min(lb.bottom - lb.top);
-            br.SetColor(&col(0.04, 0.38, 0.88, 1.0));
+            br.SetColor(&ui::destaque_ou(col(0.04, 0.38, 0.88, 1.0)));
             rt.FillRoundedRectangle(&comum::rr(rf(lb.left + tm.left - 4.0 * k, lb.top - k, lb.left + tm.left + tm.width + 4.0 * k, lb.top + h + k), 4.0 * k, 4.0 * k), &br);
         } else if !claro {
             // sombra do nome, como no Mac
@@ -1592,6 +1635,12 @@ unsafe fn draw_icons(rt: &ID2D1RenderTarget) {
 /// Papel de parede claro (branco, por exemplo): o nome branco do ícone sumia (issue #161). Mede o brilho médio do papel
 /// de parede atrás do nome: se for claro, o nome sai escuro. No papel de parede animado a mesa é transparente e o
 /// papel não está aqui; fica o nome branco.
+/// Ajustes > Mesa > "Nome escuro em papel de parede claro": desligado, o nome fica sempre branco com a sombra, como
+/// no Finder do Mac (que não troca a cor do nome)
+fn nome_escuro() -> bool {
+    shell::setting("mesa_nome_escuro", "1") != "0"
+}
+static NOME_ESCURO: AtomicU8 = AtomicU8::new(2); // 2: ainda não lido
 fn label_on_light(lb: &D2D_RECT_F) -> bool {
     struct Px {
         dc: HDC,
@@ -1836,7 +1885,8 @@ fn live_sampler() {
 fn refresh_live_labels() {
     let st = s();
     let Some(p) = primary() else { return };
-    if !st.live {
+    // sem o nome escuro não há o que medir: a thread para e nenhuma cópia da tela é feita
+    if !st.live || !nome_escuro() {
         LS_RODANDO.store(false, Ordering::SeqCst);
         LIVE_LIGHT.get().clear();
         if let Ok(mut g) = LS_PEDIDO.lock() {
@@ -2195,6 +2245,29 @@ fn open_item(it: &Item) {
     if shell::open_calculator(&it.path) || nomes::abrir_no_app_mac(&it.path) {
         return;
     }
+    // programas e instaladores: pergunta antes de abrir (Abrir / Abrir como Administrador / Cancelar)
+    if !dir {
+        let alvo = if ext_of(&target) == ".lnk" { lnk_target(&it.path).unwrap_or_default() } else { String::new() };
+        let ext_exe = if alvo.is_empty() { ext_of(&target) } else { ext_of(&alvo) };
+        if [".exe", ".msi", ".bat", ".cmd", ".com", ".ps1"].contains(&ext_exe.as_str()) {
+            let icone = if alvo.is_empty() { target.clone() } else { alvo };
+            let (p, d) = (it.path.clone(), parent(&it.path));
+            crate::alertas::escolher(
+                &tr("Abrir “{}”?").replace("{}", &it.name),
+                &tr("Ele é um programa ou instalador e pode fazer alterações neste computador."),
+                &tr("Abrir"),
+                &tr("Cancelar"),
+                &tr("Abrir como Administrador"),
+                Box::new(move |r| match r {
+                    1 => shell::abrir(None, &p, "", &d, SW_SHOWNORMAL),
+                    2 => shell::abrir(Some("runas"), &p, "", &d, SW_SHOWNORMAL),
+                    _ => {}
+                }),
+                &icone,
+            );
+            return;
+        }
+    }
     shell::abrir(None, &it.path, "", &parent(&it.path), SW_SHOWNORMAL);
 }
 fn open_selection() {
@@ -2204,9 +2277,13 @@ fn open_selection() {
     }
 }
 fn file_op(f: impl FnOnce(&IFileOperation) -> Result<()>) -> Result<bool> {
+    file_op_em(dono_operacoes(), f)
+}
+/// a operação com a dona já escolhida (serve fora da thread da interface: a dona é criada nela)
+fn file_op_em(dono: HWND, f: impl FnOnce(&IFileOperation) -> Result<()>) -> Result<bool> {
     unsafe {
         let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-        op.SetOwnerWindow(dono_operacoes())?;
+        op.SetOwnerWindow(dono)?;
         f(&op)?;
         op.PerformOperations()?;
         Ok(!op.GetAnyOperationsAborted()?.as_bool())
@@ -2234,19 +2311,32 @@ fn delete_selection(permanent: bool) {
     if paths.is_empty() {
         return;
     }
-    let r = file_op(|op| unsafe {
-        op.SetOperationFlags(if permanent { FOF_WANTNUKEWARNING } else { FILEOPERATION_FLAGS(FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0 | FOF_NOCONFIRMATION.0) })?;
-        for p in &paths {
-            if let Ok(si) = SHCreateItemFromParsingName::<_, _, IShellItem>(pc(&wz(p)), None) {
-                op.DeleteItem(&si, None)?;
+    // GitHub #199: a operação roda numa thread própria (STA). Na thread da interface o PerformOperations segurava a mesa,
+    // o Dock e a barra (o mesmo processo) até o último arquivo chegar na Lixeira; e com a interface parada o progresso
+    // do Mac (progresso.rs, que também roda nela) não tinha como trocar a janela do Windows.
+    let dono = dono_operacoes().0 as isize;
+    let n = paths.len();
+    std::thread::spawn(move || unsafe {
+        let ci = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let r = file_op_em(HWND(dono as *mut _), |op| {
+            // FOF_WANTNUKEWARNING também na Lixeira: o que não cabe nela (grande demais, disco sem Lixeira) pergunta antes
+            // de apagar de vez, em vez de sumir calado por causa do FOF_NOCONFIRMATION
+            op.SetOperationFlags(if permanent { FOF_WANTNUKEWARNING } else { FILEOPERATION_FLAGS(FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0) })?;
+            for p in &paths {
+                if let Ok(si) = SHCreateItemFromParsingName::<_, _, IShellItem>(pc(&wz(p)), None) {
+                    op.DeleteItem(&si, None)?;
+                }
             }
+            Ok(())
+        });
+        if ci.is_ok() {
+            CoUninitialize();
         }
-        Ok(())
+        log!("mesa: {n} item(ns) {} ({:?})", if permanent { "apagados" } else { "para a Lixeira" }, r.as_ref().map(|_| ()));
+        if r.is_ok_and(|feito| feito) && !permanent {
+            shell::na_interface(Box::new(|| shell::sound("move_to_trash")));
+        }
     });
-    if r.is_ok() && !permanent {
-        shell::sound("move_to_trash");
-    }
-    log!("mesa: {} item(ns) {} ({:?})", paths.len(), if permanent { "apagados" } else { "para a Lixeira" }, r.map(|_| ()));
 }
 fn new_folder(client: POINT) {
     let st = s();
@@ -2261,17 +2351,26 @@ fn new_folder(client: POINT) {
         log!("mesa: ERRO criando pasta ({e})");
         return;
     }
+    esquece_lugar(&p);
     let (c, r) = cell_at(client);
     st.drop_hint = POINT { x: c, y: r };
     st.drop_hint_at = unsafe { GetTickCount() };
     st.rename_after = lower(&p);
     reload();
 }
+/// o item criado agora nasce onde foi o clique, não no lugar guardado de um item antigo apagado com o mesmo nome
+fn esquece_lugar(p: &str) {
+    let st = s();
+    let k = lower(p);
+    st.pos.remove(&k);
+    st.off.remove(&k);
+}
 /// Novo Arquivo › (issue #454): o arquivo do tipo escolhido no lugar do clique, já com o nome em edição
 fn new_file(client: POINT, t: &comum::novoarq::Tipo) {
     let st = s();
     match comum::novoarq::criar(&st.user_desk, t) {
         Ok(p) => {
+            esquece_lugar(&p);
             let (c, r) = cell_at(client);
             st.drop_hint = POINT { x: c, y: r };
             st.drop_hint_at = unsafe { GetTickCount() };
@@ -2705,6 +2804,31 @@ impl IDropTarget_Impl for DeskDrop_Impl {
         Ok(())
     }
 }
+/// GitHub #165: sem imagem no arraste, o Windows montava a dele (o ícone do sistema num quadro branco e o "Mover").
+/// Vai o ícone que a mesa já desenhou (BGRA pré-multiplicado, o que o IDragSourceHelper espera), preso no ponto onde
+/// foi pego. Sem o DSH_ALLOWDROPDESCRIPTIONTEXT o Windows também não escreve o "Mover" embaixo, como no Mac.
+unsafe fn imagem_do_arraste(obj: &IDataObject, it: &Item, grab: POINT, lado: f32) {
+    let (w, h) = (it.iw as i32, it.ih as i32);
+    if w <= 0 || h <= 0 || it.px.len() < (w * h * 4) as usize {
+        return; // o ícone ainda não carregou: fica a imagem do Windows
+    }
+    let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) else { return };
+    let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let Ok(hb) = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { return };
+    if bits.is_null() {
+        let _ = DeleteObject(hb);
+        return;
+    }
+    std::ptr::copy_nonoverlapping(it.px.as_ptr(), bits as *mut u8, (w * h * 4) as usize);
+    // o ponto pego vem na caixa do ícone (lado x lado na tela); o desenho tem w x h
+    let f = if lado > 0.0 { w as f32 / lado } else { 1.0 };
+    let off = POINT { x: ((grab.x as f32 * f) as i32).clamp(0, w - 1), y: ((grab.y as f32 * f) as i32).clamp(0, h - 1) };
+    let di = SHDRAGIMAGE { sizeDragImage: SIZE { cx: w, cy: h }, ptOffset: off, hbmpDragImage: hb, crColorKey: COLORREF(0xFFFFFFFF) };
+    if helper.InitializeFromBitmap(&di, obj).is_err() {
+        let _ = DeleteObject(hb); // o helper só fica com o bitmap se aceitar
+    }
+}
 fn start_drag(idx: usize) {
     let st = s();
     let Some(p) = primary() else { return };
@@ -2720,7 +2844,10 @@ fn start_drag(idx: usize) {
         let _ = GetCursorPos(&mut c);
         let ib = icon_box(&st.items[idx]);
         st.grab = POINT { x: c.x - p.r.left - ib.left as i32, y: c.y - p.r.top - ib.top as i32 };
+        imagem_do_arraste(&obj, &st.items[idx], st.grab, ib.right - ib.left);
+        arrastando(true);
         let _ = SHDoDragDrop(p.h, &obj, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+        arrastando(false);
     }
     st.drag_src = false;
     st.drag_anchor = -1;
@@ -2762,8 +2889,10 @@ fn item_menu(h: HWND, screen: POINT, idx: usize) {
         return;
     }
     if r.extra == 2 {
-        let n = comum::novoarq::fixar_no_launchpad(&paths);
-        log!("mesa: {n} de {} itens adicionados ao Launchpad", paths.len());
+        match comum::novoarq::fixar_no_launchpad(&paths) {
+            Ok(n) => log!("mesa: {n} de {} itens adicionados ao Launchpad", paths.len()),
+            Err(e) => log!("mesa: não gravou o Launchpad ({e})"),
+        }
         return;
     }
     if r.chosen || r.rename {
@@ -3188,6 +3317,7 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             } else {
                 focus_wallpaper_host(host);
             }
+            st.ctx_dono = host; // a frente ficou com o papel de parede: o menu abre com ele de dona (ctxmenu exige dona na frente)
             if !is_primary {
                 return LRESULT(0);
             }
@@ -3226,10 +3356,12 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             if i >= 0 && st.items[i as usize].stack {
                 i = -1; // pilha: o menu da mesa (com "Usar Pilhas")
             }
+            let dono = std::mem::take(&mut st.ctx_dono);
+            let dono = if dono.0.is_null() { h } else { dono };
             if i >= 0 {
-                item_menu(h, sp, i as usize);
+                item_menu(dono, sp, i as usize);
             } else {
-                background_menu(h, sp);
+                background_menu(dono, sp);
             }
             return LRESULT(0);
         }
@@ -3334,6 +3466,15 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             }
             return LRESULT(0);
         }
+        // Alt+F4 com a mesa na frente (Discord, build-69): o DefWindowProc virava SC_CLOSE -> WM_CLOSE -> DestroyWindow,
+        // a janela da mesa sumia com todos os ícones e só o 2º Alt+F4 (já no Progman do Explorador) abria a "Desligar o
+        // Windows", que piscava antes do alerta do Mac. Agora a mesa nunca fecha: o Alt+F4 abre o Desligar daqui
+        // (desligar.rs). Quem destrói a mesa é o próprio Shell, com DestroyWindow direto
+        WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_CLOSE => {
+            crate::desligar::alt_f4_na_mesa();
+            return LRESULT(0);
+        }
+        WM_CLOSE => return LRESULT(0),
         WM_DESTROY => {
             if is_primary {
                 let _ = RevokeDragDrop(h);
@@ -3878,9 +4019,9 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LR
                 let _ = SHChangeNotification_Unlock(lock);
             }
             if ev & (SHCNE_ASSOCCHANGED.0 | SHCNE_UPDATEIMAGE.0) as i32 != 0 {
-                forget_icons();
-                queue_icons();
-                redraw();
+                // o Lixo cheio/vazio manda UPDATEIMAGE a cada exclusão: apagar os ícones fazia a mesa inteira sumir por um
+                // instante até eles voltarem. Os antigos ficam na tela até os novos chegarem
+                renova_icones();
             }
             reload_logo(h);
             return LRESULT(0);
@@ -3940,6 +4081,9 @@ fn show_desktop_toggle() {
     unsafe {
         if !st.shown.iter().any(|h| IsWindow(*h).as_bool() && IsIconic(*h).as_bool()) {
             st.shown.clear();
+        }
+        if st.shown.is_empty() && crate::revelar::toggle() {
+            return;
         }
         if !st.shown.is_empty() {
             // devolve de trás para a frente: a que estava na frente termina na frente
@@ -4009,6 +4153,7 @@ fn show_desktop_toggle() {
             TRUE
         }
         let mode = if host.0.is_null() { SW_MINIMIZE } else { SW_SHOWMINNOACTIVE };
+        crate::genio::pause(1200); // todas de uma vez, sem o gênio (várias animações juntas travavam com Win+D repetido)
         let _ = EnumWindows(Some(cb), LPARAM(mode.0 as isize));
     }
 }
@@ -4154,6 +4299,10 @@ pub fn settings_changed() {
     if aj >= 0 && aj != discos_aj() && primary().is_some() {
         DISCOS_SUJO.store(true, Ordering::Relaxed);
         reload();
+    }
+    let ne = nome_escuro() as u8;
+    if NOME_ESCURO.swap(ne, Ordering::Relaxed) != ne && primary().is_some() {
+        redraw();
     }
     if (shell::setting("mesa_pilhas", "0") == "1") != st.stacks && primary().is_some() {
         st.open_stacks.clear();
@@ -4381,6 +4530,8 @@ pub fn watchdog(args: &[String]) -> bool {
         };
         let mut done = false;
         // Shell travado: encerra e abre ele de novo (no lugar de devolver o Explorador)
+        // o novo Shell recebe --depois-de <pid>: com o PC ocupado o antigo pode levar mais de 5 s para sair e ainda segurar
+        // o mutex de instância única; sem isso o novo saía calado e ficava sem Shell nenhum
         let restart = |why: &str, done: &mut bool| {
             vlog(why);
             let killed = TerminateProcess(proc_, 1).is_ok();
@@ -4391,7 +4542,7 @@ pub fn watchdog(args: &[String]) -> bool {
             }
             let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); // o ponteiro pode ter ficado grande
             std::thread::sleep(std::time::Duration::from_millis(500));
-            if std::process::Command::new(&exe).current_dir(parent(&exe)).spawn().is_ok() {
+            if std::process::Command::new(&exe).arg("--depois-de").arg(pid.to_string()).current_dir(parent(&exe)).spawn().is_ok() {
                 vlog("Shell aberto de novo");
             } else {
                 vlog("não consegui abrir o Shell de novo; abrindo o Explorador");
@@ -4466,6 +4617,8 @@ pub fn watchdog(args: &[String]) -> bool {
             let _ = RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F11.0 as u32);
             let hs = [ev, proc_];
             let mut hung_since = 0u32;
+            let mut arraste = HANDLE::default();
+            let mut arraste_desde = 0u32;
             loop {
                 r = MsgWaitForMultipleObjects(Some(&hs), false, 1000, QS_ALLINPUT);
                 if r == WAIT_OBJECT_0 || r.0 == WAIT_OBJECT_0.0 + 1 {
@@ -4486,6 +4639,25 @@ pub fn watchdog(args: &[String]) -> bool {
                     hung_since = 0;
                 }
                 last_loop = now;
+                // arraste de arquivo em andamento (até 2 min): a thread está no laço do Windows, não travada
+                if arraste.is_invalid() {
+                    arraste = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pc(&wz(&format!("SequoiaShellArraste-{pid}")))).unwrap_or_default();
+                }
+                if !arraste.is_invalid() && WaitForSingleObject(arraste, 0) == WAIT_OBJECT_0 {
+                    if arraste_desde == 0 {
+                        arraste_desde = now;
+                    }
+                    if now.wrapping_sub(arraste_desde) < 120_000 {
+                        pulse_since = now;
+                        hung_since = 0;
+                        if !pulse.is_null() {
+                            last_pulse = std::ptr::read_volatile(pulse);
+                        }
+                        continue;
+                    }
+                } else {
+                    arraste_desde = 0;
+                }
                 // pulso parado há 20 s: a interface está presa, mesmo respondendo a mensagens
                 if pulse.is_null() {
                     if pulse_map.is_invalid() {
@@ -4564,7 +4736,7 @@ pub fn watchdog(args: &[String]) -> bool {
                     let caiu = (codigo & 0xF000_0000) == 0xC000_0000 || codigo == 3;
                     if lived > 30.0 && (caiu || (winlogon_is_ours() && GetShellWindow().0.is_null())) {
                         vlog("reiniciando o Shell após queda");
-                        if std::process::Command::new(&exe).current_dir(parent(&exe)).spawn().is_err() && GetShellWindow().0.is_null() {
+                        if std::process::Command::new(&exe).arg("--depois-de").arg(pid.to_string()).current_dir(parent(&exe)).spawn().is_err() && GetShellWindow().0.is_null() {
                             start_explorer("vigia: o Shell não reabriu");
                         }
                     } else if GetShellWindow().0.is_null() {
@@ -4577,6 +4749,74 @@ pub fn watchdog(args: &[String]) -> bool {
             let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: pulse as *mut _ });
         }
         for h in [pulse_map, proc_, ev] {
+            if !h.is_invalid() {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    true
+}
+// ---------------------------------------------------------------------------
+// Vigia da partida: o vigia da mesa só começa no fim da partida (mesa::start). Se o Shell registrado como shell do
+// Windows caísse, travasse ou desistisse antes disso (Direct2D indisponível, janelas não criadas, pânico), ninguém
+// abria o Explorador e a tela ficava preta até reiniciar o PC. Este ajudante nasce logo no começo e só cuida disso.
+fn nome_pronta(pid: u32) -> Vec<u16> {
+    wz(&format!("SequoiaShellPartidaPronta-{pid}"))
+}
+/// no começo da partida: com o Shell registrado no Winlogon e sem Explorador, abre o vigia da partida
+pub fn vigia_partida_inicia() {
+    if shell::foto() || !winlogon_is_ours() || !explorer_progman().0.is_null() {
+        return;
+    }
+    unsafe {
+        let pid = GetCurrentProcessId();
+        // o evento fica aberto até o Shell sair (o vigia o abre pelo nome)
+        let _ = CreateEventW(None, true, false, pc(&nome_pronta(pid)));
+        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new(&exe).arg("--vigia-partida").arg(pid.to_string()).creation_flags(0x0800_0000).spawn();
+    }
+}
+/// fim da partida (o vigia da mesa já está de pé): o vigia da partida sai
+pub fn vigia_partida_pronta() {
+    unsafe {
+        if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, pc(&nome_pronta(GetCurrentProcessId()))) {
+            let _ = SetEvent(h);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+/// WacOSShell.exe --vigia-partida <pid>: o Shell saiu antes de ficar pronto, ou ficou 2 min sem ficar pronto, e não há
+/// Explorador: abre o Explorador (encerrando o Shell preso) para a tela não ficar preta
+pub fn vigia_partida(args: &[String]) -> bool {
+    let Some(i) = args.iter().position(|a| a == "--vigia-partida") else { return false };
+    let pid: u32 = args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(0);
+    unsafe {
+        let Ok(proc_) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) else { return true };
+        let pronta = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pc(&nome_pronta(pid))).unwrap_or_default();
+        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let log_path = format!("{}\\shell.log", parent(&exe));
+        let vlog = |t: &str| {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(&log_path) {
+                let st = GetLocalTime();
+                let _ = writeln!(f, "{:02}:{:02}:{:02} vigia da partida: {t}", st.wHour, st.wMinute, st.wSecond);
+            }
+        };
+        let r = if pronta.is_invalid() { WaitForSingleObject(proc_, 120_000) } else { WaitForMultipleObjects(&[pronta, proc_], false, 120_000) };
+        let saiu = if pronta.is_invalid() { r == WAIT_OBJECT_0 } else { r.0 == WAIT_OBJECT_0.0 + 1 };
+        let pronto = !pronta.is_invalid() && r == WAIT_OBJECT_0;
+        if !pronto && GetSystemMetrics(SM_SHUTTINGDOWN) == 0 && explorer_progman().0.is_null() {
+            if saiu {
+                vlog("o Shell saiu antes de terminar a partida; abrindo o Explorador");
+            } else {
+                vlog("o Shell não terminou a partida em 2 min; encerrando e abrindo o Explorador");
+                let _ = TerminateProcess(proc_, 1);
+                WaitForSingleObject(proc_, 5000);
+            }
+            start_explorer("vigia da partida");
+        }
+        for h in [pronta, proc_] {
             if !h.is_invalid() {
                 let _ = CloseHandle(h);
             }
@@ -4652,6 +4892,7 @@ fn papel_do_windows(key: &mut usize) -> Option<(RECT, Option<(i32, i32, Vec<u8>)
                     (p.w, p.h) = (ww, hh);
                     p.ver += 1;
                     p.sinal = sinal;
+                    crate::backdrop::rg::papel_novo(); // o vidro real remonta o fundo com o papel novo
                 }
                 p.montando = false;
                 drop(p);

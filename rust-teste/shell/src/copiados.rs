@@ -45,6 +45,45 @@ const LISTA_W: f32 = 300.0;
 const LINHA_H: f32 = 40.0;
 const PAD: f32 = 8.0;
 
+const WM_LIVE_TEXT: u32 = WM_APP + 92;
+static RECOGNIZED: Mutex<Option<(u32,String)>> = Mutex::new(None);
+static READING: AtomicBool = AtomicBool::new(false);
+
+// Read once on explicit request. Never overwrite another clipboard update.
+pub(crate) fn live_text() {
+    let owner = WND.load(Ordering::Relaxed);
+    if owner == 0 || READING.swap(true,Ordering::AcqRel) { return; }
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    std::thread::spawn(move || {
+        com_na_thread();
+        let data = unsafe {
+            let mut bytes = Vec::new();
+            if OpenClipboard(HWND::default()).is_ok() {
+                if GetClipboardSequenceNumber() == sequence {
+                    if let Ok(handle) = GetClipboardData(8) {
+                        let h = HGLOBAL(handle.0);
+                        let len = GlobalSize(h);
+                        if (40..=MAX_DIB).contains(&len) {
+                            let ptr = GlobalLock(h) as *const u8;
+                            if !ptr.is_null() {
+                                bytes.extend_from_slice(std::slice::from_raw_parts(ptr,len));
+                                let _ = GlobalUnlock(h);
+                            }
+                        }
+                    }
+                }
+                let _ = CloseClipboard();
+            }
+            bytes
+        };
+        let text = dib_bgra(&data).and_then(|(w,h,pixels)| comum::live_text::recognize(&pixels,w,h))
+            .unwrap_or_default().join("\r\n");
+        if let Ok(mut result) = RECOGNIZED.lock() { *result = Some((sequence,text)); }
+        if unsafe { PostMessageW(HWND(owner as _),WM_LIVE_TEXT,WPARAM(0),LPARAM(0)) }.is_err() {
+            READING.store(false,Ordering::Release);
+        }
+    });
+}
 const WM_CP_ABRIR: u32 = WM_APP + 90;
 const WM_CP_MUDOU: u32 = WM_APP + 91;
 const T_LER: usize = 1;
@@ -191,16 +230,23 @@ fn le_indice(t: &str) -> Vec<Item> {
     v.truncate(MAX_ITENS);
     v
 }
+// escrita volátil: o compilador não pode descartar a limpeza antes de liberar o buffer
+unsafe fn limpar_temporario(p: *mut u8, n: usize) {
+    for i in 0..n {
+        std::ptr::write_volatile(p.add(i), 0);
+    }
+}
 /// grava numa thread; várias mudanças seguidas viram uma gravação só (a mais nova)
 fn salva() {
     if shell::foto() {
         return;
     }
-    let texto = serializa(&ITENS.lock().unwrap());
+    let mut texto = serializa(&ITENS.lock().unwrap());
     let minha = GRAVACAO.fetch_add(1, Ordering::Relaxed) + 1;
     std::thread::spawn(move || unsafe {
         let _g = GRAVANDO.lock().unwrap();
         if minha != GRAVACAO.load(Ordering::Relaxed) {
+            limpar_temporario(texto.as_mut_ptr(), texto.len());
             return;
         }
         let path = pasta().join("indice.bin");
@@ -209,12 +255,16 @@ fn salva() {
             return;
         }
         let mut all: Vec<u16> = texto.encode_utf16().collect();
+        limpar_temporario(texto.as_mut_ptr(), texto.len());
         let inb = CRYPT_INTEGER_BLOB { cbData: (all.len() * 2) as u32, pbData: all.as_mut_ptr() as *mut u8 };
         let mut out = CRYPT_INTEGER_BLOB::default();
-        if CryptProtectData(&inb, w!("WacOS"), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).is_err() {
+        let protegeu = CryptProtectData(&inb, w!("WacOS"), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).is_ok();
+        limpar_temporario(inb.pbData, inb.cbData as usize);
+        if !protegeu {
             return;
         }
         let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        limpar_temporario(out.pbData, out.cbData as usize);
         let _ = LocalFree(HLOCAL(out.pbData as *mut _));
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
@@ -240,9 +290,11 @@ fn carrega() {
             return;
         }
         let w_ = std::slice::from_raw_parts(out.pbData as *const u16, out.cbData as usize / 2);
-        let t = String::from_utf16_lossy(w_);
+        let mut t = String::from_utf16_lossy(w_);
+        limpar_temporario(out.pbData, out.cbData as usize);
         let _ = LocalFree(HLOCAL(out.pbData as *mut _));
         let lidos = le_indice(&t);
+        limpar_temporario(t.as_mut_ptr(), t.len());
         let imgs: Vec<u64> = lidos.iter().filter(|i| matches!(i.tipo, Tipo::Imagem { .. })).map(|i| i.id).collect();
         {
             // o que já foi copiado desde que ligou fica na frente
@@ -704,7 +756,7 @@ struct Pal {
 /// as cores do Spotlight (spotlight.rs, colors/tahoe_tint): o painel parece parte dele
 fn cores() -> Pal {
     if liquid::golden() {
-        return Pal { tinta: col(0.09, 0.07, 0.06, 0.62), texto: col(1.0, 1.0, 1.0, 0.95), texto2: col(1.0, 1.0, 1.0, 0.55), linha: col(1.0, 1.0, 1.0, 0.10), sel: col(0.04, 0.45, 0.96, 1.0) };
+        return Pal { tinta: col(0.09, 0.07, 0.06, 0.62), texto: col(1.0, 1.0, 1.0, 0.95), texto2: col(1.0, 1.0, 1.0, 0.55), linha: col(1.0, 1.0, 1.0, 0.10), sel: crate::ui::destaque_ou(col(0.04, 0.45, 0.96, 1.0)) };
     }
     let dark = ui::dark();
     let tinta = if liquid::on() {
@@ -719,9 +771,9 @@ fn cores() -> Pal {
         col(0.97, 0.97, 0.98, 0.62)
     };
     if dark {
-        Pal { tinta, texto: col(1.0, 1.0, 1.0, 0.92), texto2: col(1.0, 1.0, 1.0, 0.50), linha: col(1.0, 1.0, 1.0, 0.10), sel: col(0.04, 0.40, 0.86, 1.0) }
+        Pal { tinta, texto: col(1.0, 1.0, 1.0, 0.92), texto2: col(1.0, 1.0, 1.0, 0.50), linha: col(1.0, 1.0, 1.0, 0.10), sel: crate::ui::destaque_ou(col(0.04, 0.40, 0.86, 1.0)) }
     } else {
-        Pal { tinta, texto: col(0.0, 0.0, 0.0, 0.86), texto2: col(0.0, 0.0, 0.0, 0.48), linha: col(0.0, 0.0, 0.0, 0.10), sel: col(0.04, 0.45, 0.93, 1.0) }
+        Pal { tinta, texto: col(0.0, 0.0, 0.0, 0.86), texto2: col(0.0, 0.0, 0.0, 0.48), linha: col(0.0, 0.0, 0.0, 0.10), sel: crate::ui::destaque_ou(col(0.04, 0.45, 0.93, 1.0)) }
     }
 }
 fn escuro() -> bool {
@@ -1123,6 +1175,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
         (x / st.k, y / st.k)
     };
     match m {
+        WM_LIVE_TEXT => {
+            READING.store(false,Ordering::Release);
+            if let Some((seq,text)) = RECOGNIZED.lock().ok().and_then(|mut slot| slot.take()) {
+                let ok = !text.is_empty() && GetClipboardSequenceNumber() == seq && clipboard_set_text(h,&text);
+                crate::ilha::aviso(match (idioma::code(),ok) {
+                    ("es",true) => "Texto copiado", ("es",false) => "No se ha copiado texto",
+                    (_,true) => "Text copied", _ => "No text copied",
+                });
+            }
+            return LRESULT(0);
+        }
         WM_CP_ABRIR => {
             abre();
             return LRESULT(0);

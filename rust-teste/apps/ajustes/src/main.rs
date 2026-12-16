@@ -12,6 +12,7 @@ mod acessibilidade;
 mod accessibility_keyboard;
 mod excluidas;
 mod modelo;
+mod navigation;
 mod paginas;
 mod paginas2;
 mod paginas3;
@@ -39,7 +40,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use comum::app2d::{self, d2d, dw};
 use comum::campo::TextField;
@@ -69,7 +70,8 @@ use modelo::*;
 use paginas::*;
 use paginas3::{open_update_page, sidebar_index_for, sidebar_items, symbol_for};
 
-const SIDE_GAP: f32 = 12.0;
+const SIDE_GAP: f32 = 28.0;
+const T_INDEX: usize = 0x534D;
 const SEARCH_H: f32 = 28.0;
 const ACCOUNT_H: f32 = 50.0;
 const PAD: f32 = 20.0;
@@ -203,6 +205,9 @@ enum H {
     Back,
     Fwd,
     Search,
+    Pin,
+    Sections,
+    ClearSearch,
     Side,
     Account,
     Row,
@@ -229,6 +234,7 @@ fn hit(kind: H, r: RectF, a: i32, b: i32) -> Hit {
 }
 #[derive(Clone)]
 struct Entry {
+    scroll: f32,
     side: i32,
     /// subpáginas abertas a partir da página da barra lateral
     stack: Vec<(String, Builder)>,
@@ -316,6 +322,12 @@ struct App {
     slider_preview: Option<f32>,
     toggle_anim: HashMap<String, (std::time::Instant, bool)>,
     side_visible: Vec<usize>,
+    pinned: Vec<String>,
+    search_cursor: usize,
+    results: HashMap<usize, Destination>,
+    jump: Option<(usize, usize)>,
+    reveal_side: bool,
+    index_next: usize,
     barra_ate: u32,
     barra_hover: bool,
     barra_pega: f32,
@@ -533,7 +545,9 @@ pub fn push(title: &str, b: Builder) {
     if a().hist_at < 0 {
         return;
     }
+    remember_scroll();
     let mut e = a().hist[a().hist_at as usize].clone();
+    e.scroll = 0.0;
     e.stack.push((title.into(), b.clone()));
     let at = a().hist_at as usize;
     a().hist.truncate(at + 1);
@@ -653,8 +667,69 @@ fn half_disc(c: &Ctx, r: RectF, ink: Cor) {
 fn glass_rim(c: &Ctx, r: RectF, rad: f32, k: f32) {
     unsafe { comum::vidro::borda(&c.rt, r, rad, 1.0, c.dark, k, true, 1.0, -1.0, -1.0) }
 }
-/// quadradinho colorido com ícone branco (SF Symbol se houver)
-pub fn tile(c: &Ctx, r: RectF, glyph: u16, color: u32, symbol: &str) {
+fn settings_icons() -> &'static HashMap<String, String> {
+    static ICONS: OnceLock<HashMap<String, String>> = OnceLock::new();
+    ICONS.get_or_init(|| {
+        let dir = install_dir().join("icones").join("ajustes-mac");
+        std::fs::read_dir(dir).into_iter().flatten().filter_map(|entry| {
+            let path = entry.ok()?.path();
+            if !path.extension()?.eq_ignore_ascii_case("png") || !path.is_file() {
+                return None;
+            }
+            Some((path.file_stem()?.to_str()?.to_string(), path.to_str()?.to_string()))
+        }).collect()
+    })
+}
+
+fn personal_layout() -> bool {
+    golden() && !settings_icons().is_empty()
+}
+
+fn icon_path<'a>(icons: &'a HashMap<String, String>, id: &str, symbol: &str) -> Option<&'a str> {
+    icons.get(id).or_else(|| {
+        if symbol.is_empty() { None } else { icons.get(&format!("sym-{symbol}")) }
+    }).map(String::as_str)
+}
+
+fn draw_settings_icon(c: &Ctx, r: RectF, id: &str, symbol: &str) -> bool {
+    let Some(path) = icon_path(settings_icons(), id, symbol) else { return false };
+    let (mut dpi_x, mut dpi_y) = (0.0, 0.0);
+    unsafe { c.rt.GetDpi(&mut dpi_x, &mut dpi_y) };
+    let size = ((r.right - r.left) * dpi_x / 96.0).round().max(1.0) as u32;
+    let Some(bitmap) = bitmap_cached(format!("settings|{path}|{size}"), move || decode_pixels(path, size, true)) else {
+        return false;
+    };
+    unsafe { c.rt.DrawBitmap(&bitmap, Some(&r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+    true
+}
+
+fn dark_symbol_color(color: u32) -> Cor {
+    gg_rgb(match color {
+        C_BLUE => 0x3E8DEF,
+        C_GREEN => 0x65C965,
+        C_GRAY => 0x9A9A9F,
+        C_RED => 0xE4504B,
+        C_PINK => 0xE34860,
+        C_INDIGO => 0x6C78EE,
+        C_CYAN | C_TEAL => 0x6CCFEF,
+        C_PURPLE => 0xB26FEA,
+        C_ORANGE => 0xEE9A3C,
+        _ => {
+            let k = gg_rgb(color);
+            if 0.2126 * k.r + 0.7152 * k.g + 0.0722 * k.b < 0.25 {
+                0xF1F1F1
+            } else {
+                return col(k.r * 0.85 + 0.08, k.g * 0.85 + 0.08, k.b * 0.85 + 0.08, 1.0);
+            }
+        }
+    })
+}
+
+unsafe fn intelligence_gradient(c: &Ctx, r: RectF) -> Option<ID2D1LinearGradientBrush> {
+    gradient(c, &[(0.0, col(1.0, 0.78, 0.25, 1.0)), (0.3, col(1.0, 0.5, 0.2, 1.0)), (0.55, col(1.0, 0.3, 0.5, 1.0)), (0.78, col(0.7, 0.38, 1.0, 1.0)), (1.0, col(0.22, 0.52, 1.0, 1.0))], pt(r.left, r.top), pt(r.right, r.bottom))
+}
+
+pub fn tile(c: &Ctx, r: RectF, glyph: u16, color: u32, symbol: &str, id: &str) {
     let w_ = r.right - r.left;
     unsafe {
         // The Settings app tiles follow the app icon appearance setting.
@@ -668,28 +743,31 @@ pub fn tile(c: &Ctx, r: RectF, glyph: u16, color: u32, symbol: &str) {
             return;
         }
         if est == "escuro" || est == "tingido" {
-            let mut ink = col(1.0, 1.0, 1.0, 1.0);
-            if est == "escuro" {
-                fill_rr(c, r, w_ * 0.24, col(0.17, 0.17, 0.18, 1.0));
-                let k = gg_rgb(color);
-                ink = col((k.r * 1.15 + 0.08).min(1.0), (k.g * 1.15 + 0.08).min(1.0), (k.b * 1.15 + 0.08).min(1.0), 1.0);
+            let ink = if est == "escuro" {
+                if draw_settings_icon(c, r, id, symbol) {
+                    return;
+                }
+                let stops = [(0.0, gg_rgb(0x1F1F1E)), (1.0, gg_rgb(0x10100F))];
+                if let Some(bg) = gradient(c, &stops, pt(0.0, r.top), pt(0.0, r.bottom)) {
+                    c.rt.FillRoundedRectangle(&rr(r, w_ * 0.24, w_ * 0.24), &bg);
+                } else {
+                    fill_rr(c, r, w_ * 0.24, gg_rgb(0x171717));
+                }
+                dark_symbol_color(color)
             } else {
                 let acc = accent();
-                fill_rr(c, r, w_ * 0.24, if est == "tingido" {
-                    col(acc.r, acc.g, acc.b, if c.dark { 0.62 } else { 0.72 })
-                } else if c.dark {
-                    col(1.0, 1.0, 1.0, 0.14)
-                } else {
-                    col(1.0, 1.0, 1.0, 0.55)
-                });
+                fill_rr(c, r, w_ * 0.24, col(acc.r, acc.g, acc.b, if c.dark { 0.62 } else { 0.72 }));
                 glass_rim(c, r, w_ * 0.24, 1.0);
-                if est == "transparente" && !c.dark {
-                    ink = col(0.3, 0.3, 0.33, 1.0);
-                }
-            }
+                col(1.0, 1.0, 1.0, 1.0)
+            };
             let m = w_ * 0.19;
             c.br.SetColor(&ink);
-            if !symbol.is_empty() && simbolo::draw(&c.rt, symbol, rf(r.left + m, r.top + m, r.right - m, r.bottom - m), &brush(c)) {
+            let pen = if est == "escuro" && symbol == "apple.intelligence" {
+                intelligence_gradient(c, r).and_then(|g| g.cast().ok()).unwrap_or_else(|| brush(c))
+            } else {
+                brush(c)
+            };
+            if !symbol.is_empty() && simbolo::draw(&c.rt, symbol, rf(r.left + m, r.top + m, r.right - m, r.bottom - m), &pen) {
                 return;
             }
             if glyph == 1 {
@@ -701,17 +779,12 @@ pub fn tile(c: &Ctx, r: RectF, glyph: u16, color: u32, symbol: &str) {
             }
             return;
         }
-        if a().tahoe && est == "transparente" {
-            tile_clear(c, r, glyph, symbol); // Tahoe, estilo transparente: o símbolo na cor do texto, sem o quadradinho
-            return;
-        }
         // quadradinho com gradiente leve (mais claro em cima), como os ícones do Ajustes do Mac
         let apple_ai = symbol == "apple.intelligence";
         let base = gg_rgb(color);
         let top = col((base.r * 1.08 + 0.05).min(1.0), (base.g * 1.08 + 0.05).min(1.0), (base.b * 1.08 + 0.05).min(1.0), 1.0);
         let lg = if apple_ai {
-            // o degradê do Apple Intelligence, na diagonal
-            gradient(c, &[(0.0, col(1.0, 0.78, 0.25, 1.0)), (0.3, col(1.0, 0.5, 0.2, 1.0)), (0.55, col(1.0, 0.3, 0.5, 1.0)), (0.78, col(0.7, 0.38, 1.0, 1.0)), (1.0, col(0.22, 0.52, 1.0, 1.0))], pt(r.left, r.top), pt(r.right, r.bottom))
+            intelligence_gradient(c, r)
         } else {
             gradient(c, &[(0.0, top), (1.0, base)], pt(0.0, r.top), pt(0.0, r.bottom))
         };
@@ -760,9 +833,6 @@ fn tile_clear(c: &Ctx, r: RectF, glyph: u16, symbol: &str) {
         }
     }
 }
-fn tile_any(c: &Ctx, r: RectF, glyph: u16, color: u32, symbol: &str) {
-    tile(c, r, glyph, color, symbol);
-}
 
 // ================= imagens (miniaturas de fundo de tela, foto da conta, ícones do Leopard)
 struct BmpResult {
@@ -784,6 +854,34 @@ fn load_pixels(path: &str, max_px: u32) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
     }
+    decode_pixels(path, max_px, false)
+}
+
+fn icon_bounds(side: u32, pixels: &[u8]) -> Option<WICRect> {
+    if !(1..=1024).contains(&side) || pixels.len() != (side * side * 4) as usize {
+        return None;
+    }
+    let (mut left, mut top, mut right, mut bottom) = (side, side, 0, 0);
+    for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+        if pixel[3] < 128 {
+            continue;
+        }
+        let (x, y) = (i as u32 % side, i as u32 / side);
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + 1);
+        bottom = bottom.max(y + 1);
+    }
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let size = (right - left).max(bottom - top);
+    let x = (left + right).saturating_sub(size) / 2;
+    let y = (top + bottom).saturating_sub(size) / 2;
+    Some(WICRect { X: x.min(side - size) as i32, Y: y.min(side - size) as i32, Width: size as i32, Height: size as i32 })
+}
+
+fn decode_pixels(path: &str, max_px: u32, trim_icon: bool) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let p = wz(path);
@@ -791,10 +889,27 @@ fn load_pixels(path: &str, max_px: u32) -> Option<(u32, u32, Vec<u8>)> {
         let fr = dec.GetFrame(0).ok()?;
         let (mut w0, mut h0) = (0, 0);
         fr.GetSize(&mut w0, &mut h0).ok()?;
+        let source: IWICBitmapSource = if trim_icon {
+            if w0 != h0 || !(1..=1024).contains(&w0) {
+                return None;
+            }
+            let rgba = f.CreateFormatConverter().ok()?;
+            rgba.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+            let mut pixels = vec![0; (w0 * h0 * 4) as usize];
+            rgba.CopyPixels(std::ptr::null(), w0 * 4, &mut pixels).ok()?;
+            let bounds = icon_bounds(w0, &pixels)?;
+            let crop = f.CreateBitmapClipper().ok()?;
+            crop.Initialize(&rgba, &bounds).ok()?;
+            w0 = bounds.Width as u32;
+            h0 = bounds.Height as u32;
+            crop.cast().ok()?
+        } else {
+            fr.cast().ok()?
+        };
         let k = (max_px as f32 / w0.max(h0) as f32).min(1.0);
         let (w1, h1) = (((w0 as f32 * k) as u32).max(1), ((h0 as f32 * k) as u32).max(1));
         let sc = f.CreateBitmapScaler().ok()?;
-        sc.Initialize(&fr, w1, h1, WICBitmapInterpolationModeFant).ok()?;
+        sc.Initialize(&source, w1, h1, WICBitmapInterpolationModeFant).ok()?;
         let cv = f.CreateFormatConverter().ok()?;
         cv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
         let mut px = vec![0u8; (w1 * h1 * 4) as usize];
@@ -1001,7 +1116,11 @@ fn colors() -> Pal {
         p.group = if dark { col(1.0, 1.0, 1.0, 0.088) } else { col(0.0, 0.0, 0.0, 0.031) };
         p.divider = if dark { col(0.0, 0.0, 0.0, 0.5) } else { col(0.0, 0.0, 0.0, 0.06) };
         if a().win_active {
-            p.side_sel = accent();
+            p.side_sel = if dark && personal_layout() && setting("destaque", "azul") == "azul" {
+                gg_rgb(0x3478F6)
+            } else {
+                accent()
+            };
         }
         return p;
     }
@@ -1120,12 +1239,21 @@ fn show_page() {
     };
     let mut p = b();
     p.title = t;
+    if e.stack.is_empty() && !a().search.is_empty() { index_page(e.side as usize, &p); }
     a().page = Rc::new(p);
+}
+fn remember_scroll() {
+    if a().hist_at >= 0 {
+        let pos = a().scroll_s.pos.max(0.0);
+        a().hist[a().hist_at as usize].scroll = pos;
+    }
+    a().jump = None;
 }
 fn select_side(i: usize) {
     if i >= sidebar_items().len() {
         return;
     }
+    if !a().search.is_empty() { clear_search(); }
     if a().leo_all {
         // Leopard: abriu um painel
         a().leo_all = false;
@@ -1139,12 +1267,14 @@ fn select_side(i: usize) {
             return;
         }
     }
+    remember_scroll();
     let at = a().hist_at;
     a().hist.truncate((at + 1) as usize);
-    a().hist.push(Entry { side: i as i32, stack: Vec::new() });
+    a().hist.push(Entry { scroll: 0.0, side: i as i32, stack: Vec::new() });
     a().hist_at += 1;
     show_page();
     a().scroll_s.snap(0.0);
+    a().reveal_side = true;
     let id = sidebar_items()[i].id.clone();
     set_setting("ajustes_pagina", &id);
     invalidate();
@@ -1158,68 +1288,177 @@ fn go(delta: i32) {
     if to < 0 || to as usize >= a().hist.len() {
         return;
     }
+    remember_scroll();
+    if !a().search.is_empty() { clear_search(); }
     a().hist_at = to;
     show_page();
-    a().scroll_s.snap(0.0);
+    let side = a().hist[to as usize].side as usize;
+    a().reveal_side = true;
+    ensure_side_visible(side);
+    a().scroll_s.snap(a().hist[to as usize].scroll);
+    set_setting("ajustes_pagina", &sidebar_items()[side].id);
     invalidate();
 }
-// Issue #292: a busca só olhava o nome do painel e umas palavras-chave; "gênio" não achava a opção do efeito. Agora
-// cada painel é montado uma vez (na primeira busca) e entram no texto procurado os títulos dos grupos, os rótulos, as
-// descrições e as opções de cada linha, no português do código e na língua do WacOS.
-static SIDE_TEXTO: Global<Vec<Option<String>>> = Global::new(Vec::new());
-fn texto_do_painel(i: usize) -> String {
-    let items = sidebar_items();
-    let cache = SIDE_TEXTO.get();
-    if cache.len() != items.len() {
-        *cache = vec![None; items.len()];
-    }
-    if let Some(t) = &cache[i] {
-        return t.clone();
-    }
-    let mut t = String::new();
-    let mut add = |s: &str| {
-        if s.is_empty() {
-            return;
+#[derive(Clone, Default)]
+struct Destination {
+    caption: String,
+    link: Option<&'static str>,
+    row: Option<(usize, usize)>,
+}
+struct IndexedRow {
+    text: String,
+    label: String,
+    target: (usize, usize),
+}
+static INDEX: Global<Vec<Option<Vec<IndexedRow>>>> = Global::new(Vec::new());
+fn index_page(i: usize, page: &Page) {
+    let count = sidebar_items().len();
+    let cache = INDEX.get();
+    cache.resize_with(count, || None);
+    let mut rows = Vec::new();
+    for (gi, group) in page.groups.iter().enumerate() {
+        for (ri, r) in group.rows.iter().enumerate() {
+            let mut terms = String::new();
+            for label in [&group.title, &group.subtitle, &r.label, &r.detail, &r.button].into_iter().chain(r.options.iter()) {
+                if !label.is_empty() {
+                    terms.push(' ');
+                    terms.push_str(label);
+                    terms.push(' ');
+                    terms.push_str(&tr(label));
+                }
+            }
+            let label = if r.label.is_empty() || r.nota { &group.title } else { &r.label };
+            rows.push(IndexedRow { text: navigation::normalize(&terms), label: tr(label), target: (gi, ri) });
         }
-        t.push(' ');
-        t.push_str(s);
-        let tr_ = tr(s);
-        if tr_ != s {
-            t.push(' ');
-            t.push_str(&tr_);
+    }
+    cache[i] = Some(rows);
+}
+fn index_step(h: HWND) {
+    // Builders use the UI apartment. Spread the cold search over separate messages.
+    let count = sidebar_items().len();
+    while !a().search.is_empty() && a().index_next < count {
+        let i = a().index_next;
+        a().index_next += 1;
+        if INDEX.get().get(i).is_some_and(Option::is_some) { continue; }
+        let build = sidebar_items()[i].build.clone();
+        let pg = build();
+        index_page(i, &pg);
+        refresh_results();
+        invalidate();
+        return;
+    }
+    unsafe { let _ = KillTimer(h, T_INDEX); }
+}
+fn side_group(i: usize) -> i32 {
+    let it = &sidebar_items()[i];
+    if a().pinned.contains(&it.id) { -1 } else { it.group }
+}
+fn toggle_pin() {
+    if a().hist_at < 0 { return; }
+    let i = a().hist[a().hist_at as usize].side as usize;
+    let id = sidebar_items()[i].id.clone();
+    if id == "conta" { return; }
+    if a().pinned.contains(&id) { a().pinned.retain(|p| p != &id); }
+    else { a().pinned.push(id); }
+    set_setting("settings_pinned", &a().pinned.join(","));
+    update_side_visible();
+    ensure_side_visible(i);
+    invalidate();
+}
+fn refresh_results() {
+    use navigation::{aliases, matches, normalize};
+    let q = normalize(&a().search.string());
+    let mut order = Vec::new();
+    let mut results = HashMap::new();
+    let previous = a().side_visible.get(a().search_cursor).copied();
+    for (i, it) in sidebar_items().iter().enumerate() {
+        if a().search.is_empty() {
+            if it.id != "conta" { order.push((side_group(i), i)); }
+            continue;
         }
-    };
-    let pg = (items[i].build)();
-    for g in &pg.groups {
-        add(&g.title);
-        add(&g.subtitle);
-        for r in &g.rows {
-            add(&r.label);
-            add(&r.detail);
-            add(&r.button);
-            for o in &r.options {
-                add(o);
+        if q.is_empty() { continue; }
+        let name = normalize(&navigation::title(&it.id, &it.name));
+        let base = normalize(&format!("{} {} {} {}", name, it.name, it.keywords, aliases(&it.id)));
+        let mut dest = Destination::default();
+        let mut score = if q == name { 0 } else if name.starts_with(&q) { 1 } else if matches(&name, &q) { 2 } else if matches(&base, &q) { 5 } else { 10 };
+        if score > 1 {
+            for &(id, link, label, words) in navigation::LINKS {
+                if id != it.id { continue; }
+                let title = navigation::title(link, label);
+                let terms = normalize(&format!("{title} {words}"));
+                if matches(&terms, &q) && (q.len() > 2 || terms.starts_with(&q)) {
+                    dest.caption = title;
+                    dest.link = Some(link);
+                    score = 2;
+                    break;
+                }
             }
         }
+        if it.id == "ilha" && matches!(q.as_str(), "notch" | "isla dinamica" | "dynamic island") {
+            score = 0;
+        }
+        if score > 2 {
+            if let Some(Some(rows)) = INDEX.get().get(i) {
+                if let Some(r) = rows.iter().filter(|r| matches(&r.text, &q)).min_by_key(|r| !matches(&normalize(&r.label), &q)) {
+                    dest.caption = r.label.clone();
+                    dest.row = Some(r.target);
+                    score = if matches(&normalize(&r.label), &q) { 3 } else { 6 };
+                }
+            }
+        }
+        if score < 10 {
+            if dest.caption.is_empty() { dest.caption = navigation::heading(it.group).into(); }
+            results.insert(i, dest);
+            order.push((score, i));
+        }
     }
-    let t = t.to_lowercase();
-    SIDE_TEXTO.get()[i] = Some(t.clone());
-    t
+    order.sort_unstable();
+    a().side_visible = order.into_iter().map(|(_,i)| i).collect();
+    a().results = results;
+    if a().search_cursor > 0 {
+        a().search_cursor = a().side_visible.iter().position(|i| Some(*i) == previous).unwrap_or(0);
+    }
 }
 fn update_side_visible() {
-    let q = a().search.string().to_lowercase();
-    let n = sidebar_items().len();
-    a().side_visible = (0..n)
-        .filter(|&i| sidebar_items()[i].id != "conta") // é o cabeçalho da conta, no topo
-        .filter(|&i| {
-            if q.is_empty() {
-                return true;
+    a().search_cursor = 0;
+    a().reveal_side = a().search.is_empty();
+    a().side_s.snap(0.0);
+    a().index_next = 0;
+    refresh_results();
+    let h = window();
+    if !h.0.is_null() {
+        unsafe {
+            let _ = KillTimer(h, T_INDEX);
+            if navigation::normalize(&a().search.string()).len() >= 2 && !modo_foto() {
+                SetTimer(h, T_INDEX, 35, None);
             }
-            let it = &sidebar_items()[i];
-            let base = format!("{} {} {}", it.name, tr(&it.name), it.keywords).to_lowercase();
-            base.contains(&q) || texto_do_painel(i).contains(&q)
-        })
-        .collect();
+        }
+    }
+}
+fn clear_search() {
+    a().search.set_text("", false);
+    a().search_focus = false;
+    update_side_visible();
+    invalidate();
+}
+fn open_result(i: usize) {
+    let mut destination = a().results.get(&i).cloned().unwrap_or_default();
+    let query = navigation::normalize(&a().search.string());
+    if matches!(query.as_str(), "notch" | "isla dinamica" | "dynamic island") { destination.row = None; }
+    if !a().search.is_empty() { clear_search(); }
+    select_side(i);
+    if !query.is_empty() && destination.link.is_none() && !matches!(query.as_str(), "notch" | "isla dinamica" | "dynamic island") {
+        // Resolve against the live page: a toggle can have changed its row order since indexing.
+        index_page(i, &a().page);
+        destination.row = INDEX.get()[i].as_ref().and_then(|rows| rows.iter()
+            .filter(|r| navigation::matches(&r.text, &query))
+            .min_by_key(|r| !navigation::matches(&navigation::normalize(&r.label), &query))
+            .map(|r| r.target));
+    }
+    if let Some(link) = destination.link { w_mapa::abre_sub(link); }
+    else if let Some(row) = destination.row { a().jump = Some(row); }
+    ensure_side_visible(i);
+    invalidate();
 }
 
 // ================= Layout do conteúdo
@@ -1580,11 +1819,13 @@ fn draw_row(c: &Ctx, r: &Row, rr_: RectF, gi: usize, ri: usize) {
     if r.icon != 0 {
         let cy = if r.detail.is_empty() { (rr_.top + rr_.bottom) / 2.0 } else { rr_.top + 21.0 };
         let sym = symbol_for(&r.label);
-        if a().tahoe && setting("estilo_icones", "padrao") == "transparente" {
-            tile_clear(c, rf(x, cy - 11.0, x + 22.0, cy + 11.0), r.icon, &sym);
-        } else {
-            tile_any(c, rf(x, cy - 11.0, x + 22.0, cy + 11.0), r.icon, r.icon_color, &sym);
-        }
+        let id = match r.label.as_str() {
+            "VPN" => "vpn",
+            "AirDrop e Continuidade" => "sym-airplay.audio",
+            "Time Machine" => "sym-clock.arrow.trianglehead.counterclockwise.rotate.90",
+            _ => "",
+        };
+        tile(c, rf(x, cy - 11.0, x + 22.0, cy + 11.0), r.icon, r.icon_color, &sym, id);
         x += 32.0;
     }
     // área à direita (controle), para o rótulo não passar por cima
@@ -1752,12 +1993,23 @@ fn leo_popup_box(c: &Ctx, b: RectF, cy: f32) {
 }
 
 // ================= Barra lateral
+/// semaforos_direita=1: a faixa dos três botões é a da direita, com a mesma largura espelhada
+fn faixa_x(p: Ponto, x0: f32, x1: f32) -> bool {
+    let (cw, _) = client_dip();
+    if semaforo::direita() {
+        p.x >= cw - x1 && p.x < cw - x0
+    } else {
+        p.x >= x0 && p.x < x1
+    }
+}
 fn draw_lights(c: &Ctx) {
     let on = semaforo::pick([col(1.0, 0.373, 0.341, 1.0), col(0.996, 0.737, 0.18, 1.0), col(0.157, 0.784, 0.251, 1.0)], semaforo::Kind::Fill);
     let lit = a().win_active || a().hover_lights;
     let dark = a().dark;
+    let (cw, _) = client_dip();
     for k in 0..3 {
-        let p = pt(23.0 + k as f32 * 23.0, 25.0); // padrão do projeto: 14 pt, 23 entre centros
+        // padrão do projeto: 14 pt, 23 entre centros; semaforos_direita=1 espelha para a direita
+        let p = pt(semaforo::luz_x(k as i32, cw, 23.0, 23.0), 25.0);
         unsafe {
             fill_ellipse(c, p, 7.0, if lit {
                 on[k]
@@ -1827,13 +2079,20 @@ fn draw_search(c: &Ctx, pal: &Pal) {
     let tr_ = rf(sr.left + 26.0, sr.top, sr.right - 8.0, sr.bottom);
     if a().search.is_empty() && !a().search_focus {
         text(c, "Buscar", tr_, &a().f.body.clone(), pal.text3);
+        text_literal(c, "Ctrl K", rf(sr.right - 47.0, sr.top, sr.right - 5.0, sr.bottom), &a().f.small.clone(), pal.text2);
     } else {
         let caret = a().search_focus && caret_on();
         let mut f = std::mem::take(&mut a().search);
+        let tr_ = rf(tr_.left, tr_.top, tr_.right - if f.is_empty() { 0.0 } else { 20.0 }, tr_.bottom);
         draw_field(c, &mut f, &a().f.body.clone(), tr_, pal.text, col(c.accent.r, c.accent.g, c.accent.b, 0.35), caret);
         a().search = f;
     }
     a().hits.push(hit(H::Search, sr, -1, -1));
+    if !a().search.is_empty() {
+        let clear = rf(sr.right - 26.0, sr.top, sr.right, sr.bottom);
+        text_literal(c, "×", clear, &a().f.center.clone(), pal.text2);
+        a().hits.push(hit(H::ClearSearch, clear, -1, -1));
+    }
 }
 fn sidebar_clip(m: M, hh: f32) -> RectF {
     let top = m.search_y + SEARCH_H + 6.0;
@@ -1865,24 +2124,29 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
     // conta (no topo, como "Iniciar sessão com sua Conta Apple")
     if a().search.is_empty() {
         let inf = sistema::about();
+        // mesma coluna dos ícones da lista (centro = ícone) e o nome começa onde começa o texto dos itens
+        let row_l = if tahoe && !golden() { 13.0 } else { 10.0 };
+        let icon_cx = row_l + 8.0 + 10.0;
+        let text_x = icon_cx + 10.0 + 8.0;
         let ar = rf(10.0, y, m.side_w - 10.0, y + ACCOUNT_H);
-        let mc = pt(30.0, y + ACCOUNT_H / 2.0);
+        let mc = pt(icon_cx, y + ACCOUNT_H / 2.0);
+        let ra = 11.0;
         unsafe {
             match account_picture() {
-                Some(pic) if push_ellipse(c, mc, 17.0) => {
-                    c.rt.DrawBitmap(&pic, Some(&rf(mc.x - 17.0, mc.y - 17.0, mc.x + 17.0, mc.y + 17.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                Some(pic) if push_ellipse(c, mc, ra) => {
+                    c.rt.DrawBitmap(&pic, Some(&rf(mc.x - ra, mc.y - ra, mc.x + ra, mc.y + ra)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                     c.rt.PopLayer();
                 }
-                _ if modo_foto() => paginas::avatar_exemplo(c, mc, 17.0),
+                _ if modo_foto() => paginas::avatar_exemplo(c, mc, ra),
                 _ => {
-                    fill_ellipse(c, mc, 17.0, if dark { col(0.55, 0.55, 0.58, 1.0) } else { col(0.62, 0.62, 0.65, 1.0) });
-                    text(c, &g1(0xE77B), rf(mc.x - 17.0, mc.y - 17.0, mc.x + 17.0, mc.y + 17.0), &c.glyph, col(1.0, 1.0, 1.0, 1.0));
+                    fill_ellipse(c, mc, ra, if dark { col(0.55, 0.55, 0.58, 1.0) } else { col(0.62, 0.62, 0.65, 1.0) });
+                    text(c, &g1(0xE77B), rf(mc.x - ra, mc.y - ra, mc.x + ra, mc.y + ra), &c.glyph, col(1.0, 1.0, 1.0, 1.0));
                 }
             }
         }
-        text(c, &inf.full_name, rf(54.0, y + 8.0, m.side_w - 12.0, y + 26.0), &a().f.bold.clone(), pal.text);
+        text(c, &inf.full_name, rf(text_x, y + 8.0, m.side_w - 12.0, y + 26.0), &a().f.bold.clone(), pal.text);
         // como no Mac (pedido de 05/12/2026): "Conta Apple" embaixo do nome, sem falar em Windows
-        text(c, "Conta Apple", rf(54.0, y + 25.0, m.side_w - 12.0, y + 41.0), &a().f.body.clone(), pal.text2);
+        text(c, "Conta Apple", rf(text_x, y + 25.0, m.side_w - 12.0, y + 41.0), &a().f.body.clone(), pal.text2);
         a().hits.push(hit(H::Account, ar, -1, -1));
         y += ACCOUNT_H + 10.0;
     } else {
@@ -1892,14 +2156,22 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
     let mut last_group = -100;
     let side_f = a().f.side.clone();
     let searching = !a().search.is_empty();
-    for &i in &a().side_visible.clone() {
+    if searching && a().side_visible.is_empty() {
+        let empty = navigation::local("No settings found", "Sin resultados", "Nenhum resultado");
+        text(c, empty, rf(16.0, y, m.side_w - 12.0, y + 32.0), &side_f, pal.text2);
+        y += 32.0;
+    }
+    for (pos, &i) in a().side_visible.clone().iter().enumerate() {
         let it = &items[i];
-        if !searching && last_group != -100 && it.group != last_group {
+        let group = side_group(i);
+        if !searching && group != last_group {
+            text(c, navigation::heading(group), rf(16.0, y + 5.0, m.side_w - 12.0, y + SIDE_GAP), &a().f.small.clone(), pal.text2);
             y += SIDE_GAP;
         }
-        last_group = it.group;
-        let r = if tahoe && !golden() { rf(13.0, y, m.side_w - 8.0, y + m.side_row) } else { rf(10.0, y, m.side_w - 10.0, y + m.side_row) };
-        let sel = i as i32 == cur;
+        last_group = group;
+        let height = m.side_row + if searching { 16.0 } else { 0.0 };
+        let r = if tahoe && !golden() { rf(13.0, y, m.side_w - 8.0, y + height) } else { rf(10.0, y, m.side_w - 10.0, y + height) };
+        let sel = if searching { pos == a().search_cursor } else { i as i32 == cur };
         let sel_r = if golden() {
             8.0
         } else if tahoe {
@@ -1921,18 +2193,27 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         let sym = symbol_for(&it.name);
         a().tile_bare = true;
         // centrado na linha (28 no Sequoia, 32 no Tahoe: o ícone ficava 2 px acima do nome, issue #259)
-        let ty = y + (m.side_row - 20.0) / 2.0;
+        let ty = y + (height - 20.0) / 2.0;
         if tahoe && setting("estilo_icones", "padrao") == "transparente" {
             tile_clear(c, rf(14.0, ty, 34.0, ty + 20.0), it.glyph, &sym);
         } else {
-            tile(c, rf(14.0, ty, 34.0, ty + 20.0), it.glyph, it.color, &sym);
+            tile(c, rf(14.0, ty, 34.0, ty + 20.0), it.glyph, it.color, &sym, &it.id);
         }
         a().tile_bare = false;
-        text(c, &it.name, rf(42.0, y, m.side_w - 14.0, y + m.side_row), &side_f, if sel { pal.side_sel_text } else { pal.text });
+        text_literal(c, &navigation::title(&it.id, &it.name), rf(42.0, y, m.side_w - 14.0, y + m.side_row), &side_f, if sel { pal.side_sel_text } else { pal.text });
+        if searching {
+            if let Some(result) = a().results.get(&i) {
+                text_literal(c, &result.caption, rf(42.0, y + m.side_row - 5.0, m.side_w - 14.0, y + height - 2.0), &a().f.small.clone(), if sel { pal.side_sel_text } else { pal.text2 });
+            }
+        }
         a().hits.push(hit(H::Side, r, i as i32, -1));
-        y += m.side_row;
+        y += height;
     }
     a().side_h = y + side_scroll + 12.0 - m.account_y;
+    if a().reveal_side && !searching && cur >= 0 {
+        a().reveal_side = false;
+        ensure_side_visible(cur as usize);
+    }
     unsafe {
         c.rt.PopAxisAlignedClip();
         if let (Some(_), Some(d)) = (&sdc, &main_dc) {
@@ -2004,12 +2285,6 @@ fn draw_sheet(c: &Ctx, pal: &Pal) {
 // Desenho próprio do tema: janela cinza 232 sem barra lateral; barra "unified" de metal com o título em cima e, embaixo,
 // ◀ ▶ segmentados, "Mostrar Todos" e a busca em pílula. "Mostrar Todos" é a grade de painéis em faixas por categoria com
 // os ícones do 10.5 (icones\leopard\pref <id>.png); cada painel é um formulário com rótulos alinhados à direita.
-const LEO_CATS: [(&str, &[&str]); 4] = [
-    ("Pessoal", &["aparencia", "fundo", "protetor", "dock", "central", "ilha", "geral", "spotlight"]),
-    ("Hardware", &["telas", "som", "energia", "teclado", "mouse", "trackpad", "impressoras", "bluetooth"]),
-    ("Internet e Rede", &["rede", "wifi", "contas", "nuvem", "jogos"]),
-    ("Sistema", &["usuarios", "privacidade", "senha", "bloqueio", "acessibilidade", "inteligencia", "notificacoes", "foco", "tempo", "experimental"]),
-];
 fn leo_icon_path(id: &str) -> String {
     let dir = install_dir().join("icones\\leopard");
     let f = dir.join(format!("pref {id}.png"));
@@ -2178,7 +2453,7 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
     let mut y = top - rolo_px();
     let lf_b = a().f.lf_b.clone();
     let lf_sc = a().f.lf_sc.clone();
-    for (band, (name, ids)) in LEO_CATS.iter().filter_map(|(n, ids)| {
+    for (band, (name, ids)) in navigation::GROUPS.iter().filter_map(|&(en, es, pt, ids)| {
         let idx: Vec<usize> = ids.iter().filter_map(|id| {
             let i = sidebar_index_for(id);
             if i < 0 || (q && !a().side_visible.contains(&(i as usize))) {
@@ -2190,7 +2465,7 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
         if idx.is_empty() {
             None
         } else {
-            Some((*n, idx))
+            Some((navigation::local(en, es, pt), idx))
         }
     }).enumerate() {
         const PITCH: f32 = 84.0;
@@ -2214,7 +2489,7 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
                     c.rt.DrawBitmap(&b, Some(&rf(x + PITCH / 2.0 - 20.0, iy, x + PITCH / 2.0 + 20.0, iy + 40.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
             }
-            text(c, &tr(&items[i].name), rf(x + 2.0, iy + 42.0, x + PITCH - 2.0, iy + ROWH), &lf_sc, col(0.0, 0.0, 0.0, 0.85));
+            text(c, &navigation::title(&items[i].id, &items[i].name), rf(x + 2.0, iy + 42.0, x + PITCH - 2.0, iy + ROWH), &lf_sc, col(0.0, 0.0, 0.0, 0.85));
             a().hits.push(hit(H::Side, rf(x, iy, x + PITCH, iy + ROWH), i as i32, -1));
         }
         y += h;
@@ -2226,6 +2501,7 @@ fn leo_page(c: &Ctx, sw: f32, sh: f32, top: f32) {
     let wd = x1 - x0;
     let col_x = x0 + 170f32.max(wd * 0.38);
     let mut y = top + 18.0 - rolo_px();
+    let mut jump_y = None;
     let page = Rc::clone(&a().page);
     let (lf_b, lf_s) = (a().f.lf_b.clone(), a().f.lf_s.clone());
     for (gi, g) in page.groups.iter().enumerate() {
@@ -2255,6 +2531,7 @@ fn leo_page(c: &Ctx, sw: f32, sh: f32, top: f32) {
         for (ri, r) in g.rows.iter().enumerate() {
             let rh = r.height_for_width.as_ref().map_or_else(|| leo_row_h(r, x1 - col_x), |height| height(x1 - x0));
             let rr_ = rf(x0, y, x1, y + rh);
+            if a().jump == Some((gi, ri)) { jump_y = Some(y + rolo_px() - top - 30.0); }
             if rr_.bottom > top - 60.0 && rr_.top < sh + 60.0 {
                 leo_row(c, r, rr_, x0, col_x, gi, ri);
             }
@@ -2262,6 +2539,11 @@ fn leo_page(c: &Ctx, sw: f32, sh: f32, top: f32) {
         }
     }
     a().content_h = y + rolo_px() - top + 20.0;
+    a().jump = None;
+    if let Some(y) = jump_y {
+        a().scroll_s.snap(y.clamp(0.0, max_scroll()));
+        invalidate();
+    }
 }
 fn make_ctx(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &Pal) -> Ctx {
     let f = &a().f;
@@ -2291,11 +2573,15 @@ fn render_leopard(rt: &ID2D1RenderTarget) {
         leopard::metal(rt, rf(0.0, 0.0, sw, tool_h), a().win_active, false, true, 0.0);
     }
     let lf_t = a().f.lf_t.clone();
-    let title = if all { tr("Preferências do Sistema") } else { tr(&a().page.title) };
+    let title = if all { tr("Preferências do Sistema") } else {
+        let entry = &a().hist[a().hist_at as usize];
+        if entry.stack.is_empty() { navigation::title(&sidebar_items()[entry.side as usize].id, &a().page.title) }
+        else { tr(&a().page.title) }
+    };
     leo_text(&c, &title, rf(80.0, 0.0, sw - 80.0, 22.0), &lf_t, col(0.0, 0.0, 0.0, if a().win_active { 0.85 } else { 0.45 }), true);
     let on = semaforo::pick([col(1.0, 0.373, 0.341, 1.0), col(0.996, 0.737, 0.18, 1.0), col(0.157, 0.784, 0.251, 1.0)], semaforo::Kind::Fill);
     for k in 0..3 {
-        let p = pt(14.5 + k as f32 * 21.0, 11.0);
+        let p = pt(semaforo::luz_x(k as i32, sw, 14.5, 21.0), 11.0);
         unsafe {
             fill_ellipse(&c, p, 7.0, if a().win_active || a().hover_lights { on[k] } else { col(0.75, 0.75, 0.75, 1.0) });
             semaforo::gloss(rt, p, 7.0, &br);
@@ -2519,6 +2805,7 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
         let cc = make_ctx(&rt_c, &br, &pal);
         let clip_top = if cdc.is_some() { 0.0 } else { m.tool_h };
         rt_c.PushAxisAlignedClip(&rf(m.side_w + 0.5, clip_top, sw, sh), D2D1_ANTIALIAS_MODE_ALIASED);
+        let mut jump_y = None;
         let mut y = (if golden() { 64.5 } else { m.tool_h + 6.0 }) - rolo_px();
         let page = Rc::clone(&a().page);
         let (bold_f, small_f) = (a().f.bold.clone(), a().f.small.clone());
@@ -2571,6 +2858,7 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
             for (ri, r) in g.rows.iter().enumerate() {
                 let rh = row_height(r, wd);
                 let rr_ = rf(x0, ry, x1, ry + rh);
+                if a().jump == Some((gi, ri)) { jump_y = Some(ry + rolo_px() - m.tool_h - 36.0); }
                 if rr_.bottom > clip_top - 50.0 && rr_.top < sh + 50.0 {
                     if ri > 0 && g.boxed && !r.no_line {
                         cc.br.SetColor(&pal.line);
@@ -2583,6 +2871,12 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
             y += gh;
         }
         a().content_h = y + rolo_px() + 20.0 - m.tool_h;
+        if a().jump.take().is_some() {
+            if let Some(target) = jump_y {
+                a().scroll_s.snap(target.clamp(0.0, max_scroll()));
+                invalidate();
+            }
+        }
         rt_c.PopAxisAlignedClip();
         if let (Some(_), Some(d)) = (&cdc, &main_dc) {
             comum::tahoe::scene_end(0);
@@ -2621,9 +2915,37 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
         chev(m.side_w + 64.0, false, can_fwd);
         a().hits.push(hit(H::Back, rf(m.side_w + 14.0, 10.0, m.side_w + 44.0, 40.0), -1, -1));
         a().hits.push(hit(H::Fwd, rf(m.side_w + 50.0, 10.0, m.side_w + 80.0, 40.0), -1, -1));
+        let sections = a().page.groups.iter().filter(|g| !g.title.is_empty() && !g.rows.is_empty()).count() >= 2;
+        let right = if sections { sw - 138.0 } else { sw - 52.0 };
+        if sections {
+            let rect = rf(sw - 131.0, 10.0, sw - 46.0, 40.0);
+            let name = navigation::local("Sections", "Apartados", "Seções");
+            text_literal(&c, name, rf(rect.left, rect.top, rect.right - 13.0, rect.bottom), &a().f.center.clone(), pal.text2);
+            br.SetColor(&pal.text2);
+            polyline(&c, &[pt(rect.right - 15.0, 23.0), pt(rect.right - 11.0, 27.0), pt(rect.right - 7.0, 23.0)], 1.4);
+            a().hits.push(hit(H::Sections, rect, -1, -1));
+        }
         if !(golden() && a().page.title == "Geral") {
             // macOS 27: a Geral não tem título na barra (tem o cartão grande)
-            text(&c, &a().page.title.clone(), rf(m.side_w + if tahoe { 94.0 } else { 88.0 }, 0.0, sw - 20.0, 50.0), &a().f.title.clone(), pal.text);
+            let x = m.side_w + if tahoe { 94.0 } else { 88.0 };
+            let current = &a().hist[a().hist_at as usize];
+            let sub = !current.stack.is_empty();
+            if sub {
+                let item = &sidebar_items()[current.side as usize];
+                text_literal(&c, &navigation::title(&item.id, &item.name), rf(x, 2.0, right, 21.0), &a().f.small.clone(), pal.text2);
+            }
+            let heading = if sub { tr(&a().page.title) } else { navigation::title(&sidebar_items()[current.side as usize].id, &a().page.title) };
+            text_literal(&c, &heading, rf(x, if sub { 15.0 } else { 0.0 }, right, 50.0), &a().f.title.clone(), pal.text);
+        }
+        if a().hist_at >= 0 {
+            let entry = &a().hist[a().hist_at as usize];
+            let item = &sidebar_items()[entry.side as usize];
+            if item.id != "conta" && entry.stack.is_empty() {
+                let pinned = a().pinned.contains(&item.id);
+                let pin = rf(sw - 48.0, 8.0, sw - 12.0, 42.0);
+                text_literal(&c, if pinned { "★" } else { "☆" }, pin, &a().f.center.clone(), if pinned { accent() } else { pal.text2 });
+                a().hits.push(hit(H::Pin, pin, -1, -1));
+            }
         }
         if tahoe && !golden() && main_dc.is_some() {
             comum::tahoe::panel(rt, &br, panel_rect(sh), panel_r(), dark);
@@ -2875,7 +3197,22 @@ fn click(p: Ponto) {
                 SetTimer(hw, T_CARET, 530, None);
             }
         }
-        H::Side => select_side(h.a as usize),
+        H::Side => open_result(h.a as usize),
+        H::Pin => toggle_pin(),
+        H::Sections => {
+            let targets: Vec<_> = a().page.groups.iter().enumerate()
+                .filter(|(_, group)| !group.title.is_empty() && !group.rows.is_empty())
+                .map(|(i, group)| (i, group.title.clone())).collect();
+            let mut labels = vec![navigation::local("Top of page", "Inicio de la página", "Início da página").to_string()];
+            labels.extend(targets.iter().map(|(_, label)| label.clone()));
+            let selected = menu(h.r, &labels, -1);
+            if selected == 0 { rola_para(0.0, true); }
+            else if let Some((i, _)) = targets.get((selected - 1) as usize) {
+                a().jump = Some((*i, 0));
+                invalidate();
+            }
+        }
+        H::ClearSearch => clear_search(),
         H::Account => select_side_id("conta"),
         H::Toggle => {
             let Some(r) = row_of(&h) else { return };
@@ -2949,32 +3286,30 @@ fn side_rola_para(y: f32, suave: bool) {
     invalidate();
 }
 fn ensure_side_visible(side_idx: usize) {
-    if leo() || !a().search.is_empty() {
-        return;
-    }
-    let items = sidebar_items();
+    if leo() { return; }
+    let searching = !a().search.is_empty();
     let m = a().m;
-    let mut y = m.account_y + ACCOUNT_H + 10.0;
+    let mut y = if searching { m.search_y + SEARCH_H + 14.0 } else { m.account_y + ACCOUNT_H + 10.0 };
     let mut last_group = -100;
     for &i in &a().side_visible {
-        let it = &items[i];
-        if last_group != -100 && it.group != last_group {
-            y += SIDE_GAP;
-        }
-        last_group = it.group;
+        if !searching && side_group(i) != last_group { y += SIDE_GAP; }
+        last_group = side_group(i);
+        let height = m.side_row + if searching { 16.0 } else { 0.0 };
         if i == side_idx {
             let clip = sidebar_clip(m, client_dip().1);
             let cur = a().side_s.target;
             let top = y - cur;
-            let bottom = top + m.side_row;
+            let bottom = top + height;
             if top < clip.top + 4.0 {
-                side_rola_para(cur - (clip.top + 4.0 - top), true);
+                a().side_s.snap((cur - (clip.top + 4.0 - top)).max(0.0));
+                invalidate();
             } else if bottom > clip.bottom - 4.0 {
-                side_rola_para(cur + (bottom - (clip.bottom - 4.0)), true);
+                a().side_s.snap((cur + (bottom - (clip.bottom - 4.0))).min(side_max_scroll()));
+                invalidate();
             }
             return;
         }
-        y += m.side_row;
+        y += height;
     }
 }
 fn step_anims() -> bool {
@@ -3037,8 +3372,11 @@ fn hit_test_nc(h: HWND, l: LPARAM) -> LRESULT {
             }
             return LRESULT(HTCAPTION as isize);
         }
-        let lights = d.x >= 10.0 && d.x < 76.0 && d.y < 40.0;
+        let lights = faixa_x(d, 10.0, 76.0) && d.y < 40.0;
         let arrows = d.x >= m.side_w + 10.0 && d.x < m.side_w + 84.0 && d.y < m.tool_h;
+        if a().hits.iter().any(|hit| matches!(hit.kind, H::Pin | H::Sections) && inr(&hit.r, d)) {
+            return LRESULT(HTCLIENT as isize);
+        }
         if !lights && !arrows && d.y < m.tool_h - 4.0 && (d.x >= m.side_w || d.y < m.search_y - 4.0) {
             return LRESULT(HTCAPTION as isize);
         }
@@ -3346,8 +3684,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     a().barra_hover = nb;
                     invalidate();
                 }
-                let hl = p.x >= 10.0 && p.x < 84.0 && p.y < 40.0;
-                ampliacao::verde(h, hl && (58.0..81.0).contains(&p.x));
+                let hl = faixa_x(p, 10.0, 84.0) && p.y < 40.0;
+                ampliacao::verde(h, hl && faixa_x(p, 58.0, 81.0));
                 if hl != a().hover_lights {
                     a().hover_lights = hl;
                     invalidate();
@@ -3444,6 +3782,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_TIMER => {
                 match w_.0 {
+                    T_INDEX => index_step(h),
                     T_SLIDE => flush_slide(),
                     T_BARRA => {
                         let _ = KillTimer(h, T_BARRA);
@@ -3506,7 +3845,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     }
                     return LRESULT(0);
                 }
-                if ctrl && k == 0x46 {
+                if ctrl && (k == 0x46 || k == 0x4B) {
                     a().search_focus = true;
                     let n = a().search.text.len() as i32;
                     a().search.select(0, n);
@@ -3534,9 +3873,19 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         invalidate();
                         return LRESULT(0);
                     }
+                    if (v == VK_UP || v == VK_DOWN) && !a().search.is_empty() {
+                        let len = a().side_visible.len();
+                        if len > 0 {
+                            a().search_cursor = if v == VK_UP { a().search_cursor.saturating_sub(1) } else { (a().search_cursor + 1).min(len - 1) };
+                            let i = a().side_visible[a().search_cursor];
+                            ensure_side_visible(i);
+                            invalidate();
+                        }
+                        return LRESULT(0);
+                    }
                     if v == VK_RETURN {
-                        if let Some(&i) = a().side_visible.first() {
-                            select_side(i);
+                        if let Some(&i) = a().side_visible.get(a().search_cursor) {
+                            open_result(i);
                         }
                         return LRESULT(0);
                     }
@@ -3698,13 +4047,66 @@ fn foto(pasta: &str, so: Option<String>) {
         }
     };
     let rolar = std::env::args().any(|x| x == "--rolar");
+    if let Some(pin) = std::env::args().find_map(|s| s.strip_prefix("--pin=").map(str::to_owned)) {
+        a().pinned = pin.split(',').map(str::to_owned).collect();
+        update_side_visible();
+    }
+    if std::env::args().any(|s| s == "--verify-navigation") {
+        // This runs only inside the isolated photo session. No preferences are persisted.
+        let mut report = Vec::new();
+        for (i, item) in sidebar_items().iter().enumerate() {
+            assert_eq!(sidebar_index_for(&item.id), i as i32);
+            assert!(item.id == "conta" || navigation::position(&item.id).0 < navigation::GROUPS.len());
+            index_page(i, &(item.build)());
+        }
+        let count = sidebar_items().len();
+        assert_eq!(count, 1 + navigation::GROUPS.iter().map(|g| g.3.len()).sum::<usize>());
+        report.push(format!("{count} unique routes"));
+        for (query, expected) in [("notch", "ilha"), ("App Nap", "energia"), ("capturas", "captura"), ("quick share", "geral"), ("T3 Code", "ilha"), ("windows update", "geral")] {
+            a().search.set_text(query, false);
+            update_side_visible();
+            let index = a().side_visible[0];
+            assert_eq!(sidebar_items()[index].id, expected, "{query}");
+            report.push(format!("{query} -> {expected}"));
+        }
+        open_result(a().side_visible[0]);
+        assert!(!a().hist[a().hist_at as usize].stack.is_empty());
+        assert!(a().search.is_empty());
+        select_side_id("ilha");
+        let before = a().pinned.clone();
+        toggle_pin();
+        assert_ne!(before, a().pinned);
+        assert_eq!(a().side_visible.len(), count - 1);
+        toggle_pin();
+        a().pinned = before;
+        update_side_visible();
+        a().scroll_s.snap(85.0);
+        select_side_id("energia");
+        go(-1);
+        assert_eq!(a().scroll_s.pos, 85.0);
+        go(1);
+        assert_eq!(a().page.title, sidebar_items()[sidebar_index_for("energia") as usize].name);
+        report.push("Pin, unpin, search, subpage, back, forward and scroll restoration passed".into());
+        std::fs::write(std::path::Path::new(pasta).join("navigation.txt"), report.join("\n")).unwrap();
+        return;
+    }
+    if let Some(q) = std::env::args().find_map(|s| s.strip_prefix("--search=").map(str::to_owned)) {
+        a().search.set_text(&q, false);
+        for (i, item) in sidebar_items().iter().enumerate() {
+            let build = item.build.clone();
+            index_page(i, &build());
+        }
+        update_side_visible();
+    }
     for (n, (i, id)) in ids.iter().enumerate() {
         if *i < 0 {
             println!("{id}: página não existe");
             continue;
         }
         a().leo_all = false;
-        a().hist = vec![Entry { side: *i, stack: Vec::new() }];
+        a().hist = vec![Entry { scroll: 0.0, side: *i, stack: Vec::new() }];
+        a().side_s.snap(0.0);
+        a().reveal_side = true;
         a().hist_at = 0;
         a().scroll_s.snap(0.0);
         show_page();
@@ -3728,7 +4130,7 @@ fn foto(pasta: &str, so: Option<String>) {
         println!("00-mostrar-todos: {:?}", shot("00-mostrar-todos"));
     }
     if so.as_deref() == Some("armazenamento") {
-        a().hist = vec![Entry { side: sidebar_index_for("geral"), stack: Vec::new() }];
+        a().hist = vec![Entry { scroll: 0.0, side: sidebar_index_for("geral"), stack: Vec::new() }];
         a().hist_at = 0;
         a().leo_all = false;
         storage::capture_pages(|name| {
@@ -3744,7 +4146,7 @@ fn foto(pasta: &str, so: Option<String>) {
     }
     // a folha de senha do Wi-Fi e as subpáginas de Geral
     if so.is_none() {
-        a().hist = vec![Entry { side: sidebar_index_for("geral"), stack: Vec::new() }];
+        a().hist = vec![Entry { scroll: 0.0, side: sidebar_index_for("geral"), stack: Vec::new() }];
         a().hist_at = 0;
         a().leo_all = false;
         show_page();
@@ -3872,6 +4274,12 @@ fn main() {
         slider_preview: None,
         toggle_anim: HashMap::new(),
         side_visible: Vec::new(),
+        pinned: Vec::new(),
+        search_cursor: 0,
+        results: HashMap::new(),
+        jump: None,
+        reveal_side: true,
+        index_next: 0,
         barra_ate: 0,
         barra_hover: false,
         barra_pega: -1.0,
@@ -3889,6 +4297,7 @@ fn main() {
         }
     }
     apply_window_theme();
+    a().pinned = setting("settings_pinned", "").split(',').filter(|id| *id != "conta" && sidebar_items().iter().any(|it| it.id == *id)).map(str::to_owned).collect();
     update_side_visible();
     let start = {
         let s = sidebar_index_for(&if page.is_empty() { setting("ajustes_pagina", "geral") } else { page.clone() });
@@ -3898,7 +4307,7 @@ fn main() {
             s
         }
     };
-    a().hist.push(Entry { side: start.max(0), stack: Vec::new() });
+    a().hist.push(Entry { scroll: 0.0, side: start.max(0), stack: Vec::new() });
     a().hist_at = 0;
     show_page();
     a().leo_all = page.is_empty(); // Leopard: abre no Mostrar Todos, a não ser que tenham pedido um painel
@@ -3974,6 +4383,46 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_icon_tests {
+    use super::*;
+
+    #[test]
+    fn matches_sidebar_ids_before_page_symbols() {
+        let icons = HashMap::from([
+            ("geral".into(), "general.png".into()),
+            ("sym-gearshape.fill".into(), "gear.png".into()),
+            ("sym-gear.badge".into(), "update.png".into()),
+        ]);
+        assert_eq!(icon_path(&icons, "geral", "gearshape.fill").unwrap(), "general.png");
+        assert_eq!(icon_path(&icons, "", &symbol_for("Atualização de Software")).unwrap(), "update.png");
+        assert!(icon_path(&icons, "ilha", "menubar.dock.rectangle").is_none());
+    }
+
+    #[test]
+    fn both_png_margins_fill_the_same_tile_without_the_shadow() {
+        for (x, y, width) in [(7, 8, 114), (12, 12, 104)] {
+            let mut pixels = vec![0; 128 * 128 * 4];
+            for row in y..y + width {
+                for col in x..x + width {
+                    pixels[(row * 128 + col) * 4 + 3] = 255;
+                }
+            }
+            pixels[3] = 27;
+            let crop = icon_bounds(128, &pixels).unwrap();
+            assert_eq!((crop.X, crop.Y, crop.Width, crop.Height), (x as i32, y as i32, width as i32, width as i32));
+        }
+    }
+
+    #[test]
+    fn empty_files_fall_back_to_visible_dark_symbols() {
+        assert!(icon_bounds(128, &[]).is_none());
+        assert!(icon_bounds(32, &[0; 32 * 32 * 4]).is_none());
+        let ink = dark_symbol_color(0x1C1C1E);
+        assert!(ink.r > 0.9 && ink.g > 0.9 && ink.b > 0.9);
     }
 }
 

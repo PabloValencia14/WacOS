@@ -1,0 +1,123 @@
+--- a/dui70/DirectUI/Core/Element.h
++++ b/dui70/DirectUI/Core/Element.h
+@@ -1,6 +1,9 @@
+ #pragma once
+ 
+ #include "Value.h"
++
++// Windows exports Element behavior methods with the global COM interface.
++interface IDuiBehavior;
+ 
+ namespace DirectUI
+ {
+@@ -271,8 +274,8 @@
+ 		HRESULT AddListener(IElementListener* pel);
+ 		void RemoveListener(IElementListener* pel);
+ 
+-		virtual HRESULT AddBehavior(interface IDuiBehavior* pBehavior);
+-		virtual HRESULT RemoveBehavior(interface IDuiBehavior* pBehavior);
++		virtual HRESULT AddBehavior(::IDuiBehavior* pBehavior);
++		virtual HRESULT RemoveBehavior(::IDuiBehavior* pBehavior);
+ 
+ 		void InvokeAnimation(int dAni, UINT nTypeMask);
+ 		void InvokeAnimation(UINT nTypes, UINT nInterpol, float flDuration, float flDelay, bool fPushToChildren);
+--- a/shell/auth/authux/consolelogon/lib/macappearance.h
++++ b/shell/auth/authux/consolelogon/lib/macappearance.h
+@@ -8,7 +8,7 @@
+     // Bit 0 enables the daily cycle, bits 1-2 choose the clock and bit 3 reduces motion.
+     inline UINT Read() {
+         UINT v = GetPrivateProfileIntW(L"Appearance", L"Style", 1, File);
+-        return v < 16 && (v & 6) != 6 ? v : 1;
++        return v < 16 ? v : 1;
+     }
+     inline UINT Style() {
+         static const UINT style = Read();
+--- a/shell/auth/authux/consolelogon/lib/macfundo.h
++++ b/shell/auth/authux/consolelogon/lib/macfundo.h
+@@ -101,7 +101,7 @@
+ 	dc->DrawTextLayout({ cx - l->GetMaxWidth() / 2, cy - (inkTop + inkBottom) / 2 }, l, br);
+ }
+ 
+-static void MacGlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx, float base, ID2D1BitmapBrush* vib, float sc)
++static void MacGlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx, float base, ID2D1BitmapBrush* vib, float sc, bool frosted)
+ {
+ 	ID2D1SolidColorBrush* white = nullptr;
+ 	dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &white);
+@@ -129,7 +129,7 @@
+ 	{
+ 		shadow->SetInput(0, mask);
+ 		shadow->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, 7.f * sc);
+-		shadow->SetValue(D2D1_SHADOW_PROP_COLOR, D2D1::Vector4F(0, 0, 0, 0.16f));
++		shadow->SetValue(D2D1_SHADOW_PROP_COLOR, D2D1::Vector4F(0, 0, 0, frosted ? 0.16f : 0.38f));
+ 		dc->DrawImage(shadow, D2D1::Point2F(0, 3 * sc));
+ 	}
+ 	// Offset the wallpaper sample inside the glyphs to create a refracted edge.
+@@ -137,18 +137,26 @@
+ 	{
+ 		D2D1_MATRIX_3X2_F saved;
+ 		vib->GetTransform(&saved);
+-		vib->SetTransform(saved * D2D1::Matrix3x2F::Translation(0, -8.f * sc));
++		// Enlarge the sharp wallpaper inside the glyphs around the optical center.
++        const auto lens = D2D1::Matrix3x2F::Scale(1.09f, 1.16f, D2D1::Point2F(cx, base - 47.f * sc));
++        if (frosted) vib->SetTransform(saved * D2D1::Matrix3x2F::Translation(0, -8.f * sc));
++        else vib->SetTransform(saved * lens * D2D1::Matrix3x2F::Translation(-2.f * sc, -3.f * sc));
+ 		vib->SetOpacity(0.94f);
+ 		MacDrawAt(dc, l, cx, base, vib);
+ 		vib->SetTransform(saved);
+ 	}
+-	const D2D1_GRADIENT_STOP stops[] = {
++	const D2D1_GRADIENT_STOP frostStops[] = {
+ 		{0.f, D2D1::ColorF(1,1,1,0.65f)}, {0.32f, D2D1::ColorF(1,1,1,0.28f)},
+ 		{0.68f, D2D1::ColorF(0.86f,0.94f,1,0.10f)}, {1.f, D2D1::ColorF(1,1,1,0.47f)}
+ 	};
+-	ID2D1GradientStopCollection* highlights = nullptr;
++	const D2D1_GRADIENT_STOP stops[] = {
++        {0.f, D2D1::ColorF(1,1,1,0.84f)}, {0.09f, D2D1::ColorF(1,1,1,0.48f)},
++        {0.48f, D2D1::ColorF(0.90f,0.96f,1,0.24f)}, {0.80f, D2D1::ColorF(1,1,1,0.38f)},
++        {1.f, D2D1::ColorF(1,1,1,0.73f)}
++    };
++    ID2D1GradientStopCollection* highlights = nullptr;
+ 	ID2D1LinearGradientBrush* shine = nullptr;
+-	if (vib && SUCCEEDED(dc->CreateGradientStopCollection(stops, ARRAYSIZE(stops), &highlights)))
++	if (vib && SUCCEEDED(dc->CreateGradientStopCollection(frosted ? frostStops : stops, frosted ? ARRAYSIZE(frostStops) : ARRAYSIZE(stops), &highlights)))
+ 		dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(
+ 			{cx, base - 96 * sc}, {cx, base + 3 * sc}), highlights, &shine);
+ 	white->SetOpacity(vib ? 0.26f : 0.85f);
+@@ -165,7 +173,7 @@
+ 		ring->SetInput(0, mask);
+ 		ring->SetInputEffect(1, erode);
+ 		ring->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_DESTINATION_OUT);
+-		dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.67f), nullptr);
++		dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), frosted ? 0.67f : 0.94f), nullptr);
+ 		dc->DrawImage(ring);
+ 		dc->PopLayer();
+ 	}
+@@ -270,7 +278,7 @@
+ 			dc->SetTarget(mainTarget);
+ 		}
+ 		SafeRelease(&reduzido);
+-		if (blurBmp && SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(qw, qh), nullptr, 0, targetProps, &vibBmp)))
++		if ((style & 6) == 6 && blurBmp && SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(qw, qh), nullptr, 0, targetProps, &vibBmp)))
+ 		{
+ 			dc->SetTarget(vibBmp);
+ 			dc->BeginDraw();
+@@ -361,7 +369,9 @@
+ 			wchar_t dateText[128] = L"", timeText[32] = L"";
+ 			MacDateTime(dateText, ARRAYSIZE(dateText), timeText, ARRAYSIZE(timeText));
+ 			if (previewHour >= 0) swprintf_s(timeText, L"%02d:00", previewHour);
+-			if (vibBmp && SUCCEEDED(dc->CreateBitmapBrush(vibBmp, &vib)))
++			if (src && (style & 6) != 6 && (style & 6) != 4 && SUCCEEDED(dc->CreateBitmapBrush(src, &vib)))
++                vib->SetTransform(cover);
++            else if (vibBmp && SUCCEEDED(dc->CreateBitmapBrush(vibBmp, &vib)))
+ 				vib->SetTransform(D2D1::Matrix3x2F::Scale((float)q, (float)q));  // a tinta é 1/4 do tamanho
+ 			if (auto* l = MacLayout(dw, dateText, L"Segoe UI", 24 * sc, DWRITE_FONT_WEIGHT_SEMI_BOLD, (float)W))
+ 			{
+@@ -380,7 +390,7 @@
+ 					br->SetColor(D2D1::ColorF(1, 1, 1, .98f));
+ 					MacDrawAt(dc, l, W / 2.f, 211 * sc, br);
+ 				}
+-				else MacGlassText(dc, l, W / 2.f, 211 * sc, vib, sc);
++				else MacGlassText(dc, l, W / 2.f, 211 * sc, vib, sc, (style & 6) == 6);
+ 				l->Release();
+ 			}
+ 

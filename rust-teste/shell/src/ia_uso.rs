@@ -1,5 +1,5 @@
-//! Uso de IA na barra de menus (ajuste `barra_ia`, desligado por padrão): quanto o Claude Code e o Codex estão gastando,
-//! lido dos logs deles no próprio PC.
+//! Uso de IA na barra de menus (ajuste `barra_ia`, desligado por padrão): quanto o Claude Code, o Codex e o
+//! Antigravity estão gastando, lido dos logs deles no próprio PC.
 //!
 //! - Claude Code: `%USERPROFILE%\.claude\projects\**\*.jsonl`, uma linha por mensagem da API com `message.usage`. A
 //!   mesma mensagem em vários blocos repete o uso: conta uma vez por `message.id` + `requestId`. Tokens = entrada +
@@ -8,6 +8,9 @@
 //!   começam na hora da primeira mensagem e duram 5 h.
 //! - Codex: `%USERPROFILE%\.codex\sessions\**\*.jsonl`, linhas `token_count` com o uso da vez e os limites do próprio
 //!   servidor (`rate_limits`: porcentagem usada, janela, quando zera). Tokens = entrada fora do cache + saída.
+//! - Antigravity: `%USERPROFILE%\.gemini\antigravity\brain\<id>\.system_generated\logs\transcript.jsonl`, linhas com
+//!   `input_tokens` / `output_tokens` e `created_at`. Assim como o Claude Code, não grava limites nos logs locais e
+//!   fica só com os tokens (sem consultar daemon nem credenciais).
 //!
 //! Uma thread relê a cada 10 s (30 s na bateria), só o que foi acrescentado desde a última vez (posição por arquivo), e só
 //! com o ajuste ligado (desligado, a thread termina); guarda 7 dias de eventos e publica um `Resumo` que a barra e o
@@ -62,6 +65,10 @@ pub struct Provedor {
     pub bloco: Option<(i64, u64)>,
     pub limites: Vec<Limite>,
     pub plano: Option<String>,
+    /// status note when quota source is unavailable or signed out (e.g. "Sin sesión en agy")
+    pub status: Option<String>,
+    /// estimated cost today (USD) when available
+    pub custo_hoje: f64,
     /// tokens por hora, do mais antigo ao mais novo; o último é a hora atual
     pub por_hora: [u64; 24],
 }
@@ -104,12 +111,16 @@ pub struct Resumo {
     pub agora: i64,
     pub claude: Option<Provedor>,
     pub codex: Option<Provedor>,
+    pub antigravity: Option<Provedor>,
+    pub opencode: Option<Provedor>,
+    /// live provider limits exposed by T3 Code (all configured accounts)
+    pub t3_limits: Vec<crate::ilha::t3code::T3ProviderLimit>,
     /// sessões com tokens nos últimos 30 minutos, a mais nova primeiro
     pub sessoes: Vec<Sessao>,
 }
 impl Resumo {
     pub fn provedores(&self) -> impl Iterator<Item = &Provedor> {
-        self.claude.iter().chain(self.codex.iter())
+        self.claude.iter().chain(self.codex.iter()).chain(self.antigravity.iter()).chain(self.opencode.iter())
     }
     pub fn taxa5(&self) -> f64 {
         self.provedores().map(|p| p.taxa5()).sum()
@@ -125,11 +136,25 @@ impl Resumo {
     pub fn cota(&self, rotulo: &str) -> Option<f64> {
         self.provedores().flat_map(|p| p.limites.iter()).filter(|l| l.rotulo == rotulo).map(|l| l.usado).reduce(f64::max)
     }
-    /// o que a barra mostra só muda com isto
-    fn chave(&self) -> (u64, u64, u64, i64, usize, bool) {
+    /// o que a barra/ilha mostra só muda com isto
+    fn chave(&self) -> (u64, u64, u64, i64, usize, usize, bool) {
         let pct = self.pior_pct().map(|p| (p * 10.0) as u64).unwrap_or(u64::MAX);
+        let t3_pct: u64 = self
+            .t3_limits
+            .iter()
+            .flat_map(|p| p.windows.iter())
+            .map(|w| (w.used_percent * 10.0) as u64)
+            .sum();
         let hoje: u64 = self.provedores().map(|p| p.hoje).sum();
-        (self.taxa5().round() as u64, pct, hoje, self.agora / 60, self.sessoes.len(), self.provedores().next().is_some())
+        (
+            self.taxa5().round() as u64,
+            pct.wrapping_add(t3_pct),
+            hoje,
+            self.agora / 60,
+            self.sessoes.len(),
+            self.t3_limits.len(),
+            self.provedores().next().is_some() || !self.t3_limits.is_empty(),
+        )
     }
 }
 
@@ -139,9 +164,19 @@ pub const ROT_SEMANA: &str = "Limite semanal";
 static RESUMO: Mutex<Option<Arc<Resumo>>> = Mutex::new(None);
 static GERACAO: AtomicU64 = AtomicU64::new(0);
 static VIVA: AtomicBool = AtomicBool::new(false);
+static FORCE_REFRESH: AtomicBool = AtomicBool::new(false);
+static WAKE_LOCK: Mutex<()> = Mutex::new(());
+static WAKE_CV: std::sync::Condvar = std::sync::Condvar::new();
 
 pub fn ligado() -> bool {
-    shell::setting("barra_ia", "0") == "1"
+    shell::setting("ilha_ia_uso", "1") == "1"
+}
+pub fn refresh_now() {
+    FORCE_REFRESH.store(true, Ordering::Release);
+    if !VIVA.load(Ordering::Acquire) {
+        start();
+    }
+    WAKE_CV.notify_all();
 }
 /// o último resumo (None antes da primeira leitura ou com o ajuste desligado)
 pub fn resumo() -> Option<Arc<Resumo>> {
@@ -155,7 +190,7 @@ pub fn resumo() -> Option<Arc<Resumo>> {
 pub fn geracao() -> u64 {
     GERACAO.load(Ordering::Relaxed)
 }
-/// sobe a thread (uma vez, na primeira vez que a barra pede o resumo com o ajuste ligado)
+/// sobe a thread (uma vez, na primeira vez que a ilha pede o resumo com o ajuste ligado)
 pub fn start() {
     if VIVA.swap(true, Ordering::SeqCst) {
         return;
@@ -165,23 +200,24 @@ pub fn start() {
         let mut ultima = None;
         loop {
             if !ligado() {
-                // desligado: nada é lido, a memória dos eventos é solta e a thread termina (a barra a sobe de novo
-                // quando o ajuste voltar a ser ligado)
                 *RESUMO.lock().unwrap() = None;
                 VIVA.store(false, Ordering::SeqCst);
                 return;
             } else if !crate::jogo::vidro_pausado() {
-                let r = e.get_or_insert_with(Estado::novo).passada();
+                let force = FORCE_REFRESH.swap(false, Ordering::AcqRel);
+                let r = e.get_or_insert_with(Estado::novo).passada(force);
                 let k = r.chave();
                 *RESUMO.lock().unwrap() = Some(Arc::new(r));
                 GERACAO.fetch_add(1, Ordering::Relaxed);
-                if Some(k) != ultima {
+                if Some(k) != ultima || force {
                     ultima = Some(k);
-                    crate::menubar::update_async();
+                    crate::ilha::ia_uso_aviso();
                 }
             }
-            // na bateria, lê menos vezes
-            std::thread::sleep(Duration::from_secs(if na_bateria() { 30 } else { 10 }));
+            // na bateria, lê menos vezes; acordável por refresh_now()
+            let secs = if na_bateria() { 30 } else { 10 };
+            let g = WAKE_LOCK.lock().unwrap();
+            let _ = WAKE_CV.wait_timeout(g, Duration::from_secs(secs));
         }
     });
 }
@@ -196,7 +232,7 @@ pub fn agora() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 /// "2026-12-06T10:20:30.123Z" (ou com +03:00) em segundos desde 1970
-fn iso(s: &str) -> Option<i64> {
+pub(crate) fn iso(s: &str) -> Option<i64> {
     if s.len() < 19 {
         return None;
     }
@@ -263,9 +299,16 @@ impl EstSessao {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fonte {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
 struct Estado {
     casa: PathBuf,
-    /// chave "c:<sessionId>" (Claude) / "x:<id da conversa>" (Codex)
+    /// chave "c:<sessionId>" (Claude) / "x:<id da conversa>" (Codex) / "a:<id da conversa>" (Antigravity)
     sessoes: HashMap<String, EstSessao>,
     /// arquivo do Codex -> o id da conversa (da linha session_meta)
     codex_ids: HashMap<PathBuf, String>,
@@ -276,12 +319,20 @@ struct Estado {
     codex: Vec<(i64, u64)>,
     /// o último total de cada arquivo do Codex, para não contar a mesma linha repetida
     codex_total: HashMap<PathBuf, u64>,
+    antigravity: Vec<(i64, u64)>,
+    opencode: Vec<(i64, u64)>,
+    opencode_custo_hoje: f64,
+    opencode_last_ms: i64,
     rl: Vec<Amostra>,
     codex_plano: Option<String>,
+    t3_limits: Vec<crate::ilha::t3code::T3ProviderLimit>,
+    t3_fetched_at: i64,
+    agy_cli_cache: Option<(Vec<Limite>, Option<String>, Option<String>)>,
+    agy_fetched_at: i64,
     /// passadas desde a última varredura completa
     desde_varrer: u32,
-    /// logs escritos na hora antes da última varredura (true = Claude), relidos a cada passada até a próxima
-    quentes: Vec<(PathBuf, bool)>,
+    /// logs escritos na hora antes da última varredura, relidos a cada passada até a próxima
+    quentes: Vec<(PathBuf, Fonte)>,
 }
 impl Estado {
     fn novo() -> Estado {
@@ -295,18 +346,29 @@ impl Estado {
             claude_ids: HashSet::new(),
             codex: Vec::new(),
             codex_total: HashMap::new(),
+            antigravity: Vec::new(),
+            opencode: Vec::new(),
+            opencode_custo_hoje: 0.0,
+            opencode_last_ms: 0,
             rl: Vec::new(),
             codex_plano: None,
+            t3_limits: Vec::new(),
+            t3_fetched_at: 0,
+            agy_cli_cache: None,
+            agy_fetched_at: 0,
             desde_varrer: u32::MAX,
             quentes: Vec::new(),
         }
     }
-    fn passada(&mut self) -> Resumo {
+    fn passada(&mut self, force: bool) -> Resumo {
         let agora = agora();
         let desde = SystemTime::now() - Duration::from_secs(GUARDA_S as u64);
-        let dir_claude = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| self.casa.join(".claude")).join("projects");
+        let dir_claude_base = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| self.casa.join(".claude"));
+        let dir_claude = dir_claude_base.join("projects");
         let dir_codex = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| self.casa.join(".codex")).join("sessions");
-        let (tem_claude, tem_codex) = (dir_claude.is_dir(), dir_codex.is_dir());
+        let dir_agy = self.casa.join(".gemini").join("antigravity").join("brain");
+        let db_opencode = self.casa.join(".local").join("share").join("opencode").join("opencode.db");
+        let (tem_claude, tem_codex, tem_agy, tem_opencode) = (dir_claude.is_dir(), dir_codex.is_dir(), dir_agy.is_dir(), db_opencode.is_file());
         // varrer as pastas (centenas de projetos, quase todos só com memory/) custa caro: a varredura completa, que
         // acha os logs novos, roda a cada VARRER_A_CADA passadas; entre elas só os logs escritos há pouco são relidos
         self.desde_varrer = self.desde_varrer.saturating_add(1);
@@ -316,13 +378,24 @@ impl Estado {
             self.quentes.clear();
             let recente = SystemTime::now() - Duration::from_secs(3600);
             let mut vivos: HashSet<PathBuf> = HashSet::new();
-            for (dir, claude) in [(&dir_claude, true), (&dir_codex, false)] {
+            for (dir, fonte) in [(&dir_claude, Fonte::Claude), (&dir_codex, Fonte::Codex)] {
                 let mut v = Vec::new();
                 andar(dir, desde, &mut v);
                 for (p, t) in v {
-                    self.ler(&p, claude);
+                    self.ler(&p, fonte);
                     if t >= recente {
-                        self.quentes.push((p.clone(), claude));
+                        self.quentes.push((p.clone(), fonte));
+                    }
+                    vivos.insert(p);
+                }
+            }
+            if tem_agy {
+                let mut v = Vec::new();
+                andar_antigravity(&dir_agy, desde, &mut v);
+                for (p, t) in v {
+                    self.ler(&p, Fonte::Antigravity);
+                    if t >= recente {
+                        self.quentes.push((p.clone(), Fonte::Antigravity));
                     }
                     vivos.insert(p);
                 }
@@ -333,22 +406,35 @@ impl Estado {
             self.codex_total.retain(|p, _| vivos.contains(p));
             self.codex_ids.retain(|p, _| vivos.contains(p));
         } else {
-            for (p, claude) in std::mem::take(&mut self.quentes) {
-                self.ler(&p, claude);
-                self.quentes.push((p, claude));
+            for (p, fonte) in std::mem::take(&mut self.quentes) {
+                self.ler(&p, fonte);
+                self.quentes.push((p, fonte));
             }
         }
         self.ler_titulos_codex(&indice);
 
+        if force || agora - self.t3_fetched_at >= 30 {
+            self.t3_fetched_at = agora;
+            if let Some(limits) = crate::ilha::t3code::fetch_provider_limits(force) {
+                self.t3_limits = limits;
+            }
+        }
+
         let corte = agora - GUARDA_S;
+        if tem_opencode {
+            self.ler_opencode_db(&db_opencode, corte, agora, fuso());
+        }
         self.claude.retain(|e| e.0 >= corte);
         self.codex.retain(|e| e.0 >= corte);
+        self.antigravity.retain(|e| e.0 >= corte);
+        self.opencode.retain(|e| e.0 >= corte);
         self.rl.retain(|e| e.ts >= corte);
         if self.claude_ids.len() > 200_000 {
             self.claude_ids.clear(); // os ids velhos só serviriam para linhas relidas, e as posições já evitam isso
         }
         self.claude.sort_unstable_by_key(|e| e.0);
         self.codex.sort_unstable_by_key(|e| e.0);
+        self.antigravity.sort_unstable_by_key(|e| e.0);
         self.rl.sort_unstable_by_key(|e| e.ts);
 
         let off = fuso();
@@ -360,11 +446,18 @@ impl Estado {
             if st.recentes.is_empty() {
                 continue;
             }
-            let codex = chave.starts_with("x:");
+            let (provedor_nome, titulo) = if let Some(id) = chave.strip_prefix("x:") {
+                ("Codex", self.codex_titulos.get(id).cloned())
+            } else if chave.starts_with("a:") {
+                ("Antigravity", st.titulo.clone())
+            } else if chave.starts_with("o:") {
+                ("OpenCode", st.titulo.clone())
+            } else {
+                ("Claude Code", st.titulo.clone())
+            };
             let projeto = st.cwd.as_deref().map(nome_da_pasta).unwrap_or_default();
-            let titulo = if codex { self.codex_titulos.get(&chave[2..]).cloned() } else { st.titulo.clone() };
             r.sessoes.push(Sessao {
-                provedor: if codex { "Codex" } else { "Claude Code" },
+                provedor: provedor_nome,
                 titulo: titulo.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| if projeto.is_empty() { tr("Sessão") } else { projeto.clone() }),
                 projeto,
                 modelo: st.modelo.clone(),
@@ -376,9 +469,13 @@ impl Estado {
             });
         }
         r.sessoes.sort_by(|a, b| b.ultimo.cmp(&a.ultimo));
+        r.t3_limits = self.t3_limits.clone();
         if tem_claude && !self.claude.is_empty() {
             let mut p = provedor("Claude Code", &self.claude, agora, off);
-            p.bloco = bloco_atual(&self.claude, agora);
+            p.limites = ler_claude_limites(&dir_claude_base, agora);
+            if p.limites.is_empty() {
+                p.bloco = bloco_atual(&self.claude, agora);
+            }
             r.claude = Some(p);
         }
         if tem_codex && (!self.codex.is_empty() || !self.rl.is_empty()) {
@@ -387,9 +484,31 @@ impl Estado {
             p.plano = self.codex_plano.clone();
             r.codex = Some(p);
         }
+        let has_t3_agy = self.t3_limits.iter().any(|l| l.driver == "antigravity");
+        if (tem_agy && !self.antigravity.is_empty()) || has_t3_agy || agy_exe_path(&self.casa).is_some() {
+            let mut p = provedor("Antigravity", &self.antigravity, agora, off);
+            p.bloco = bloco_atual(&self.antigravity, agora);
+            if !has_t3_agy {
+                if force || agora - self.agy_fetched_at >= 60 {
+                    self.agy_fetched_at = agora;
+                    self.agy_cli_cache = ler_agy_cli(&self.casa, agora);
+                }
+                if let Some((lim, plano, status)) = &self.agy_cli_cache {
+                    p.limites = lim.clone();
+                    p.plano = plano.clone();
+                    p.status = status.clone();
+                }
+            }
+            r.antigravity = Some(p);
+        }
+        if tem_opencode {
+            let mut p = provedor("OpenCode", &self.opencode, agora, off);
+            p.custo_hoje = self.opencode_custo_hoje;
+            r.opencode = Some(p);
+        }
         r
     }
-    fn ler(&mut self, p: &Path, claude: bool) {
+    fn ler(&mut self, p: &Path, fonte: Fonte) {
         let Ok(mut f) = std::fs::File::open(p) else { return };
         let tam = f.metadata().map(|m| m.len()).unwrap_or(0);
         let mut ini = *self.pos.get(p).unwrap_or(&0);
@@ -411,10 +530,10 @@ impl Estado {
                     }
                     lido += n as u64;
                     if let Ok(s) = std::str::from_utf8(&linha) {
-                        if claude {
-                            self.linha_claude(s);
-                        } else {
-                            self.linha_codex(s, p);
+                        match fonte {
+                            Fonte::Claude => self.linha_claude(s),
+                            Fonte::Codex => self.linha_codex(s, p),
+                            Fonte::Antigravity => self.linha_antigravity(s, p),
                         }
                     }
                 }
@@ -531,6 +650,48 @@ impl Estado {
             }
         }
     }
+    /// ~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl
+    fn linha_antigravity(&mut self, s: &str, p: &Path) {
+        let conv_id = p
+            .parent()
+            .and_then(|d| d.parent())
+            .and_then(|d| d.parent())
+            .and_then(|d| d.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if s.contains("\"USER_INPUT\"") {
+            if !conv_id.is_empty() {
+                let chave = format!("a:{conv_id}");
+                if self.sessoes.get(&chave).and_then(|st| st.titulo.as_ref()).is_none() {
+                    if let Ok(v) = serde_json::from_str::<Value>(s) {
+                        if let Some(c) = v["content"].as_str() {
+                            if let Some(t) = titulo_antigravity(c) {
+                                self.sessoes.entry(chave).or_default().titulo = Some(t);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if !s.contains("\"input_tokens\"") && !s.contains("\"output_tokens\"") {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(s) else { return };
+        let Some(ts) = v["created_at"].as_str().and_then(iso) else { return };
+        let tok = v["input_tokens"].as_u64().unwrap_or(0) + v["output_tokens"].as_u64().unwrap_or(0);
+        if tok == 0 {
+            return;
+        }
+        self.antigravity.push((ts, tok));
+        if !conv_id.is_empty() {
+            let st = self.sessoes.entry(format!("a:{conv_id}")).or_default();
+            st.soma(ts, tok);
+            if let Some(md) = v["model"].as_str().filter(|m| !m.is_empty()) {
+                st.modelo = Some(md.to_string());
+            }
+        }
+    }
     /// ~/.codex/session_index.jsonl: {"id", "thread_name", "updated_at"} por linha, acrescentada a cada nome novo
     fn ler_titulos_codex(&mut self, p: &Path) {
         let Ok(mut f) = std::fs::File::open(p) else { return };
@@ -575,6 +736,32 @@ pub fn nome_do_modelo(m: &str) -> String {
         n
     } else {
         format!("{n} {}", versao.join("."))
+    }
+}
+/// extrai a primeira linha útil dentro de `<USER_REQUEST>...</USER_REQUEST>` para usar como título da sessão
+fn titulo_antigravity(content: &str) -> Option<String> {
+    let body = content
+        .split_once("<USER_REQUEST>")
+        .map(|(_, rest)| rest.split("</USER_REQUEST>").next().unwrap_or(rest))
+        .unwrap_or(content);
+    let line = body.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut out = String::new();
+    for ch in line.chars().take(60) {
+        out.push(ch);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+/// cada pasta em `~/.gemini/antigravity/brain/<id>` tem `.system_generated/logs/transcript.jsonl`
+fn andar_antigravity(dir: &Path, desde: SystemTime, out: &mut Vec<(PathBuf, SystemTime)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if !e.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let p = e.path().join(".system_generated").join("logs").join("transcript.jsonl");
+        if let Some(t) = std::fs::metadata(&p).and_then(|m| m.modified()).ok().filter(|t| *t >= desde) {
+            out.push((p, t));
+        }
     }
 }
 /// os *.jsonl dentro de `dir` mudados desde `desde`, com a hora da mudança
@@ -705,5 +892,216 @@ pub fn pct(v: f64) -> String {
         format!("%{v:.0}")
     } else {
         format!("{v:.0}%")
+    }
+}
+
+impl Estado {
+    fn ler_opencode_db(&mut self, db_path: &Path, corte: i64, agora: i64, off: i64) {
+        let Some(api) = crate::sqlite_ro::sqlite_api() else { return };
+        let Some(db) = crate::sqlite_ro::Db::open_ro(api, db_path) else { return };
+        let since_ms = self.opencode_last_ms.max(corte * 1000);
+        let Some(stmt) = db.prepare(
+            "SELECT m.time_created, m.data, s.title, s.directory, s.id \
+             FROM message m JOIN session s ON m.session_id = s.id \
+             WHERE m.time_created > ?1 ORDER BY m.time_created ASC",
+        ) else {
+            return;
+        };
+        if !stmt.bind_i64(1, since_ms) {
+            return;
+        }
+        let dia_ms = ((agora + off).div_euclid(86400) * 86400 - off) * 1000;
+        if self.opencode_last_ms < dia_ms {
+            self.opencode_custo_hoje = 0.0;
+        }
+        while stmt.step_row() {
+            let ts_ms = stmt.col_i64(0);
+            self.opencode_last_ms = self.opencode_last_ms.max(ts_ms);
+            let data = stmt.col_str(1);
+            let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
+            if v.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+                continue;
+            }
+            let tok = v.get("tokens").map(|t| {
+                t.get("input").and_then(|x| x.as_u64()).unwrap_or(0)
+                    + t.get("output").and_then(|x| x.as_u64()).unwrap_or(0)
+                    + t.get("reasoning").and_then(|x| x.as_u64()).unwrap_or(0)
+                    + t.get("cache").and_then(|c| c.get("write")).and_then(|x| x.as_u64()).unwrap_or(0)
+            }).unwrap_or(0);
+            let cost = v.get("cost").and_then(|c| c.as_f64()).unwrap_or(0.0);
+            let ts = ts_ms / 1000;
+            if ts_ms >= dia_ms && cost > 0.0 {
+                self.opencode_custo_hoje += cost;
+            }
+            if tok > 0 {
+                self.opencode.push((ts, tok));
+                let sid = stmt.col_str(4);
+                let title = stmt.col_str(2);
+                let dir = stmt.col_str(3);
+                let st = self.sessoes.entry(format!("o:{sid}")).or_default();
+                if !title.trim().is_empty() && st.titulo.is_none() {
+                    st.titulo = Some(title);
+                }
+                if !dir.trim().is_empty() && st.cwd.is_none() {
+                    st.cwd = Some(dir);
+                }
+                if let Some(m) = v.get("modelID").and_then(|m| m.as_str()) {
+                    st.modelo = Some(nome_do_modelo(m));
+                }
+                st.soma(ts, tok);
+            }
+        }
+    }
+}
+
+fn ler_claude_limites(dir_claude_base: &Path, agora: i64) -> Vec<Limite> {
+    let p = dir_claude_base.join("token-optimizer").join("rate-limits.json");
+    let Ok(raw) = std::fs::read_to_string(p) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else { return Vec::new() };
+    let ts_ms = v.get("timestamp").and_then(|x| x.as_i64()).unwrap_or(0);
+    let ts = if ts_ms > 10_000_000_000 { ts_ms / 1000 } else { ts_ms };
+    if ts <= 0 || (agora - ts).abs() > 900 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (key, rotulo) in [("five_hour", ROT_5H), ("seven_day", ROT_SEMANA)] {
+        let Some(obj) = v.get(key) else { continue };
+        let Some(pct) = obj.get("used_percentage").and_then(|x| x.as_f64()) else { continue };
+        let zera = obj.get("resets_at").and_then(|x| x.as_i64()).unwrap_or(0);
+        if zera > 0 && zera <= agora {
+            continue;
+        }
+        out.push(Limite {
+            rotulo,
+            n: 0,
+            usado: pct.clamp(0.0, 100.0),
+            zera_em: zera,
+            d5: 0.0,
+            d30: 0.0,
+        });
+    }
+    out
+}
+
+fn agy_exe_path(casa: &Path) -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| casa.join("AppData").join("Local"))
+        .join("agy")
+        .join("bin")
+        .join("agy.exe");
+    if local.is_file() {
+        return Some(local);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join("agy.exe");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn ler_agy_cli(casa: &Path, agora: i64) -> Option<(Vec<Limite>, Option<String>, Option<String>)> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    let exe = agy_exe_path(casa)?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["usage", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(0x0800_0000);
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(40)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some((Vec::new(), None, Some(tr("Tiempo agotado en agy"))));
+            }
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Some(parse_agy_usage_output(&stdout, &stderr, agora))
+}
+
+pub fn parse_agy_usage_output(stdout: &str, stderr: &str, agora: i64) -> (Vec<Limite>, Option<String>, Option<String>) {
+    let combined = format!("{stdout}\n{stderr}").to_lowercase();
+    if combined.contains("sign in") || combined.contains("not authenticated") || combined.contains("login") {
+        return (Vec::new(), None, Some(tr("Sin sesión en agy")));
+    }
+    let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) else {
+        return (Vec::new(), None, None);
+    };
+    let plano = v
+        .get("plan")
+        .or_else(|| v.get("tier"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let mut lims = Vec::new();
+    let arr = v
+        .get("limits")
+        .or_else(|| v.get("quotas"))
+        .or_else(|| v.get("windows"))
+        .or_else(|| v.get("buckets"))
+        .and_then(|x| x.as_array());
+    if let Some(items) = arr {
+        for item in items {
+            let used = item
+                .get("usedPercent")
+                .or_else(|| item.get("used_percent"))
+                .or_else(|| item.get("usedPercentage"))
+                .and_then(|x| x.as_f64())
+                .or_else(|| {
+                    item.get("remainingPercent")
+                        .or_else(|| item.get("remainingPercentage"))
+                        .and_then(|x| x.as_f64())
+                        .map(|r| 100.0 - r)
+                });
+            let Some(usado) = used else { continue };
+            let zera_em = item
+                .get("resetsAt")
+                .or_else(|| item.get("resets_at"))
+                .or_else(|| item.get("resetAt"))
+                .and_then(|x| x.as_str().and_then(iso).or_else(|| x.as_i64()))
+                .unwrap_or(0);
+            if zera_em > 0 && zera_em <= agora {
+                continue;
+            }
+            let mins = item.get("windowDurationMins").or_else(|| item.get("window_minutes")).and_then(|x| x.as_i64()).unwrap_or(10080);
+            let (rotulo, n) = rotulo_da_janela(mins);
+            lims.push(Limite { rotulo, n, usado: usado.clamp(0.0, 100.0), zera_em, d5: 0.0, d30: 0.0 });
+        }
+    }
+    (lims, plano, None)
+}
+
+#[cfg(test)]
+mod ia_uso_tests {
+    use super::*;
+
+    #[test]
+    fn agy_usage_signed_out_returns_clean_status() {
+        let (lims, plano, status) = parse_agy_usage_output("", "Error: Please sign in to view account usage.", 1_797_000_000);
+        assert!(lims.is_empty());
+        assert!(plano.is_none());
+        assert!(status.is_some());
+    }
+
+    #[test]
+    fn agy_usage_json_parses_limits_and_plan() {
+        let json = r#"{"plan":"Plus","windows":[{"usedPercent":41.5,"resetsAt":"2026-12-22T21:35:00Z","windowDurationMins":10080}]}"#;
+        let (lims, plano, status) = parse_agy_usage_output(json, "", 1_797_000_000);
+        assert_eq!(plano.as_deref(), Some("Plus"));
+        assert!(status.is_none());
+        assert_eq!(lims.len(), 1);
+        assert!((lims[0].usado - 41.5).abs() < 0.01);
+        assert_eq!(lims[0].rotulo, ROT_SEMANA);
     }
 }

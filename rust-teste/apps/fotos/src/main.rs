@@ -17,6 +17,7 @@ use comum::windows::Win32::Graphics::Imaging::*;
 use comum::windows::Win32::Storage::FileSystem::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::SystemInformation::GetTickCount64;
+use comum::windows::Win32::Media::MediaFoundation::*;
 use comum::windows::Win32::System::Time::FileTimeToSystemTime;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::Shell::*;
@@ -123,6 +124,104 @@ fn is_vid(x: &str) -> bool {
     matches!(x, "mp4" | "mov" | "m4v" | "mkv" | "avi" | "wmv" | "webm")
 }
 
+/// Quadro de um vídeo pelo Media Foundation, para quando o Shell não tem miniatura (mp4/mov sem provedor no
+/// Explorer). Devolve BGRA opaco com no máximo `px` de lado; None se não der para decodificar.
+fn quadro_video(p: &str, px: i32) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_LITE).ok()?;
+        let r = quadro_video_(p, px);
+        let _ = MFShutdown();
+        r
+    }
+}
+unsafe fn quadro_video_(p: &str, px: i32) -> Option<(u32, u32, Vec<u8>)> {
+    let vs = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    let w = wz(p);
+    let rd = MFCreateSourceReaderFromURL(pc(&w), None).ok()?;
+    rd.SetStreamSelection(vs, true).ok()?;
+    // rotação do contêiner (vídeo de celular em pé), se houver
+    let rot = rd.GetNativeMediaType(vs, 0).and_then(|t| t.GetUINT32(&MF_MT_VIDEO_ROTATION)).unwrap_or(0);
+    let mt = MFCreateMediaType().ok()?;
+    mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
+    mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).ok()?;
+    rd.SetCurrentMediaType(vs, None, &mt).ok()?;
+    let mut primeiro: Option<(u32, u32, Vec<u8>)> = None;
+    for _ in 0..24 {
+        let mut flags = 0u32;
+        let mut sample: Option<IMFSample> = None;
+        rd.ReadSample(vs, 0, None, Some(&mut flags), None, Some(&mut sample)).ok()?;
+        let Some(s) = sample else {
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 { break }
+            continue;
+        };
+        let cur = rd.GetCurrentMediaType(vs).ok()?;
+        let wh = cur.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+        let (fw, fh) = ((wh >> 32) as i32, wh as u32 as i32);
+        if fw <= 0 || fh <= 0 { break }
+        // stride negativo = imagem de baixo para cima
+        let stride = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or(-fw * 4);
+        let buf = s.ConvertToContiguousBuffer().ok()?;
+        let mut data: *mut u8 = std::ptr::null_mut();
+        let mut len = 0u32;
+        buf.Lock(&mut data, None, Some(&mut len)).ok()?;
+        let src = std::slice::from_raw_parts(data, len as usize);
+        if src.len() < (fh * stride.abs()) as usize { break }
+        // BGRA de cima para baixo
+        let mut fr = vec![0u8; (fw * fh * 4) as usize];
+        for y in 0..fh {
+            let sy = if stride >= 0 { y } else { fh - 1 - y };
+            let so = (sy * stride.abs()) as usize;
+            let d = (y * fw * 4) as usize;
+            fr[d..d + (fw * 4) as usize].copy_from_slice(&src[so..so + (fw * 4) as usize]);
+        }
+        let _ = buf.Unlock();
+        let mut soma = 0u64;
+        let mut n = 0u64;
+        for i in (0..fr.len() - 3).step_by(4096) {
+            soma += fr[i] as u64 + fr[i + 1] as u64 + fr[i + 2] as u64;
+            n += 1;
+        }
+        let (mut rw, mut rh, mut fr2) = (fw, fh, fr);
+        if rot == 90 || rot == 180 || rot == 270 {
+            let (w2, h2) = if rot == 180 { (fw, fh) } else { (fh, fw) };
+            let mut o = vec![0u8; (w2 * h2 * 4) as usize];
+            for y2 in 0..h2 {
+                for x2 in 0..w2 {
+                    let (x, y) = match rot {
+                        90 => (y2, fh - 1 - x2),
+                        180 => (fw - 1 - x2, fh - 1 - y2),
+                        _ => (fw - 1 - y2, x2),
+                    };
+                    o[((y2 * w2 + x2) * 4) as usize..][..4].copy_from_slice(&fr2[((y * fw + x) * 4) as usize..][..4]);
+                }
+            }
+            rw = w2;
+            rh = h2;
+            fr2 = o;
+        }
+        // reduz para no máximo px de lado
+        let (tw, th) = if rw.max(rh) > px { ((rw * px / rw.max(rh)).max(1), (rh * px / rw.max(rh)).max(1)) } else { (rw, rh) };
+        let mut out = vec![0u8; (tw * th * 4) as usize];
+        for y in 0..th {
+            for x in 0..tw {
+                let (sx, sy) = ((x * rw / tw).min(rw - 1), (y * rh / th).min(rh - 1));
+                out[((y * tw + x) * 4) as usize..][..4].copy_from_slice(&fr2[((sy * rw + sx) * 4) as usize..][..4]);
+            }
+        }
+        for i in (3..out.len()).step_by(4) {
+            out[i] = 255;
+        }
+        let quase_preto = n > 0 && soma / n < 8;
+        if quase_preto {
+            // abertura quase preta: tenta o quadro seguinte, guardando este se for o único
+            if primeiro.is_none() { primeiro = Some((tw as u32, th as u32, out)); }
+            continue;
+        }
+        return Some((tw as u32, th as u32, out));
+    }
+    primeiro
+}
+
 // ---- miniaturas: duas threads pegam o pedido mais novo da fila
 fn thumb_worker(q: Arc<(Mutex<VecDeque<String>>, Condvar)>, h: usize, px: i32) {
     unsafe {
@@ -137,7 +236,14 @@ fn thumb_worker(q: Arc<(Mutex<VecDeque<String>>, Condvar)>, h: usize, px: i32) {
             }
             g.pop_back().unwrap()
         };
-        let mut img = shell_thumbnail(&p, px, SIIGBF_RESIZETOFIT);
+        let mut img = if is_vid(&ext(&p)) {
+            // vídeo sem miniatura do Shell: tenta um quadro pelo Media Foundation antes de cair no ícone
+            shell_thumbnail(&p, px, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY)
+                .or_else(|| quadro_video(&p, px))
+                .or_else(|| shell_thumbnail(&p, px, SIIGBF_RESIZETOFIT))
+        } else {
+            shell_thumbnail(&p, px, SIIGBF_RESIZETOFIT)
+        };
         if let Some((_, _, d)) = &mut img {
             if !d.iter().skip(3).step_by(4).any(|&a| a != 0) {
                 for i in (3..d.len()).step_by(4) {
@@ -389,6 +495,15 @@ fn draw_cell(r: RectF, idx: usize, golden: bool, dark: bool, now: u64) -> RectF 
     ir
 }
 
+/// com os botões da janela à direita (semaforos_direita), a faixa da direita da barra unificada fica livre para eles
+fn recuo_dir() -> f32 {
+    if bar() > 0.0 && comum::semaforo::direita() {
+        84.0
+    } else {
+        0.0
+    }
+}
+
 fn paint_golden(sz: D2D_SIZE_F, dark: bool) {
     a().gh.clear();
     let text_c = if dark { rgb(245, 245, 247, 1.0) } else { rgb(29, 29, 31, 1.0) };
@@ -444,14 +559,15 @@ fn paint_golden(sz: D2D_SIZE_F, dark: bool) {
     pop_clip();
     fill(rf(x0, 0.0, sz.width, tb), if dark { rgb(30, 30, 30, 1.0) } else { rgb(255, 255, 255, 1.0) }, 0.0);
     fill(rf(x0, tb - 0.5, sz.width, tb), sep, 0.0);
-    let tx = x0 + if a().sb_hidden { 140.0 } else { 20.0 };
+    // semaforos_direita=1: sem a faixa dos três botões à esquerda (79 pt), o título sobe para perto da borda
+    let tx = x0 + if a().sb_hidden { comum::semaforo::faixa_esq() + 61.0 } else { 20.0 };
     text(&tr(NAMES[a().view as usize]), tf("titleg"), rf(tx, 10.0, tx + 300.0, 29.0), text_c);
     if let (Some(&f), Some(&l)) = (a().shown.first(), a().shown.last()) {
         let (t0, t1) = (a().all[f].time.min(a().all[l].time), a().all[f].time.max(a().all[l].time));
         let fmt = |t: u64| idioma::date(&st_local(t), idioma::D_SHORT);
         text(&format!("{} – {}", fmt(t0), fmt(t1)), tf("small"), rf(tx, 27.0, tx + 320.0, 42.0), gray);
     }
-    let r_ = std::cell::Cell::new(sz.width - 8.0);
+    let r_ = std::cell::Cell::new(sz.width - 8.0 - recuo_dir());
     let cy = 26.0;
     let group = |w_: f32| {
         let r = rf(r_.get() - w_, cy - 18.0, r_.get(), cy + 18.0);
@@ -541,9 +657,10 @@ fn paint_golden(sz: D2D_SIZE_F, dark: bool) {
             a().gh.push((1, v, r));
         }
     } else {
-        let tbtn = rf(90.0, cy - 18.0, 126.0, cy + 18.0);
+        let f = comum::semaforo::faixa_esq();
+        let tbtn = rf(f + 11.0, cy - 18.0, f + 47.0, cy + 18.0);
         glass_button(tbtn, dark, false);
-        icon_sidebar(pt(108.0, cy), text_c);
+        icon_sidebar(pt(f + 29.0, cy), text_c);
         a().gh.push((2, 0, tbtn));
         bar_button(tbtn);
     }

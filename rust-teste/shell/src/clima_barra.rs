@@ -12,7 +12,7 @@ use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
-use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
+use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT};
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -65,10 +65,10 @@ struct Pal {
 }
 fn colors() -> Pal {
     if ui::dark() {
-        return Pal { tint: col(0.13, 0.13, 0.15, 0.46), text: col(1.0, 1.0, 1.0, 0.95), text2: col(1.0, 1.0, 1.0, 0.62), sep: col(1.0, 1.0, 1.0, 0.20), hover: col(1.0, 1.0, 1.0, 0.10), chuva: col(0.66, 0.78, 0.90, 0.95) };
+        return Pal { tint: crate::som::colors().tint, text: col(1.0, 1.0, 1.0, 0.95), text2: col(1.0, 1.0, 1.0, 0.62), sep: col(1.0, 1.0, 1.0, 0.20), hover: col(1.0, 1.0, 1.0, 0.10), chuva: col(0.66, 0.78, 0.90, 0.95) };
     }
     Pal {
-        tint: if liquid::on() { col(1.0, 1.0, 1.0, 0.62) } else { col(0.97, 0.97, 0.98, 0.66) },
+        tint: crate::som::colors().tint,
         text: col(0.0, 0.0, 0.0, 0.86),
         text2: col(0.0, 0.0, 0.0, 0.50),
         sep: col(0.0, 0.0, 0.0, 0.10),
@@ -77,11 +77,7 @@ fn colors() -> Pal {
     }
 }
 fn raio() -> f32 {
-    if liquid::on() {
-        14.0
-    } else {
-        12.0
-    }
+    crate::som::menu_r()
 }
 fn altura() -> f32 {
     let aviso = s().dados.as_ref().is_some_and(|d| d.tempestade);
@@ -237,6 +233,10 @@ fn fechar() {
         let _ = ShowWindow(st.wnd, SW_HIDE);
         let _ = ShowWindow(st.back, SW_HIDE);
     }
+    // apaga a imagem velha enquanto a janela está escondida: ela guardava o painel inteiro e o vidro com opacidade
+    // total, e o DWM podia mostrá-los por um quadro na próxima abertura (o painel "abre, fecha e abre de novo")
+    ui::gpu_limpa(&mut st.s);
+    backdrop::fade(st.back, 0.0, 1.0, 0.0, 0.0);
     menubar::sound_changed(false); // redesenha a barra: o destaque do item sai
 }
 /// abre o app Tempo (o que o clique no item fazia antes do painel)
@@ -384,21 +384,25 @@ pub fn toggle(item: RECT) {
     st.hover = None;
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe {
-        let _ = GetMonitorInfoW(MonitorFromPoint(POINT { x: item.left, y: item.bottom }, MONITOR_DEFAULTTOPRIMARY), &mut mi);
+        let _ = GetMonitorInfoW(MonitorFromPoint(POINT { x: item.left, y: item.bottom }, MONITOR_DEFAULTTONEAREST), &mut mi);
     }
-    let k = ui::scale(menubar::hwnd());
+    let k = ui::scale_mon(unsafe { MonitorFromPoint(POINT { x: item.left, y: item.bottom }, MONITOR_DEFAULTTONEAREST) });
     let (w_, h) = ((LARG * k).round() as i32, (altura() * k).round() as i32);
     let x = item.left.min(mi.rcMonitor.right - w_ - (5.0 * k) as i32).max(mi.rcMonitor.left + (5.0 * k) as i32);
     let mut y = item.bottom + ((if liquid::on() { 3.0 } else { 1.0 }) * k).round() as i32;
     if menubar::embaixo() {
         y = mi.rcMonitor.top.max(item.top - h - (6.0 * k).round() as i32); // abre para cima
     }
+    // como no menu Som e no painel de Wi-Fi: desenha o primeiro quadro antes de mostrar, senão a imagem da última
+    // abertura pisca inteira antes da animação (parece abrir, fechar e abrir de novo)
     unsafe {
-        let _ = SetWindowPos(st.back, HWND_TOPMOST, x, y, w_, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, y, w_, h, SWP_SHOWWINDOW);
+        let _ = SetWindowPos(st.back, HWND_TOPMOST, x, y, w_, h, SWP_NOACTIVATE);
+        let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, y, w_, h, SWP_NOACTIVATE);
     }
     paint();
     unsafe {
+        let _ = SetWindowPos(st.back, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = SetWindowPos(st.wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         let _ = SetForegroundWindow(st.wnd);
         let _ = SetFocus(st.wnd);
     }

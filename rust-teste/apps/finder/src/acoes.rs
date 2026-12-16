@@ -11,7 +11,8 @@ use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::DataExchange::*;
-use comum::windows::Win32::System::Ole::CF_HDROP;
+use comum::windows::Win32::System::Memory::*;
+use comum::windows::Win32::System::Ole::{OleSetClipboard, CF_HDROP, DROPEFFECT_MOVE};
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
@@ -37,6 +38,10 @@ pub fn run_verb(verb: &str) {
     if paths.is_empty() {
         return;
     }
+    if s().tag_view == VIEW_TRASH && (verb == "copy" || verb == "cut") {
+        trash_clipboard(&paths, verb == "cut");
+        return;
+    }
     let folder = if s().folder.is_empty() { parent(&paths[0]) } else { s().folder.clone() };
     if s().folder.is_empty() {
         paths = same_folder_as(&paths);
@@ -49,6 +54,43 @@ pub fn run_verb(verb: &str) {
         flash(&tr("Não foi possível concluir a ação"));
     } else if verb == "delete" {
         record_trash(&paths);
+    }
+}
+/// Copiar/Recortar na Lixeira (Discord, #199): pela própria Lixeira. Pelos arquivos $Rxxxx soltos, colar numa pasta
+/// trazia o arquivo com o nome de dentro da Lixeira ($Rxxxx.ext) e deixava o $I dele para trás.
+fn trash_clipboard(paths: &[String], cut: bool) {
+    if crate::modo_foto() {
+        return;
+    }
+    if cut && trash_verb(paths, "cut") > 0 {
+        return;
+    }
+    let Some(d) = trash_data_object(paths) else {
+        flash(&tr("Não foi possível concluir a ação"));
+        return;
+    };
+    unsafe {
+        if cut {
+            // sem o verbo "cut" da Lixeira: o mesmo pedido de mover que o Explorador grava
+            let cf = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+            if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, 4) {
+                let p = GlobalLock(h) as *mut u32;
+                if !p.is_null() {
+                    *p = DROPEFFECT_MOVE.0;
+                    let _ = GlobalUnlock(h);
+                    let fe = FORMATETC { cfFormat: cf as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+                    let mut sm = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: h }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
+                    if d.SetData(&fe, &mut sm, true).is_err() {
+                        let _ = GlobalFree(h);
+                    }
+                } else {
+                    let _ = GlobalFree(h);
+                }
+            }
+        }
+        if OleSetClipboard(&d).is_err() {
+            flash(&tr("Não foi possível concluir a ação"));
+        }
     }
 }
 /// liga ou desliga a etiqueta `t` nos itens (gravando no próprio arquivo); t < 0 tira todas
@@ -141,7 +183,7 @@ pub(crate) fn stem_of(name: &str) -> (String, String) {
 pub(crate) fn free_name(folder: &str, stem: &str, ext: &str) -> String {
     let mut n = format!("{stem}{ext}");
     let mut k = 2;
-    while std::path::Path::new(&join(folder, &n)).exists() {
+    while std::fs::symlink_metadata(join(folder, &n)).is_ok() {
         n = format!("{stem} {k}{ext}");
         k += 1;
     }
@@ -158,6 +200,7 @@ fn compress_items(paths: &[String]) {
     let zip = join(&folder, &free_name(&folder, &base, ".zip"));
     let paths = paths.to_vec();
     flash(&tr("Comprimindo…"));
+    crate::set_timer(crate::T_ZIP, 150);
     let h = s().hwnd.0 as isize;
     std::thread::spawn(move || unsafe {
         // code: bit 0 = deu certo; do bit 8 em diante, quantos itens ficaram de fora (em uso, sem permissão)
@@ -226,6 +269,10 @@ pub fn expand_one(z: &str) -> Option<String> {
         // GitLab #11: pelo zip do próprio Finder (o tar.exe caía com emoji no nome); o tar fica de reserva
         let code = match crate::zipar::extrai(z, &tmp) {
             Ok(()) => 0,
+            Err(_) if crate::zipar::cancelado() => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return None; // a pessoa cancelou: não tenta de novo pelo tar.exe
+            }
             Err(e) => {
                 eprintln!("finder: expandir pelo zip falhou ({e}); tenta o tar.exe");
                 let _ = std::fs::remove_dir_all(&tmp);
@@ -268,6 +315,7 @@ fn expand_items(paths: &[String]) {
         return;
     }
     flash(&tr("Expandindo…"));
+    crate::set_timer(crate::T_ZIP, 150);
     let h = s().hwnd.0 as isize;
     std::thread::spawn(move || unsafe {
         let mut ultimo = String::new();
@@ -289,6 +337,12 @@ fn expand_items(paths: &[String]) {
 pub fn on_zip_done(code: usize, z: String) {
     let ok = code & 1 != 0;
     let fora = code >> 8;
+    crate::kill_timer(crate::T_ZIP);
+    if !ok && crate::zipar::cancelado() {
+        flash(&tr("Cancelado"));
+        crate::invalidate();
+        return;
+    }
     if code & 2 == 0 && ok && fora > 0 {
         flash(&tr_pick("Comprimido; {} itens em uso ou sem permissão ficaram de fora", "Compressed; {} items in use or without permission were left out").replace("{}", &fora.to_string()));
     }
@@ -723,10 +777,10 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
             let n = comum::novoarq::fixar_no_dock(paths);
             flash(&if n > 0 { tr("Adicionado ao Dock") } else { tr("Já está no Dock") });
         }
-        M_LAUNCHPAD => {
-            let n = comum::novoarq::fixar_no_launchpad(paths);
-            flash(&if n > 0 { tr("Adicionado ao Launchpad") } else { tr("Já está no Launchpad") });
-        }
+        M_LAUNCHPAD => match comum::novoarq::fixar_no_launchpad(paths) {
+            Ok(n) => flash(&if n > 0 { tr("Adicionado ao Launchpad") } else { tr("Já está no Launchpad") }),
+            Err(e) => flash(&format!("{} ({e})", tr("Não foi possível adicionar ao Launchpad"))),
+        },
         _ if id >= M_NEWFILE0 && ((id - M_NEWFILE0) as usize) < novos.len() => {
             match comum::novoarq::criar(folder, &novos[(id - M_NEWFILE0) as usize]) {
                 Ok(c) => {

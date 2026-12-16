@@ -155,6 +155,8 @@ fn reg_static(nome: &'static str, slot: &'static AtomicU32) -> u32 {
     v
 }
 static MSG_SETTINGS: AtomicU32 = AtomicU32::new(0);
+/// a janela pediu atenção (pisca do Windows, uma notificação): o Shell avisa quando o pulo está desligado
+static MSG_PISCOU: AtomicU32 = AtomicU32::new(0);
 static MSG_SHOW: AtomicU32 = AtomicU32::new(0);
 static MSG_MOVE: AtomicU32 = AtomicU32::new(0);
 pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM, _id: usize, rf_: usize) -> LRESULT {
@@ -189,6 +191,11 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
             // o tema pode ter mudado a altura da barra (Leopard: 22): refaz a moldura e reposiciona a faixa
             let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             paint(i);
+        }
+        let msg_piscou = reg_static("ShellJanelaPiscou", &MSG_PISCOU);
+        if m == msg_piscou && msg_piscou != 0 {
+            // "Pular quando chega uma notificação" desligado: o pisca do Windows não acende e apaga os botões da janela
+            i.pisca_ate = tick().wrapping_add(3000);
         }
         // barra própria: o mouse em cima dos botões do Windows escondidos (fora da faixa, numa linha que sobrou) nem chega
         // ao app. O Chrome acendia o Fechar por baixo (o risco vermelho no canto) e um clique ali podia fechá-lo: o
@@ -297,6 +304,11 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
         // pedido de maximizar pelo menu do sistema (Alt+Espaço, Win+↑ do Windows, atalho do app): vira o "ampliar" ANTES de
         // o Windows maximizar (pelo WM_SIZE a janela aparecia um quadro maximizada: o "salto" do OBS)
         if m == WM_SYSCOMMAND && (w_.0 & 0xFFF0) as u32 == SC_MAXIMIZE && !i.custom && !zoomed(h) && !iconic(h) && i.style as u32 & WS_MAXIMIZEBOX.0 != 0 && zoom != 0 && (i.zoomed || comum::ampliacao::cantos_ao_maximizar()) {
+            toggle_zoom(i);
+            return LRESULT(0);
+        }
+        // ampliada com cantos não é maximizada para o Windows: o SC_RESTORE tem de desfazer o ampliar
+        if m == WM_SYSCOMMAND && (w_.0 & 0xFFF0) as u32 == SC_RESTORE && !i.custom && i.zoomed && !iconic(h) {
             toggle_zoom(i);
             return LRESULT(0);
         }
@@ -556,9 +568,13 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                 LRESULT(0)
             }
             WM_NCACTIVATE => {
+                // o pisca do Windows alterna ativo/inativo para chamar atenção: com o pulo da notificação desligado a
+                // janela de trás fica apagada em vez de acender e apagar os três botões
+                let piscando = i.pisca_ate != 0 && (tick().wrapping_sub(i.pisca_ate) as i32) < 0;
+                let ativo = if piscando && GetForegroundWindow() != h { false } else { w_.0 != 0 };
                 if !i.custom && i.rgn.cx != 0 {
                     // sem o desenho clássico da barra (lParam -1); pintamos nós
-                    i.active = w_.0 != 0;
+                    i.active = ativo;
                     DefSubclassProc(h, m, w_, LPARAM(-1));
                     paint_nc(i);
                     paint(i);
@@ -570,7 +586,7 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                     }
                     return LRESULT(1);
                 }
-                i.active = w_.0 != 0;
+                i.active = ativo;
                 if i.custom {
                     // a cor lembrada do novo estado já neste quadro (antes ficava a do estado anterior até a leitura)
                     cores_do_estado(i, i.active);
@@ -655,6 +671,8 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                 }
                 r
             }
+            // Mesa e Dock: preencher, minimizar ou nada no lugar do zoom (o padrão continua o zoom abaixo)
+            WM_NCLBUTTONDBLCLK if w_.0 as u32 == HTCAPTION && !i.custom && comum::ampliacao::duplo_clique_barra(i.owner, i.style as u32) => LRESULT(0),
             WM_NCLBUTTONDBLCLK if w_.0 as u32 == HTCAPTION && i.style as u32 & WS_MAXIMIZEBOX.0 != 0 && !i.custom => {
                 // sem o botão de maximizar do Windows: o duplo clique na barra continua maximizando
                 toggle_zoom(i);
@@ -745,6 +763,9 @@ pub fn attach(h: HWND, mode: i32) {
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(overlay_proc), hInstance: g_mod(), lpszClassName: w!("MacJanelaBarra"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() });
         }
         cria_fabricas();
+        // janela nova: lê o ajustes.txt agora, sem o valor que sobrou do cache de 3 s desta thread (o "Botões da janela à
+        // direita" salvo antes de abrir a janela já vale nela)
+        tema_tahoe_f(true);
         let ip = Box::into_raw(Box::new(Info::new(h)));
         let i = &mut *ip;
         i.style = get_style(h);
@@ -823,7 +844,7 @@ pub fn attach(h: HWND, mode: i32) {
             if exe_name() != "zen.exe" {
                 i.patch_r = *G_ULTIMO_PATCH.get();
             }
-            lead_w_set(lead_w(i) - *G_SETA_AJUSTE.get());
+            lead_w_set(lead_alvo(i));
             if i.cromo && gancho_abas(true) {
                 let _ = SetPropW(h, w!("MacJanelaAbas"), HANDLE(1 as *mut _));
                 refaz_barra(h); // Chrome medido: as abas começam depois dos botões do Mac
@@ -839,9 +860,13 @@ pub fn attach(h: HWND, mode: i32) {
             i.overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("MacJanelaBarra"), w!(""), WS_POPUP, 0, 0, 1, 1, h, None, g_mod(), None).unwrap_or_default();
         }
         if !i.overlay.0.is_null() {
+            limpa_fundo_auxiliar(i.overlay);
             comum::util::set_wlp(i.overlay, GWLP_USERDATA, ip as isize);
             i.fast_until = tick().wrapping_add(900);
             SetTimer(i.overlay, 1, 16, None);
+            if i.cromo {
+                SetTimer(i.overlay, 12, 40, None); // o menu do ˅ do próprio app (mj3, timer 12)
+            }
             if i.custom && exe_name() == "zen.exe" {
                 medir_botoes(i);
             }
@@ -1090,7 +1115,7 @@ static CHROMIUM: AtomicI32 = AtomicI32::new(-1);
 /// este processo é Chromium/Electron? (só eles recebem o modo barra própria). Calculado uma vez.
 pub fn processo_chromium() -> bool {
     if CHROMIUM.load(Ordering::SeqCst) < 0 {
-        let mut ok = ["chrome.dll", "msedge.dll", "libcef.dll", "opera_browser.dll", "vivaldi.dll"].iter().any(|d| unsafe { GetModuleHandleW(pc(&wz(d))) }.is_ok());
+        let mut ok = ["chrome.dll", "msedge.dll", "libcef.dll", "opera_browser.dll", "vivaldi.dll", "whale.dll"].iter().any(|d| unsafe { GetModuleHandleW(pc(&wz(d))) }.is_ok());
         if !ok {
             let mut p = [0u16; 260];
             let n = unsafe { GetModuleFileNameW(None, &mut p) } as usize;
@@ -1121,6 +1146,11 @@ unsafe fn processar_cantos(h: HWND, m: u32, w_: WPARAM) -> bool {
         return true;
     }
     if m == WM_SYSCOMMAND && (w_.0 & 0xfff0) as u32 == SC_MAXIMIZE && ampliacao::alternar_cantos(h, false) {
+        return true;
+    }
+    // ampliada com cantos não é maximizada para o Windows: sem isto o SC_RESTORE (menu do sistema,
+    // miniatura da barra de tarefas) caía no app e não acontecia nada
+    if m == WM_SYSCOMMAND && (w_.0 & 0xfff0) as u32 == SC_RESTORE && ampliacao::alternar_cantos(h, true) {
         return true;
     }
     if (m == WM_SIZE && w_.0 as u32 == SIZE_MAXIMIZED) || (m == WM_WINDOWPOSCHANGED && zoomed(h)) {
@@ -1350,7 +1380,7 @@ pub fn attach_leve(h: HWND) {
         if st & WS_CHILD.0 != 0 || st & WS_THICKFRAME.0 == 0 || st & WS_MAXIMIZEBOX.0 == 0 || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYOUTRTL.0) != 0 {
             return;
         }
-        if class_name(h) != "Chrome_WidgetWin_1" || !processo_chromium() {
+        if class_name(h) != "Chrome_WidgetWin_1" || !processo_chromium() || chromium_native_frame(h) {
             return;
         }
         let r = win_rect(h);

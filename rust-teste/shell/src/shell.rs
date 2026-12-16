@@ -15,6 +15,7 @@ use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Globalization::*;
 use comum::windows::Win32::Graphics::Dwm::*;
+use comum::windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONULL};
 use comum::windows::Win32::Media::Audio::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::SystemInformation::*;
@@ -38,7 +39,7 @@ pub fn set_inst(h: HINSTANCE) {
 }
 /// pasta do WacOSShell.exe
 pub fn dir() -> String {
-    // no teste (targetelease) os outros apps e os ícones não estão ao lado: usa o bin da instalação do WacOS
+    // no teste (target/release) os outros apps e os ícones não estão ao lado: usa o bin da instalação do WacOS
     DIR.get_or_init(|| {
         let d = exe_dir();
         let bin = install_dir().join("bin");
@@ -128,9 +129,21 @@ static SETTINGS: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new())
 struct Grav {
     mapa: Option<BTreeMap<String, String>>,
     ocupado: bool,
+    retry_blocked: bool,
 }
-static GRAV: Mutex<Grav> = Mutex::new(Grav { mapa: None, ocupado: false });
+static GRAV: Mutex<Grav> = Mutex::new(Grav { mapa: None, ocupado: false, retry_blocked: false });
 static GRAV_CV: Condvar = Condvar::new();
+fn merge_failed_settings(
+    failed: BTreeMap<String, String>,
+    pending: Option<BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    let mut merged = failed;
+    if let Some(pending) = pending {
+        // Changes queued after the failed write are newer and must win.
+        merged.extend(pending);
+    }
+    merged
+}
 /// muda a cada troca de ajuste (set_setting, releitura do arquivo, foto): para memorizar o que deriva dos ajustes
 pub static GERACAO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 pub fn geracao() -> u64 {
@@ -144,11 +157,16 @@ fn settings_path() -> std::path::PathBuf {
 }
 /// espera a gravação na fila (até 3 s)
 pub fn espera_ajustes() {
-    let g = GRAV.lock().unwrap();
+    let mut g = GRAV.lock().unwrap();
+    if g.retry_blocked {
+        g.retry_blocked = false;
+        GRAV_CV.notify_all();
+    }
     let _ = GRAV_CV.wait_timeout_while(g, std::time::Duration::from_secs(3), |g| g.mapa.is_some() || g.ocupado);
 }
 /// o valor vale na hora; o arquivo segue logo depois, numa thread (várias mudanças seguidas viram uma gravação só)
 pub fn set_setting(key: &str, value: &str) {
+    let mut g = GRAV.lock().unwrap();
     SETTINGS.write().unwrap().insert(key.to_string(), value.to_string());
     GERACAO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if foto() {
@@ -157,32 +175,84 @@ pub fn set_setting(key: &str, value: &str) {
     // só as chaves mudadas aqui (issue #258): a gravação relê o arquivo e aplica as mudanças por cima. Gravar o mapa
     // inteiro da memória apagava as linhas postas no arquivo depois de o Shell ler (à mão, por outro app ou por uma
     // versão mais nova) e as que só a outra edição conhece
-    GRAV.lock().unwrap().mapa.get_or_insert_with(BTreeMap::new).insert(key.to_string(), value.to_string());
+    g.mapa.get_or_insert_with(BTreeMap::new).insert(key.to_string(), value.to_string());
+    g.retry_blocked = false;
     static UMA_VEZ: std::sync::Once = std::sync::Once::new();
     UMA_VEZ.call_once(|| {
         std::thread::spawn(|| loop {
             let m = {
                 let mut g = GRAV.lock().unwrap();
-                while g.mapa.is_none() {
+                while g.mapa.is_none() || g.retry_blocked {
                     g = GRAV_CV.wait(g).unwrap();
                 }
                 g.ocupado = true;
                 g.mapa.take().unwrap()
             };
-            if let Err(e) = ajustes::atualizar(&settings_path(), |tudo| tudo.extend(m)) {
-                log!("ajustes: não foi possível gravar ajustes.txt ({e})");
+            let failed = m;
+            let mut succeeded = false;
+            for attempt in 0..5 {
+                match ajustes::atualizar(&settings_path(), |tudo| tudo.extend(failed.clone())) {
+                    Ok(()) => {
+                        succeeded = true;
+                        break;
+                    }
+                    Err(e) => {
+                        if attempt == 0 {
+                            log!("settings: failed to write ajustes.txt ({e}); retrying");
+                        }
+                        if attempt < 4 {
+                            std::thread::sleep(std::time::Duration::from_millis(250 << attempt));
+                        }
+                    }
+                }
             }
-            GRAV.lock().unwrap().ocupado = false;
+            let mut g = GRAV.lock().unwrap();
+            if !succeeded {
+                log!("settings: write still failing after five attempts; keeping pending values");
+                let has_newer_batch = g.mapa.is_some();
+                g.mapa = Some(merge_failed_settings(failed, g.mapa.take()));
+                g.retry_blocked = !has_newer_batch;
+            }
+            g.ocupado = false;
             GRAV_CV.notify_all();
         });
     });
+    drop(g);
     GRAV_CV.notify_all();
+}
+#[cfg(test)]
+mod settings_persistence_tests {
+    use super::merge_failed_settings;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn failed_batch_is_retried_and_newer_values_win() {
+        let failed = BTreeMap::from([
+            ("theme".to_string(), "dark".to_string()),
+            ("language".to_string(), "en".to_string()),
+        ]);
+        let pending = BTreeMap::from([
+            ("theme".to_string(), "light".to_string()),
+            ("dock".to_string(), "1".to_string()),
+        ]);
+
+        let retry = merge_failed_settings(failed, Some(pending));
+
+        assert_eq!(retry["theme"], "light");
+        assert_eq!(retry["language"], "en");
+        assert_eq!(retry["dock"], "1");
+    }
 }
 /// relê o ajustes.txt do zero (uma linha tirada do arquivo volta ao padrão)
 pub fn load_settings() {
     espera_ajustes();
+    let g = GRAV.lock().unwrap();
+    if g.mapa.is_some() || g.ocupado {
+        return; // Keep in-memory values when queued writes did not drain before the timeout.
+    }
     let Ok(novo) = ajustes::ler(&settings_path()) else { return };
     *SETTINGS.write().unwrap() = novo;
+    drop(g);
     GERACAO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::backdrop::reload();
     crate::anim::REDUCE_MOTION.store(setting("reduzir_movimento", "0") == "1", Ordering::Relaxed);
@@ -309,9 +379,21 @@ pub fn alheias_no_topo() -> Vec<HWND> {
 }
 /// devolve as alheias por cima, na mesma ordem
 pub fn devolve_alheias(v: &[HWND]) {
+    if v.is_empty() {
+        return;
+    }
     unsafe {
+        // Raising an always-on-top window on the game's monitor can interrupt exclusive fullscreen.
+        let exclusive_monitor = if SHQueryUserNotificationState().is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN) {
+            MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONULL)
+        } else {
+            HMONITOR::default()
+        };
         for w in v.iter().rev() {
             if IsWindow(*w).as_bool() && IsWindowVisible(*w).as_bool() {
+                if !exclusive_monitor.is_invalid() && MonitorFromWindow(*w, MONITOR_DEFAULTTONULL) == exclusive_monitor {
+                    continue;
+                }
                 let _ = SetWindowPos(*w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
             }
         }
@@ -358,11 +440,16 @@ pub fn hora(st: &SYSTEMTIME, segundos: bool, ampm: bool) -> String {
     let mut suf = [0u16; 16];
     let n = unsafe { GetLocaleInfoEx(PCWSTR::null(), if st.wHour < 12 { LOCALE_S1159 } else { LOCALE_S2359 }, Some(&mut suf)) };
     let sufixo = if n > 1 { from_w(&suf) } else if st.wHour < 12 { "AM".into() } else { "PM".into() };
-    let mut r = if segundos { format!("{h}:{:02}:{:02}", st.wMinute, st.wSecond) } else { format!("{h}:{:02}", st.wMinute) };
-    if ampm {
-        r += &format!(" {sufixo}");
+    let r = if segundos { format!("{h}:{:02}:{:02}", st.wMinute, st.wSecond) } else { format!("{h}:{:02}", st.wMinute) };
+    if !ampm {
+        return r;
     }
-    r
+    // em chinês o AM/PM vem antes da hora (下午 12:39, como no macOS de Taiwan)
+    if matches!(comum::idioma::current(), comum::idioma::ZH | comum::idioma::ZHTW) {
+        format!("{sufixo} {r}")
+    } else {
+        format!("{r} {sufixo}")
+    }
 }
 /// a pasta do programa por trás de um item da pasta Aplicativos, de um atalho ou de um .exe (issue #38: DELTARUNE)
 pub fn pasta_do_app(alvo: &str) -> String {
@@ -526,6 +613,28 @@ pub fn sound(name: &str) {
     unsafe {
         let _ = PlaySoundW(pc(&pw), None, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
     }
+}
+/// toca sons\siri\<name>.wav (ou sons\mac\<fallback>.wav) numa thread se siri_sons=1
+pub fn siri_sound(name: &str, fallback: Option<&str>) {
+    if foto() || setting("siri_sons", "0") != "1" {
+        return;
+    }
+    let root = install_dir();
+    let p = root.join("sons").join("siri").join(format!("{name}.wav"));
+    let fb = fallback.map(|f| root.join("sons").join("mac").join(format!("{f}.wav")));
+    std::thread::spawn(move || {
+        let alvo = if p.is_file() {
+            Some(p)
+        } else {
+            fb.filter(|f| f.is_file())
+        };
+        if let Some(a) = alvo {
+            let pw = wz(&a.to_string_lossy());
+            unsafe {
+                let _ = PlaySoundW(pc(&pw), None, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+            }
+        }
+    });
 }
 /// abre o Ajustes do Sistema na página
 pub fn open_settings(page: &str) {

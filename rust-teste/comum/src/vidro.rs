@@ -54,7 +54,7 @@ pub unsafe fn borda(rt: &ID2D1RenderTarget, r: RectF, rad: f32, px: f32, dark: b
         if c.as_ref().map(|(r0, _)| r0 != rt).unwrap_or(true) {
             let st = [
                 D2D1_GRADIENT_STOP { position: 0.0, color: col(1.0, 1.0, 1.0, 1.0) },
-                D2D1_GRADIENT_STOP { position: 0.45, color: col(1.0, 1.0, 1.0, 0.28) },
+                D2D1_GRADIENT_STOP { position: 0.36, color: col(0.94, 0.98, 1.0, 0.38) },
                 D2D1_GRADIENT_STOP { position: 1.0, color: col(1.0, 1.0, 1.0, 0.0) },
             ];
             *c = rt.CreateGradientStopCollection(&st, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok().map(|s| (rt.clone(), s));
@@ -90,11 +90,11 @@ pub unsafe fn borda(rt: &ID2D1RenderTarget, r: RectF, rad: f32, px: f32, dark: b
     }
     let lit = if spec > 0.001 { corner(kx, ky, kx + ux * d, ky + uy * d, 0.42 * gain * spec) } else { None };
     let (bx, by) = (2.0 * ((r.left + r.right) / 2.0) - kx, 2.0 * ((r.top + r.bottom) / 2.0) - ky);
-    let back = if spec > 0.001 { corner(bx, by, bx - ux * d, by - uy * d, 0.20 * gain * spec) } else { None };
+    let back = if spec > 0.001 { corner(bx, by, bx - ux * d, by - uy * d, 0.34 * gain * spec) } else { None };
     // dois aros de 1 px: o fio nítido e um resto bem fraco do brilho
     for i in 0..2 {
         let inn = (1.0 + i as f32) * px;
-        let a = if i == 0 { 0.85 } else { 0.10 };
+        let a = if i == 0 { 0.94 } else { 0.07 };
         let rr_ = rrect(inn);
         if let Some((l, la)) = &lit {
             l.SetOpacity((a * la).min(1.0));

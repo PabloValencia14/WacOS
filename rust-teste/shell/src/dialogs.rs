@@ -928,6 +928,11 @@ unsafe extern "system" fn on_dialog(_: HWINEVENTHOOK, ev: u32, hwnd: HWND, obj: 
     if obj != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || hwnd.0.is_null() || class_of(hwnd) != "#32770" {
         return;
     }
+    // só janelas de cima: um #32770 filho (página do Painel de Controle NVIDIA, abas de propriedades) nunca é a janela de
+    // arquivos, e o véu deixava a página em camadas e invisível
+    if GetAncestor(hwnd, GA_ROOT) != hwnd {
+        return;
+    }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == SELF_PID.load(Ordering::Relaxed) {
@@ -953,6 +958,11 @@ unsafe extern "system" fn on_dialog(_: HWINEVENTHOOK, ev: u32, hwnd: HWND, obj: 
     if ev == EVENT_OBJECT_CREATE {
         // nasce invisível até sabermos o que é
         if shift() {
+            return;
+        }
+        // janela de arquivos sempre tem barra de título. #32770 sem ela é aviso desenhado pelo próprio programa (Fn+Q e
+        // FnLock da Lenovo, com UpdateLayeredWindow): o véu tirava o WS_EX_LAYERED e o aviso virava um quadrado branco
+        if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0 {
             return;
         }
         veil(hwnd);

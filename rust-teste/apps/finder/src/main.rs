@@ -92,6 +92,7 @@ pub const T_WARMUP: usize = 9;
 pub const T_TAHOE: usize = 10;
 pub const T_DRIVES: usize = 11;
 pub const T_FRENTE: usize = 12;
+pub const T_ZIP: usize = 13; // redesenha o progresso do Comprimir/Expandir
 pub const WM_APP_THUMB: u32 = WM_APP + 1;
 pub const WM_APP_CHANGE: u32 = WM_APP + 2;
 pub const WM_APP_SEARCH: u32 = WM_APP + 3;
@@ -282,6 +283,7 @@ fn create_formats() -> (Fonts, String, String, DWRITE_FONT_WEIGHT) {
     }
     let fonts = Fonts {
         glyph: format(&icons, 14.0, nw, c, m, false),
+        side_glyph: format(&icons, 18.0, nw, c, m, false),
         side: f(13.0, body, l, m, false),
         side_hdr: f(11.0, sb, l, n, false),
         title: f(15.0, sb, l, m, false),
@@ -554,6 +556,7 @@ unsafe fn render_gfx(dc: &ID2D1DeviceContext) {
     } else {
         b.SetColor(&pal.text2);
         text(&rt, &rodape::status_text(), &s().f.status.clone(), rf(sw, h - s().lay.status_h, w_, h), &bb);
+        rodape::draw_zip_progress(&rt, &pal, &b, sw, w_, h);
     }
     rodape::draw_path_bar(&rt, &pal, &b);
     if s().view == View::Icons && !s().pick.on {
@@ -667,6 +670,7 @@ unsafe fn render(rt: &ID2D1RenderTarget) {
     } else {
         b.SetColor(&pal.text2);
         text(rt, &rodape::status_text(), &s().f.status.clone(), rf(sw, h - s().lay.status_h, w_, h), &bb);
+        rodape::draw_zip_progress(rt, &pal, &b, sw, w_, h);
     }
     rodape::draw_path_bar(rt, &pal, &b);
     if s().view == View::Icons && !s().pick.on {
@@ -950,6 +954,10 @@ fn handle_key(mut vk: u16, lparam: isize) -> bool {
         }
         return false;
     }
+    if v == VK_ESCAPE && zipar::progresso().is_some() && !s().ql && !s().view_opts && !s().searching && s().rename_idx < 0 {
+        zipar::cancela(); // Esc cancela o Comprimir/Expandir em andamento (GitLab #29)
+        return true;
+    }
     if v == VK_ESCAPE && s().ql {
         quicklook::ql_close();
         return true;
@@ -1118,11 +1126,11 @@ fn handle_key(mut vk: u16, lparam: isize) -> bool {
         vistas::go_up();
         return true;
     }
-    if (alt && v == VK_LEFT) || (ctrl && v == VK_OEM_4) || (!ctrl && v == VK_BACK) {
+    if (alt && v == VK_LEFT) || (ctrl && v == VK_OEM_4) || (!ctrl && v == VK_BACK) || v == VK_BROWSER_BACK {
         vistas::go_back();
         return true;
     }
-    if (alt && v == VK_RIGHT) || (ctrl && v == VK_OEM_6) {
+    if (alt && v == VK_RIGHT) || (ctrl && v == VK_OEM_6) || v == VK_BROWSER_FORWARD {
         vistas::go_forward();
         return true;
     }
@@ -1141,7 +1149,10 @@ fn handle_key(mut vk: u16, lparam: isize) -> bool {
     }
     if v == VK_RETURN || v == VK_F2 {
         if sel_count() == 1 {
-            vistas::start_rename(s().focus);
+            // renomeia o item selecionado, mesmo se o foco ficou para trás (-1 ou outro item depois de reler a pasta)
+            let f = s().focus;
+            let i = if f >= 0 && (f as usize) < s().items.len() && s().items[f as usize].sel { f } else { s().items.iter().position(|e| e.sel).map(|k| k as i32).unwrap_or(-1) };
+            vistas::start_rename(i);
         }
         return true;
     }
@@ -1293,7 +1304,15 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             mm.ptMinTrackSize = POINT { x: (640.0 * s().scale) as i32, y: (420.0 * s().scale) as i32 };
             return LRESULT(0);
         }
+        // issue #169: o Abrir/Salvar é modal (o programa fica desativado até ele fechar) e, como uma folha do Mac, não
+        // minimiza: minimizado, sumia sem jeito de voltar e o navegador só apitava a cada clique
+        WM_SYSCOMMAND if s().pick.on && (w.0 & 0xFFF0) == SC_MINIMIZE as usize => return LRESULT(0),
         WM_SIZE => {
+            if w.0 == SIZE_MINIMIZED as usize && s().pick.on {
+                // minimizado por fora (ShowWindow de outro programa, Win+↓...): volta na hora
+                let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                return LRESULT(0);
+            }
             if w.0 != SIZE_MINIMIZED as usize {
                 if let Some(g) = GFX.get().as_mut() {
                     g.resize(loword(l.0 as usize), hiword(l.0 as usize));
@@ -1399,6 +1418,16 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             if s().ql && inr(&quicklook::ql_panel(), p) {
                 return LRESULT(0);
             }
+            if s().rename_idx >= 0 && inr(&rename_rect(), p) {
+                // duplo clique no nome em renomeação: seleciona a palavra (não abre o item)
+                let tf = s().f.rename.clone();
+                s().rename.select_word(app2d::dw(), &tf, p);
+                invalidate();
+                return LRESULT(0);
+            }
+            if escolher::picker_name_dblclick(p) {
+                return LRESULT(0);
+            }
             if hit_tool(p) == TB_SEARCH as i32 && search_expanded() {
                 let n = s().search.string().encode_utf16().count() as i32;
                 s().search.select(0, n);
@@ -1453,6 +1482,18 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             if s().rename_idx >= 0 {
                 vistas::end_rename(true);
+            }
+            if !kb && s().view == View::Columns && !s().ql {
+                // Colunas (Discord, build 69): botão direito num item da coluna da pasta aberta (ou de uma coluna da
+                // esquerda) fechava a coluna, porque o hit_item só vê a coluna ativa e o vazio limpava a seleção. Como
+                // no Mac: a coluna do item vira a ativa, ele fica selecionado e o menu é o dele, no ponto do clique
+                let mut cp = sp;
+                let _ = ScreenToClient(h, &mut cp);
+                let d = pt(cp.x as f32 / s().scale, cp.y as f32 / s().scale);
+                if inr(&content_rect(), d) && clique_outra_coluna(d, true) {
+                    acoes::show_context_menu(sp, true, true);
+                    return LRESULT(0);
+                }
             }
             acoes::show_context_menu(sp, kb, false);
             return LRESULT(0);
@@ -1614,6 +1655,18 @@ fn apply_tags(r: &[(String, u32)]) {
 }
 /// arrastando a divisória das colunas (issue #60): (arrastando, x de onde começou, largura de quando começou)
 static COL_DRAG: Global<(bool, f32, f32)> = Global::new((false, 0.0, 0.0));
+/// lista: o botão desceu no espaço vazio de uma linha (fora do ícone e do nome); arrastando, vira retângulo de seleção
+static PRESS_BAND: Global<bool> = Global::new(false);
+/// lista: o ponto (tela, em DIP) está no ícone ou no texto do nome do item i (o que arrasta o item, como no Mac)
+fn no_icone_ou_nome(i: usize, p: Ponto) -> bool {
+    let icone = to_view(inflate(icon_doc(i), 2.0));
+    if inr(&icone, p) {
+        return true;
+    }
+    let l = to_view(label_doc(i));
+    let tw = text_width(&s().items[i].label.clone(), &s().f.row.clone());
+    p.y >= l.top && p.y < l.bottom && p.x >= l.left - 2.0 && p.x <= (l.left + tw + 4.0).min(l.right)
+}
 unsafe fn on_mouse_move(h: HWND, w: WPARAM, l: LPARAM) {
     let p = to_dip(l);
     if s().scroll_drag {
@@ -1691,7 +1744,17 @@ unsafe fn on_mouse_move(h: HWND, w: WPARAM, l: LPARAM) {
     } else if s().drag == Drag::Pending {
         let (dx, dy) = ((get_x_lparam(l) - s().drag_start_px.x).abs(), (get_y_lparam(l) - s().drag_start_px.y).abs());
         if dx > GetSystemMetrics(SM_CXDRAG) || dy > GetSystemMetrics(SM_CYDRAG) {
-            drop::start_drag_out();
+            if *PRESS_BAND.get() {
+                // começou no espaço vazio de uma linha da lista: vira retângulo de seleção (band_start já marcado)
+                *PRESS_BAND.get() = false;
+                let _ = KillTimer(h, T_SLOWRENAME);
+                s().band_mods = 0;
+                s().band_base = vec![false; s().items.len()];
+                s().drag = Drag::Band;
+                update_band(p);
+            } else {
+                drop::start_drag_out();
+            }
         }
     } else if s().drag == Drag::Band {
         update_band(p);
@@ -1701,11 +1764,61 @@ unsafe fn on_mouse_move(h: HWND, w: WPARAM, l: LPARAM) {
         } else {
             kill_timer(T_AUTOSCROLL);
         }
-    } else if w.0 & MK_LBUTTON.0 as usize != 0 && s().search_focus && GetCapture() == h {
-        let tf = s().f.search.clone();
-        s().search.click(app2d::dw(), &tf, p, true);
-        invalidate();
+    } else if w.0 & MK_LBUTTON.0 as usize != 0 && GetCapture() == h {
+        // arrastar para selecionar texto: busca, renomear ou nome do Salvar como
+        if s().search_focus {
+            let tf = s().f.search.clone();
+            s().search.click(app2d::dw(), &tf, p, true);
+            invalidate();
+        } else if s().rename_idx >= 0 {
+            let tf = s().f.rename.clone();
+            s().rename.click(app2d::dw(), &tf, p, true);
+            invalidate();
+        } else if s().pick_name_focus {
+            let tf = s().f.search.clone();
+            s().pick_name.click(app2d::dw(), &tf, p, true);
+            invalidate();
+        }
     }
+}
+/// Colunas: clique numa coluna que não é a ativa (as da esquerda ou a da pasta aberta, à direita) faz dela a coluna
+/// ativa, com o item clicado selecionado. so_item (botão direito): só quando acertou um item; no vazio não mexe.
+/// true = o clique foi dessa coluna e já foi tratado.
+fn clique_outra_coluna(p: Ponto, so_item: bool) -> bool {
+    let c = content_rect();
+    for k in 0..s().col_trail.len() {
+        let x = col_x(k);
+        if p.x < x || p.x >= x + col_lay::col_w() {
+            continue;
+        }
+        let cl = s().col_trail[k].clone();
+        let j = ((p.y - c.top - 4.0 + cl.scroll) / col_lay::ROW_H) as i32;
+        let acertou = j >= 0 && (j as usize) < cl.items.len();
+        if so_item && !acertou {
+            return false;
+        }
+        let pick = if acertou { cl.items[j as usize].path.clone() } else { cl.open.clone() };
+        vistas::column_activate(k, &pick);
+        return true;
+    }
+    let si = single_selected();
+    let rx = active_col_x() + col_lay::col_w();
+    if si >= 0 && s().items[si as usize].dir && p.x >= rx && p.x < rx + col_lay::col_w() {
+        // coluna da direita (pasta aberta)
+        let j = ((p.y - c.top - 4.0) / col_lay::ROW_H) as i32;
+        let kids = vistas::child_items(&s().items[si as usize].path.clone());
+        let pick = if j >= 0 && (j as usize) < kids.len() { kids[j as usize].path.clone() } else { String::new() };
+        if so_item && pick.is_empty() {
+            return false;
+        }
+        vistas::column_enter(si, false);
+        if let Some(i) = s().items.iter().position(|e| !pick.is_empty() && same_path(&e.path, &pick)) {
+            select_only(i as i32);
+        }
+        invalidate();
+        return true;
+    }
+    false
 }
 unsafe fn on_lbutton_down(h: HWND, w: WPARAM, l: LPARAM) {
     let p = to_dip(l);
@@ -1722,6 +1835,7 @@ unsafe fn on_lbutton_down(h: HWND, w: WPARAM, l: LPARAM) {
         if inr(&rename_rect(), p) {
             let tf = s().f.rename.clone();
             s().rename.click(app2d::dw(), &tf, p, w.0 & MK_SHIFT.0 as usize != 0);
+            SetCapture(h); // arrastar para selecionar texto no nome
             invalidate();
             return;
         }
@@ -1828,40 +1942,15 @@ unsafe fn on_lbutton_down(h: HWND, w: WPARAM, l: LPARAM) {
         return;
     }
     acoes::focus_search(false);
-    if s().view == View::Columns {
-        // clique numa coluna que não é a ativa
-        let c = content_rect();
-        for k in 0..s().col_trail.len() {
-            let x = col_x(k);
-            if p.x < x || p.x >= x + col_lay::col_w() {
-                continue;
-            }
-            let cl = s().col_trail[k].clone();
-            let j = ((p.y - c.top - 4.0 + cl.scroll) / col_lay::ROW_H) as i32;
-            let pick = if j >= 0 && (j as usize) < cl.items.len() { cl.items[j as usize].path.clone() } else { cl.open.clone() };
-            vistas::column_activate(k, &pick);
-            return;
-        }
-        let si = single_selected();
-        let rx = active_col_x() + col_lay::col_w();
-        if si >= 0 && s().items[si as usize].dir && p.x >= rx && p.x < rx + col_lay::col_w() {
-            // coluna da direita (pasta aberta)
-            let j = ((p.y - c.top - 4.0) / col_lay::ROW_H) as i32;
-            let kids = vistas::child_items(&s().items[si as usize].path.clone());
-            let pick = if j >= 0 && (j as usize) < kids.len() { kids[j as usize].path.clone() } else { String::new() };
-            vistas::column_enter(si, false);
-            if let Some(i) = s().items.iter().position(|e| !pick.is_empty() && same_path(&e.path, &pick)) {
-                select_only(i as i32);
-            }
-            invalidate();
-            return;
-        }
+    if s().view == View::Columns && clique_outra_coluna(p, false) {
+        return;
     }
     // PR #481 (Jop3r): Shift+clique (sem Ctrl) estende a seleção, acerta a caixa inteira do item e não arrasta
     let ctrl = w.0 & MK_CONTROL.0 as usize != 0;
     let shift = w.0 & MK_SHIFT.0 as usize != 0 && !ctrl;
     let i = hit_item_ex(p, shift);
     s().drag_start_px = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
+    *PRESS_BAND.get() = false;
     if i < 0 && (s().view == View::Columns || s().view == View::Gallery) {
         // sem retângulo de seleção nessas visões
         if s().view == View::Columns {
@@ -1893,6 +1982,15 @@ unsafe fn on_lbutton_down(h: HWND, w: WPARAM, l: LPARAM) {
         }
         s().press_item = i;
         s().drag = Drag::Pending;
+        // lista: a linha inteira responde ao clique, então numa pasta cheia não sobrava vazio para o retângulo de
+        // seleção (Discord, build 69: "selecionar vários com o mouse não funciona"). Como no Finder do Mac, arrastar a
+        // partir do espaço da linha fora do ícone e do nome desenha o retângulo; no nome/ícone continua arrastando o item
+        if s().view == View::List && !ctrl && !no_icone_ou_nome(iu, p) {
+            *PRESS_BAND.get() = true;
+            let c = content_rect();
+            s().band_start = pt(p.x, p.y - c.top + s().scroll);
+            s().band_end = s().band_start;
+        }
     } else {
         s().band_mods = w.0 as u32 & (MK_CONTROL.0 | MK_SHIFT.0);
         if s().band_mods == 0 {
@@ -1918,6 +2016,7 @@ unsafe fn on_lbutton_up(h: HWND, w: WPARAM, l: LPARAM) {
                 0 => {
                     let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
+                1 if s().pick.on => {} // issue #169: Abrir/Salvar não minimiza (a bolinha amarela fica apagada)
                 1 => {
                     let _ = ShowWindow(h, SW_MINIMIZE);
                 }
@@ -2009,6 +2108,7 @@ unsafe fn on_lbutton_up(h: HWND, w: WPARAM, l: LPARAM) {
         set_timer(T_SLOWRENAME, GetDoubleClickTime() + 150);
     }
     s().drag = Drag::None;
+    *PRESS_BAND.get() = false;
     kill_timer(T_AUTOSCROLL);
     if GetCapture() == h {
         let _ = ReleaseCapture();
@@ -2066,6 +2166,12 @@ unsafe fn on_wheel(h: HWND, w: WPARAM, l: LPARAM) {
 }
 unsafe fn on_timer(h: HWND, id: usize) {
     match id {
+        T_ZIP => {
+            if zipar::progresso().is_none() {
+                let _ = KillTimer(h, T_ZIP);
+            }
+            invalidate();
+        }
         T_DRIVES => {
             let _ = KillTimer(h, T_DRIVES);
             lateral::build_sidebar();
@@ -2335,7 +2441,17 @@ fn forward_to_reserve() -> Option<i32> {
         let w16 = wz(&cmd);
         let cd = COPYDATASTRUCT { dwData: COPY_LAUNCH, cbData: (w16.len() * 2) as u32, lpData: w16.as_ptr() as *mut _ };
         let mut r = 0usize;
-        if SendMessageTimeoutW(spare, WM_COPYDATA, WPARAM(0), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 3000, Some(&mut r)).0 == 0 || r == 0 {
+        // Ableton (10/12): duas janelas de Salvar. A reserva tinha acabado de abrir e ainda se preparava: o pedido esgotava
+        // os 3 s, este processo abria a janela dele e a reserva, depois, atendia o pedido que ficou na fila dela (a
+        // segunda janela). Agora primeiro só pergunta se ela responde (sem pedido nenhum na fila); respondendo, o
+        // pedido vai com prazo longo, e quem decide é a resposta dela
+        if SendMessageTimeoutW(spare, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 3000, None).0 == 0 {
+            if let Some(h) = hp {
+                let _ = CloseHandle(h);
+            }
+            return None;
+        }
+        if SendMessageTimeoutW(spare, WM_COPYDATA, WPARAM(0), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 30000, Some(&mut r)).0 == 0 || r == 0 {
             if let Some(h) = hp {
                 let _ = CloseHandle(h);
             }
@@ -2595,6 +2711,16 @@ fn apply_launch(l: &Launch) {
         }
     }
     if s().pick.on {
+        if !modo_foto() && !s().hwnd.0.is_null() {
+            unsafe {
+                // issue #169: sem o botão de minimizar (menu da janela, duplo clique no título com "minimizar", Win+↓)
+                let st = GetWindowLongW(s().hwnd, GWL_STYLE) as u32;
+                if st & WS_MINIMIZEBOX.0 != 0 {
+                    SetWindowLongW(s().hwnd, GWL_STYLE, (st & !WS_MINIMIZEBOX.0) as i32);
+                    let _ = SetWindowPos(s().hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+        }
         if !s().pick.owner.0.is_null() && !modo_foto() {
             unsafe {
                 SetWindowLongPtrW(s().hwnd, GWLP_HWNDPARENT, s().pick.owner.0 as isize); // fica na frente do programa

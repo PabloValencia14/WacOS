@@ -1,8 +1,8 @@
 //! widgets.cpp: os widgets da mesa, como no macOS Sequoia: Relógio Mundial, Tempo, Relógio, Calendário e Nascer do Sol.
 //! Ficam logo acima da área de trabalho (abaixo de todas as janelas), arrastáveis; posições em ajustes.txt.
 //! Medidas da referência (Sequoia, 0,72 px por pt): pequeno 170 × 170 pt, médio 356 × 170 pt, 16 pt entre eles,
-//! canto de 21 pt. Claro: as cores de cada widget (Tempo em degradê do céu, Calendário branco, Relógio Mundial preto,
-//! Relógio em vidro). Escuro: todos em vidro desfocado da mesa, com texto e símbolos brancos.
+//! canto de 21 pt.
+//! The Weather widget shares the Weather app's sky. Other widgets use the theme's colors and glass.
 //! O tempo vem do Open-Meteo (sem chave), a cada 15 min, para a cidade em ajustes.txt (padrão: a do fuso do Windows);
 //! a última resposta fica em %APPDATA%\Shell\tempo.json para aparecer já ao ligar.
 //! Modo foto: --painel=widgets (lê o tempo.json, não busca nada nem grava).
@@ -10,7 +10,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
+use comum::weather_sky::{self, Sky, SkyPhotos};
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Direct2D::Common::*;
@@ -19,8 +21,9 @@ use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Foundation::Numerics::Matrix3x2;
+use comum::windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use comum::windows::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_SZ};
-use comum::windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+use comum::windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime, GetTickCount64, GetWindowsDirectoryW};
 use comum::windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use comum::windows::Win32::System::Time::*;
 use comum::windows::Win32::UI::Accessibility::*;
@@ -40,10 +43,42 @@ const WM_WX_READY: u32 = WM_APP + 60;
 const WM_WG_FRAME: u32 = WM_APP + 61;
 const WM_WG_DESK: u32 = WM_APP + 62;
 const WM_WG_MUSIC: u32 = WM_APP + 63;
+const TIMER_WEATHER_MOTION: usize = 3;
 const PI: f32 = std::f32::consts::PI;
 const PITCH: f32 = SMALL + GAP;
 const SPRING_RESPONSE: f32 = 0.40;
 const SPRING_DAMPING: f32 = 0.86;
+
+fn uptime_label(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    let days = minutes / (24 * 60);
+    let hours = (minutes / 60) % 24;
+    let mins = minutes % 60;
+    if days > 0 { format!("{days}d {hours:02}h") }
+    else if hours > 0 { format!("{hours}h {mins:02}m") }
+    else { format!("{mins}m") }
+}
+fn bytes_label(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let gib = bytes as f64 / GIB;
+    if gib >= 1024.0 { format!("{:.1} TB", gib / 1024.0) }
+    else { format!("{gib:.0} GB") }
+}
+fn system_drive_space() -> (u64, u64) {
+    if crate::foto::exemplo() {
+        return (127 * 1024 * 1024 * 1024, 476 * 1024 * 1024 * 1024);
+    }
+    unsafe {
+        let mut path = [0u16; 260];
+        let n = GetWindowsDirectoryW(Some(&mut path));
+        if n < 3 || n as usize >= path.len() { return (0, 0); }
+        path[3] = 0;
+        let (mut available, mut total) = (0u64, 0u64);
+        if GetDiskFreeSpaceExW(PCWSTR(path.as_ptr()), None, Some(&mut total), Some(&mut available)).is_ok() && total > 0 {
+            (available.min(total), total)
+        } else { (0, 0) }
+    }
+}
 
 /// Tahoe: mais redondos
 fn widget_radius() -> f32 {
@@ -70,6 +105,10 @@ enum Kind {
     Reminders,
     /// Tocando Agora: a capa, a música e os botões, como na Central de Controle
     Music,
+    /// system volume space, sampled periodically from Windows
+    Storage,
+    /// time elapsed since this Windows session started
+    Uptime,
 }
 struct Widget {
     kind: Kind,
@@ -118,6 +157,9 @@ struct S {
     /// janela que recebe os relógios e a chegada do tempo
     timer: HWND,
     dark: bool,
+    weather_photos: SkyPhotos,
+    weather_animation: Option<(usize, Instant)>,
+    windows_reduce_motion: bool,
     placing: bool,
     last_minute: i32,
     drag: Option<usize>,
@@ -147,6 +189,9 @@ struct S {
     /// hora de gravação da pasta das Notas e do lembretes.txt: mudou, os widgets deles pintam no próximo segundo
     mtime_notas: u64,
     mtime_lembretes: u64,
+    disk_available: u64,
+    disk_total: u64,
+    last_disk_query: u64,
 }
 static SS: Global<Option<S>> = Global::new(None);
 fn s() -> &'static mut S {
@@ -169,6 +214,7 @@ struct Weather {
     temp: f32,
     code: i32,
     day: bool,
+    wind: f32,
     hi: f32,
     lo: f32,
     sunrise: [f64; 2],
@@ -178,7 +224,7 @@ struct Weather {
 }
 impl Default for Weather {
     fn default() -> Self {
-        Weather { ok: false, gust_kmh: 0.0, temp: 0.0, code: 0, day: true, hi: 0.0, lo: 0.0, sunrise: [0.0; 2], sunset: [0.0; 2], utc_offset: -3 * 3600, hours: Vec::new() }
+        Weather { ok: false, gust_kmh: 0.0, wind: 0.0, temp: 0.0, code: 0, day: true, hi: 0.0, lo: 0.0, sunrise: [0.0; 2], sunset: [0.0; 2], utc_offset: -3 * 3600, hours: Vec::new() }
     }
 }
 static WX: Mutex<Option<Weather>> = Mutex::new(None);
@@ -439,8 +485,10 @@ fn parse(j: &str) -> Option<Weather> {
     }
     w.temp = number(&cur, "temperature_2m") as f32;
     w.gust_kmh = number(&cur, "wind_gusts_10m") as f32;
-    w.code = number(&cur, "weather_code") as i32;
+    let code = number(&cur, "weather_code");
+    w.code = if code.is_finite() { code as i32 } else { -1 };
     w.day = number(&cur, "is_day") > 0.5;
+    w.wind = (number(&cur, "wind_speed_10m") as f32).max(0.0); // Older caches may omit wind speed.
     let (t, tp, c, d) = (array(&hr, "time"), array(&hr, "temperature_2m"), array(&hr, "weather_code"), array(&hr, "is_day"));
     let pp = array(&hr, "precipitation_probability");
     for i in 0..t.len().min(tp.len()).min(c.len()).min(d.len()) {
@@ -502,7 +550,7 @@ fn tempo_exemplo() -> Weather {
             Hour { t, temp, code: if day && i % 7 == 3 { 1 } else { 0 }, day, chuva: 0 }
         })
         .collect();
-    Weather { ok: true, gust_kmh: 0.0, temp: 23.0, code: 0, day: true, hi: 26.0, lo: 14.0, sunrise: [dia0 + 6.6 * 3600.0, dia0 + 86400.0 + 6.6 * 3600.0], sunset: [dia0 + 19.4 * 3600.0, dia0 + 86400.0 + 19.4 * 3600.0], utc_offset: off, hours }
+    Weather { ok: true, gust_kmh: 0.0, wind: 0.0, temp: 23.0, code: 0, day: true, hi: 26.0, lo: 14.0, sunrise: [dia0 + 6.6 * 3600.0, dia0 + 86400.0 + 6.6 * 3600.0], sunset: [dia0 + 19.4 * 3600.0, dia0 + 86400.0 + 19.4 * 3600.0], utc_offset: off, hours }
 }
 fn load_cache() {
     if let Ok(b) = std::fs::read(cache_path()) {
@@ -751,26 +799,26 @@ unsafe fn gradient(dc: &Dc, y0: f32, y1: f32, a: Cor, b: Cor) -> Option<ID2D1Lin
     let sc = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
     dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt(0.0, y0), endPoint: pt(0.0, y1) }, None, &sc).ok()
 }
-/// céu do app Tempo: azul de dia, noite escura, cinza com nuvem ou chuva
-unsafe fn sky(dc: &Dc, w_: f32, h: f32, code: i32, day: bool) {
-    let rain = code >= 51;
-    let cloudy = code == 3 || code == 45 || code == 48;
-    let (a, b) = if day {
-        if rain {
-            (c(0.29, 0.35, 0.43, 1.0), c(0.45, 0.51, 0.59, 1.0))
-        } else if cloudy {
-            (c(0.40, 0.49, 0.60, 1.0), c(0.58, 0.66, 0.75, 1.0))
-        } else {
-            (c(0.16, 0.40, 0.74, 1.0), c(0.36, 0.60, 0.88, 1.0))
-        }
-    } else if rain || cloudy {
-        (c(0.12, 0.14, 0.19, 1.0), c(0.24, 0.27, 0.33, 1.0))
-    } else {
-        (c(0.03, 0.06, 0.16, 1.0), c(0.12, 0.19, 0.35, 1.0))
+/// Draw the Weather app's sky within the widget's rounded corners.
+unsafe fn weather_background(dc: &Dc, photos: &mut SkyPhotos, area: RectF, wx: &Weather, seconds: f32, opacity: f32) {
+    let Ok(target) = dc.cast::<ID2D1RenderTarget>() else { return };
+    let radius = widget_radius();
+    let Ok(shape) = ui::d2d().CreateRoundedRectangleGeometry(&rr(area, radius, radius)) else { return };
+    let Ok(mask) = shape.cast::<ID2D1Geometry>() else { return };
+    let layer = D2D1_LAYER_PARAMETERS {
+        contentBounds: area,
+        geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
+        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        maskTransform: mat::ident(),
+        opacity,
+        opacityBrush: std::mem::ManuallyDrop::new(None),
+        layerOptions: D2D1_LAYER_OPTIONS_NONE,
     };
-    if let Some(lb) = gradient(dc, 0.0, h, a, b) {
-        dc.FillRoundedRectangle(&rr(rf(0.0, 0.0, w_, h), widget_radius(), widget_radius()), &lb);
-    }
+    target.PushLayer(&layer, None);
+    drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
+    let sky = if wx.ok { Sky::from_code(wx.code) } else { Sky::Unknown };
+    photos.draw(&target, area, sky, wx.day, seconds, wx.wind);
+    target.PopLayer();
 }
 /// mostrador analógico (relógio e relógio mundial)
 #[allow(clippy::too_many_arguments)]
@@ -977,11 +1025,7 @@ unsafe fn paint_world(dc: &Dc, br: &Br, st: Option<&ID2D1StrokeStyle>, w_: f32, 
     }
 }
 // ---------------------------------------------------------------- tempo
-unsafe fn paint_weather(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool) {
-    let wx = wx();
-    if !dark {
-        sky(dc, w_, h, if wx.ok { wx.code } else { 0 }, if wx.ok { wx.day } else { true });
-    }
+unsafe fn paint_weather(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool, wx: &Weather) {
     let city = city();
     let deg = |v: f32| format!("{}°", tf_(v).round() as i64);
     let temp = if wx.ok { deg(wx.temp) } else { "--°".to_string() };
@@ -1042,18 +1086,58 @@ unsafe fn paint_weather(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool) {
 }
 // ---------------------------------------------------------------- relógio
 /// pequeno: o mostrador; grande: o mostrador maior; médio: o mostrador à esquerda e a hora e a data à direita
+/// o relógio no jeito do Mac: mostrador índigo de cantos redondos, 12 marcas claras, ponteiros claros e grossos e o
+/// pino no centro; sem números e sem ponteiro de segundos. No vidro o mostrador fica translúcido e a tinta, branca
+unsafe fn face_mac(dc: &Dc, br: &Br, st: Option<&ID2D1StrokeStyle>, area: RectF, t: &SYSTEMTIME, cidade: &str) {
+    let (cx, cy) = ((area.left + area.right) / 2.0, (area.top + area.bottom) / 2.0);
+    let r = (area.right - area.left).min(area.bottom - area.top) / 2.0;
+    // vidro (Transparente/Tingido, ou Tahoe): sem fill próprio, o vidro de trás (blur + tinta) aparece como nos outros
+    // widgets; só um reflexo claro e leve por cima. Fora do vidro, o mostrador é índigo sólido
+    let vidro = s().vidro_widgets || liquid::on();
+    let (fundo, ink) = if vidro { (c(0.0, 0.0, 0.0, 0.0), WHITE) } else { (c(0.16, 0.15, 0.36, 1.0), c(0.95, 0.95, 0.97, 1.0)) };
+    let pino = c(0.16, 0.15, 0.36, 1.0);
+    if vidro {
+        if let Some(brilho) = gradient(dc, area.top, area.bottom, c(1.0, 1.0, 1.0, 0.10), c(1.0, 1.0, 1.0, 0.0)) {
+            dc.FillRoundedRectangle(&rr(area, widget_radius(), widget_radius()), &brilho);
+        }
+    } else {
+        br.SetColor(&fundo);
+        dc.FillRoundedRectangle(&rr(area, widget_radius(), widget_radius()), br);
+    }
+    br.SetColor(&ink);
+    for i in 0..12 {
+        let a = i as f32 * PI / 6.0;
+        let (dx, dy) = (a.sin(), -a.cos());
+        dc.DrawLine(pt(cx + dx * r * 0.80, cy + dy * r * 0.80), pt(cx + dx * r * 0.92, cy + dy * r * 0.92), br, (r * 0.07).max(1.5), st);
+    }
+    if !cidade.is_empty() {
+        // a cidade escolhida, embaixo do centro (os ponteiros passam por cima)
+        let (sz, mut cl) = (r * 0.135, ink);
+        cl.a *= 0.6;
+        txt(dc, br, &corta(cidade, sz, DWRITE_FONT_WEIGHT_SEMI_BOLD, r * 1.0), sz, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rf(cx - r * 0.6, cy + r * 0.28, cx + r * 0.6, cy + r * 0.48), cl, false);
+    }
+    let sec = t.wSecond as f32 + t.wMilliseconds as f32 / 1000.0;
+    let mn = t.wMinute as f32 + sec / 60.0;
+    let hr = (t.wHour % 12) as f32 + mn / 60.0;
+    let hand = |frac: f32, len: f32, wd: f32| {
+        let a = frac * 2.0 * PI;
+        let (dx, dy) = (a.sin(), -a.cos());
+        dc.DrawLine(pt(cx, cy), pt(cx + dx * len, cy + dy * len), br, wd, st);
+    };
+    br.SetColor(&ink);
+    hand(hr / 12.0, r * 0.52, r * 0.13);
+    hand(mn / 60.0, r * 0.80, r * 0.10);
+    dc.FillEllipse(&ell(pt(cx, cy), r * 0.09, r * 0.09), br);
+    br.SetColor(&pino);
+    dc.FillEllipse(&ell(pt(cx, cy), r * 0.035, r * 0.035), br);
+}
 unsafe fn paint_clock(dc: &Dc, br: &Br, st: Option<&ID2D1StrokeStyle>, w_: f32, h: f32, dark: bool) {
     let (t, cidade) = hora_do_widget("relogio");
-    let (fc, ink) = if dark { (c(0.07, 0.07, 0.08, 0.92), WHITE) } else { (WHITE, c(0.0, 0.0, 0.0, 1.0)) };
-    if h > SMALL + 1.0 {
-        face(dc, br, st, w_ / 2.0, h / 2.0, 160.0, fc, ink, 40.0, true, &t, &cidade);
+    if h > SMALL + 1.0 || w_ < SMALL + 1.0 {
+        face_mac(dc, br, st, rf(0.0, 0.0, w_, h), &t, &cidade);
         return;
     }
-    if w_ < SMALL + 1.0 {
-        face(dc, br, st, w_ / 2.0, h / 2.0, 75.0, fc, ink, 20.0, true, &t, &cidade);
-        return;
-    }
-    face(dc, br, st, h / 2.0, h / 2.0, 75.0, fc, ink, 20.0, true, &t, &cidade);
+    face_mac(dc, br, st, rf(0.0, 0.0, h, h), &t, &cidade);
     let (tx, sub) = if dark { (WHITE, c(1.0, 1.0, 1.0, 0.6)) } else { (c(0.0, 0.0, 0.0, 0.85), c(0.0, 0.0, 0.0, 0.5)) };
     txt(dc, br, &shell::hora(&t, false, false), 44.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(h + 4.0, 42.0, w_ - 12.0, 96.0), tx, true);
     txt(dc, br, &idioma::cap(&idioma::day_name(t.wDayOfWeek as i32, 0)), 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(h + 6.0, 98.0, w_ - 12.0, 116.0), sub, false);
@@ -1208,6 +1292,54 @@ unsafe fn desenha_lua(dc: &Dc, br: &Br, cx: f32, cy: f32, r: f32, k: f64, idade:
     for (x, y, m) in [(-0.30f32, -0.25f32, 0.22f32), (0.05, -0.40, 0.15), (0.30, -0.05, 0.20), (-0.10, 0.18, 0.17), (0.22, 0.42, 0.11), (-0.44, 0.22, 0.10)] {
         dc.FillEllipse(&ell(pt(cx + x * r, cy + y * r), m * r, m * r), br);
     }
+}
+unsafe fn paint_storage(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool) {
+    if !dark {
+        br.SetColor(&WHITE);
+        dc.FillRoundedRectangle(&rr(rf(0.0, 0.0, w_, h), widget_radius(), widget_radius()), br);
+    }
+    let (ink, sub) = if dark { (WHITE, c(1.0, 1.0, 1.0, 0.58)) } else { (c(0.04, 0.05, 0.08, 0.90), c(0.04, 0.05, 0.08, 0.54)) };
+    let accent = c(0.10, 0.48, 0.96, 1.0);
+    br.SetColor(&accent);
+    dc.FillRoundedRectangle(&rr(rf(16.0, 15.0, 39.0, 33.0), 4.0, 4.0), br);
+    br.SetColor(&WHITE);
+    dc.FillEllipse(&ell(pt(34.0, 27.0), 1.7, 1.7), br);
+    txt_corte(dc, br, &tr("Storage"), 13.0, DWRITE_FONT_WEIGHT_BOLD, rf(47.0, 14.0, w_ - 14.0, 35.0), ink, false);
+
+    if s().disk_total == 0 {
+        txt_corte(dc, br, &tr("Storage unavailable"), 12.0, DWRITE_FONT_WEIGHT_MEDIUM, rf(12.0, 68.0, w_ - 12.0, 100.0), sub, false);
+        return;
+    }
+    let available = s().disk_available.min(s().disk_total);
+    txt_corte(dc, br, &tr("System drive"), 11.0, DWRITE_FONT_WEIGHT_MEDIUM, rf(12.0, 39.0, w_ - 12.0, 54.0), sub, false);
+    txt_corte(dc, br, &bytes_label(available), 22.0, DWRITE_FONT_WEIGHT_BOLD, rf(12.0, 54.0, w_ - 12.0, 84.0), ink, false);
+    txt_corte(dc, br, &tr("available"), 12.0, DWRITE_FONT_WEIGHT_MEDIUM, rf(12.0, 83.0, w_ - 12.0, 101.0), sub, false);
+    txt_corte(dc, br, &format!("{} {}", tr("of"), bytes_label(s().disk_total)), 11.5, DWRITE_FONT_WEIGHT_MEDIUM, rf(16.0, 117.0, w_ - 16.0, 135.0), sub, false);
+    let (left, right) = (16.0, w_ - 16.0);
+    let track = rf(left, h - 25.0, right, h - 18.0);
+    br.SetColor(&if dark { c(1.0, 1.0, 1.0, 0.16) } else { c(0.0, 0.0, 0.0, 0.09) });
+    dc.FillRoundedRectangle(&rr(track, 4.0, 4.0), br);
+    let used = (1.0 - available as f32 / s().disk_total as f32).clamp(0.0, 1.0);
+    br.SetColor(&accent);
+    dc.FillRoundedRectangle(&rr(rf(left, track.top, left + (right - left) * used, track.bottom), 4.0, 4.0), br);
+}
+unsafe fn paint_uptime(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool) {
+    if !dark {
+        br.SetColor(&WHITE);
+        dc.FillRoundedRectangle(&rr(rf(0.0, 0.0, w_, h), widget_radius(), widget_radius()), br);
+    }
+    let (ink, sub) = if dark { (WHITE, c(1.0, 1.0, 1.0, 0.58)) } else { (c(0.04, 0.05, 0.08, 0.90), c(0.04, 0.05, 0.08, 0.54)) };
+    let accent = c(0.18, 0.72, 0.43, 1.0);
+    let center = pt(27.0, 25.0);
+    br.SetColor(&accent);
+    dc.DrawEllipse(&ell(center, 10.0, 10.0), br, 2.0, None);
+    dc.DrawLine(pt(center.x, center.y - 5.0), center, br, 1.8, None);
+    dc.DrawLine(center, pt(center.x + 4.0, center.y + 2.5), br, 1.8, None);
+    txt_corte(dc, br, &tr("UPTIME"), 13.0, DWRITE_FONT_WEIGHT_BOLD, rf(48.0, 14.0, w_ - 12.0, 35.0), ink, false);
+    let uptime = if crate::foto::exemplo() { 3 * 24 * 60 * 60 * 1000 + 6 * 60 * 60 * 1000 } else { GetTickCount64() };
+    txt_corte(dc, br, &uptime_label(uptime), 25.0, DWRITE_FONT_WEIGHT_BOLD, rf(12.0, 60.0, w_ - 12.0, 98.0), ink, false);
+    txt_corte(dc, br, &tr("Since last restart"), 12.0, DWRITE_FONT_WEIGHT_MEDIUM, rf(12.0, 101.0, w_ - 12.0, 121.0), sub, false);
+    txt_corte(dc, br, &tr("Windows session"), 11.0, DWRITE_FONT_WEIGHT_MEDIUM, rf(12.0, 135.0, w_ - 12.0, 154.0), sub, false);
 }
 /// pequeno: o nome da fase, a iluminação e a Lua; médio: a Lua à esquerda, e à direita a próxima cheia e a próxima nova.
 /// Fundo escuro como o do Mac (é a noite), também no modo claro.
@@ -1636,7 +1768,15 @@ pub(crate) unsafe fn paint_calendar_content(dc: &Dc, br: &Br, w_: f32, h: f32, d
 unsafe fn paint_sun(dc: &Dc, br: &Br, st: Option<&ID2D1StrokeStyle>, w_: f32, h: f32, dark: bool) {
     let wx = wx();
     if !dark {
-        sky(dc, w_, h, 0, if wx.ok { wx.day } else { true });
+        let (top, bottom) = if wx.ok && !wx.day {
+            (c(0.03, 0.06, 0.16, 1.0), c(0.12, 0.19, 0.35, 1.0))
+        } else {
+            (c(0.16, 0.40, 0.74, 1.0), c(0.36, 0.60, 0.88, 1.0))
+        };
+        if let Some(brush) = gradient(dc, 0.0, h, top, bottom) {
+            let radius = widget_radius();
+            dc.FillRoundedRectangle(&rr(rf(0.0, 0.0, w_, h), radius, radius), &brush);
+        }
     }
     let now = unix_now();
     let (mut to_sunset, mut ev, mut other) = (false, 0.0, 0.0);
@@ -1717,7 +1857,15 @@ unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (boo
     }
     match kind {
         Kind::World => paint_world(dc, &br, caps, w_, h, dark),
-        Kind::Weather => paint_weather(dc, &br, w_, h, dark),
+        Kind::Weather => {
+            let wx = wx();
+            if wx.ok || !dark {
+                let seconds = st.weather_animation.map_or(0.0, |(_, start)| start.elapsed().as_secs_f32());
+                let opacity = if st.vidro_widgets { 0.62 } else { 1.0 };
+                weather_background(dc, &mut st.weather_photos, rf(0.0, 0.0, w_, h), &wx, seconds, opacity);
+            }
+            paint_weather(dc, &br, w_, h, dark, &wx);
+        }
         Kind::Clock => paint_clock(dc, &br, caps, w_, h, dark),
         Kind::Digital => paint_digital(dc, &br, w_, h, dark),
         Kind::Music => paint_music(dc, &br, w_, h, dark),
@@ -1726,6 +1874,8 @@ unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (boo
         Kind::Moon => paint_moon(dc, &br, w_, h, dark),
         Kind::Notes => paint_notes(dc, &br, w_, h, dark),
         Kind::Reminders => paint_reminders(dc, &br, w_, h, dark),
+        Kind::Storage => paint_storage(dc, &br, w_, h, dark),
+        Kind::Uptime => paint_uptime(dc, &br, w_, h, dark),
     }
     if liquid::on() {
         liquid::rim(&dc.cast().unwrap(), rf(0.0, 0.0, w_, h), widget_radius(), dark, 0.9, 1.0, -1.0, -1.0); // Tahoe: contorno especular
@@ -1753,6 +1903,9 @@ unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (boo
     (dark, tint)
 }
 fn paint(i: usize) {
+    paint_frame(i, true);
+}
+fn paint_frame(i: usize, update_backdrop: bool) {
     let st = s();
     let wd = &mut st.w[i];
     if !wd.on || wd.wnd.0.is_null() {
@@ -1764,7 +1917,7 @@ fn paint(i: usize) {
     let (kind, ww_, hh_, glass, back) = (wd.kind, wd.w, wd.h, wd.glass, wd.back);
     let (_, tint) = unsafe { draw_widget(&dc, kind, ww_, hh_, glass) };
     ui::gpu_end(&mut s().w[i].s);
-    if glass {
+    if glass && update_backdrop {
         backdrop::set(back, wpx as f32, hpx as f32, widget_radius() * sc, tint);
     }
 }
@@ -1933,6 +2086,8 @@ fn default_cell(k: Kind) -> (i32, i32) {
         Kind::Notes => (5, 0),
         Kind::Reminders => (4, 1),
         Kind::Music => (0, 2),
+        Kind::Storage => (1, 2),
+        Kind::Uptime => (2, 2),
     }
 }
 fn move_win(i: usize, x: i32, y: i32) {
@@ -1949,9 +2104,18 @@ fn move_win(i: usize, x: i32, y: i32) {
     }
     st.placing = false;
 }
-fn animate(on: bool) {
-    ui::frame_clock(s().timer, WM_WG_FRAME, on);
-    s().last_frame = anim::now();
+fn update_frame_clock(st: &S, show_ghost: bool) {
+    let active_drag = st.drag.filter(|_| st.dragging && st.canto.is_none());
+    let target = active_drag
+        .or_else(|| st.moves.last().map(|movement| movement.w))
+        .map(|index| st.w[index].wnd)
+        .or_else(|| show_ghost.then_some(st.ghost));
+    ui::frame_clock_for(st.timer, WM_WG_FRAME, target.is_some(), target.unwrap_or(st.timer));
+}
+fn animate() {
+    let st = s();
+    st.last_frame = anim::now();
+    update_frame_clock(st, unsafe { IsWindowVisible(st.ghost).as_bool() });
 }
 fn animate_to(i: usize, to: POINT) {
     let st = s();
@@ -1964,7 +2128,7 @@ fn animate_to(i: usize, to: POINT) {
         return;
     }
     st.moves.push(Move { w: i, from: POINT { x: r.left, y: r.top }, to, t0: anim::now() });
-    animate(true);
+    animate();
 }
 fn paint_ghost(i: usize) {
     let st = s();
@@ -2013,9 +2177,7 @@ fn frame() {
             }
         }
         st.last_frame = now;
-        if st.moves.is_empty() && !st.dragging && !(!st.ghost.0.is_null() && IsWindowVisible(st.ghost).as_bool()) {
-            animate(false);
-        }
+        update_frame_clock(st, IsWindowVisible(st.ghost).as_bool());
     }
 }
 fn save_cell(i: usize) {
@@ -2195,6 +2357,27 @@ fn puxa_canto(i: usize, c_: &Canto, dx: i32, dy: i32) {
 fn of(h: HWND) -> Option<usize> {
     s().w.iter().position(|w| w.wnd == h || w.back == h)
 }
+// O widget de Lembretes reutiliza a janela aberta, sem mudar os outros atalhos do app.
+fn mostra_lembretes(app: &str) -> bool {
+    unsafe {
+        let Ok(h) = FindWindowW(w!("LembretesJanela"), None) else { return false };
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == 0 || !apps::exe_of_pid(pid).eq_ignore_ascii_case(app) || !IsWindow(h).as_bool() {
+            return false;
+        }
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_RESTORE);
+        } else if !IsWindowVisible(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_SHOW);
+        }
+        let popup = GetLastActivePopup(h);
+        let alvo = if !popup.0.is_null() && IsWindowVisible(popup).as_bool() && IsWindowEnabled(popup).as_bool() { popup } else { h };
+        shell::traz_pra_frente(alvo);
+        let _ = SetForegroundWindow(alvo);
+        true
+    }
+}
 fn click(i: usize) {
     let target: String = match s().w[i].kind {
         Kind::Weather | Kind::Sun | Kind::Moon => {
@@ -2238,11 +2421,16 @@ fn click(i: usize) {
             // os apps do WacOS; sem eles não há o que abrir
             let exe = if s().w[i].kind == Kind::Notes { comum::nomes::EXE_NOTES } else { comum::nomes::EXE_REMINDERS };
             let app = format!("{}\\{}", shell::dir(), exe);
+            if s().w[i].kind == Kind::Reminders && mostra_lembretes(&app) {
+                return;
+            }
             if std::path::Path::new(&app).exists() {
                 shell::abrir(Some("open"), &app, "", &shell::dir(), SW_SHOWNORMAL);
             }
             return;
         }
+        Kind::Storage => "ms-settings:storagesense".into(),
+        Kind::Uptime => return,
     };
     shell::abrir(Some("open"), &target, "", "", SW_SHOWNORMAL);
 }
@@ -2422,7 +2610,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         st.placing = true;
                         let _ = SetWindowPos(st.ghost, st.w[d].back, st.gx as i32, st.gy as i32, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                         st.placing = false;
-                        animate(true);
+                        animate();
                     }
                     if st.dragging {
                         let p = POINT { x: st.win_start.x + dx, y: st.win_start.y + dy };
@@ -2461,7 +2649,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         let g = grid_now(st.w[d].wnd);
                         let to = cell_px(&g, &st.w[d], st.w[d].rc, st.w[d].row);
                         animate_to(d, to);
-                        animate(true);
+                        animate();
                     } else if m == WM_LBUTTONUP {
                         click(d);
                     }
@@ -2497,6 +2685,47 @@ fn reposition_all() {
         }
     }
 }
+
+unsafe fn foreground_bounds() -> Option<RECT> {
+    let window = GetForegroundWindow();
+    let mut bounds = RECT::default();
+    (!window.0.is_null() && !mesa::is_desk_class(&class_of(window)) && IsWindowVisible(window).as_bool()
+        && !IsIconic(window).as_bool() && GetWindowRect(window, &mut bounds).is_ok()).then_some(bounds)
+}
+
+unsafe fn covered(window: HWND, foreground: Option<RECT>) -> bool {
+    let mut bounds = RECT::default();
+    foreground.is_some_and(|r| {
+        GetWindowRect(window, &mut bounds).is_ok()
+            && r.left <= bounds.left && r.top <= bounds.top && r.right >= bounds.right && r.bottom >= bounds.bottom
+    })
+}
+
+unsafe fn sync_weather_animation(st: &mut S, foreground: Option<RECT>) {
+    if st.timer.0.is_null() {
+        return;
+    }
+    let moving = !st.windows_reduce_motion && !anim::reduce_motion()
+        && WX.lock().unwrap().as_ref().is_some_and(|w| w.ok && Sky::from_code(w.code).moves(w.day));
+    let visible = if moving {
+        st.w.iter().position(|w| w.kind == Kind::Weather && w.on && IsWindowVisible(w.wnd).as_bool() && !covered(w.wnd, foreground))
+    } else {
+        None
+    };
+    match (st.weather_animation, visible) {
+        (None, Some(i)) => {
+            if SetTimer(st.timer, TIMER_WEATHER_MOTION, 40, None) != 0 {
+                st.weather_animation = Some((i, Instant::now()));
+            }
+        }
+        (Some(_), None) => {
+            let _ = KillTimer(st.timer, TIMER_WEATHER_MOTION);
+            st.weather_animation = None;
+        }
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let st = s();
     match m {
@@ -2517,6 +2746,7 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_WX_READY => {
             crate::ilha::weather_changed();
+            sync_weather_animation(st, foreground_bounds());
             for i in 0..st.w.len() {
                 if st.w[i].kind == Kind::Weather || st.w[i].kind == Kind::Sun {
                     paint(i);
@@ -2542,6 +2772,12 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let all = dark != st.dark || t.wMinute as i32 != st.last_minute;
             st.dark = dark;
             st.last_minute = t.wMinute as i32;
+            let disk_due = st.w.iter().any(|w| w.on && w.kind == Kind::Storage)
+                && (st.last_disk_query == 0 || unsafe { GetTickCount64() }.saturating_sub(st.last_disk_query) >= 300_000);
+            if disk_due {
+                (st.disk_available, st.disk_total) = system_drive_space();
+                st.last_disk_query = unsafe { GetTickCount64() }.max(1);
+            }
             // área de trabalho mudou (a barra de menus reservou a faixa de cima depois, ou o Dock mudou): reposiciona.
             // O Shell muda a área sem avisar todo mundo (os widgets ficavam por cima da barra de menus, 17/11/2026)
             let work = crate::principal::work_area_for(primary());
@@ -2553,11 +2789,8 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let below = (0..st.w.len()).find(|&i| st.w[i].on).is_some_and(below_desktop);
             // a janela da frente cobre o widget inteiro (app maximizado ou em tela cheia): os ponteiros não são vistos,
             // então não pinta a cada segundo; descoberto, o próximo tique pinta tudo
-            let frente = {
-                let fg = GetForegroundWindow();
-                let mut r = RECT::default();
-                if !fg.0.is_null() && !mesa::is_desk_class(&class_of(fg)) && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() && GetWindowRect(fg, &mut r).is_ok() { Some(r) } else { None }
-            };
+            let frente = foreground_bounds();
+            sync_weather_animation(st, frente);
             // Notas e Lembretes: o app gravou (troca o arquivo por um .tmp, a pasta muda de hora): pinta já
             let (mut mud_n, mut mud_l) = (false, false);
             if st.w.iter().any(|w| w.on && w.kind == Kind::Notes) {
@@ -2582,7 +2815,7 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 }
                 // o digital sem segundos só muda na virada do minuto (all)
                 let k = st.w[i].kind;
-                if all || k == Kind::Clock || k == Kind::World || (k == Kind::Notes && mud_n) || (k == Kind::Reminders && mud_l) {
+                if all || k == Kind::Clock || k == Kind::World || (k == Kind::Notes && mud_n) || (k == Kind::Reminders && mud_l) || (k == Kind::Storage && disk_due) {
                     let mut wr = RECT::default();
                     let coberto = frente.is_some_and(|f| GetWindowRect(st.w[i].wnd, &mut wr).is_ok() && f.left <= wr.left && f.top <= wr.top && f.right >= wr.right && f.bottom >= wr.bottom);
                     if coberto {
@@ -2601,12 +2834,22 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             fetch();
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == TIMER_WEATHER_MOTION => {
+            if let Some((i, _)) = st.weather_animation {
+                paint_frame(i, false); // Skip repainting the glass and other widgets.
+            }
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE => {
             reposition_all();
             LRESULT(0)
         }
-        WM_SETTINGCHANGE if wp.0 as u32 == SPI_SETWORKAREA.0 => {
-            reposition_all();
+        WM_SETTINGCHANGE => {
+            st.windows_reduce_motion = weather_sky::windows_reduces_motion();
+            sync_weather_animation(st, foreground_bounds());
+            if wp.0 as u32 == SPI_SETWORKAREA.0 {
+                reposition_all();
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(h, m, wp, lp),
@@ -2657,13 +2900,17 @@ pub fn settings_changed() {
         let want = shell::setting(&format!("widget.{}.on", st.w[i].id), padrao_on(st.w[i].kind)) != "0";
         if want != st.w[i].on {
             show(i, want);
+            if want && st.w[i].kind == Kind::Storage {
+                st.last_disk_query = 0;
+            }
         }
     }
+    unsafe { sync_weather_animation(st, foreground_bounds()) };
 }
 /// widget.<id>.on quando a pessoa nunca escolheu: os do Mac ligados; os novos (relógio digital, Lua, Notas,
 /// Lembretes, Tocando Agora) desligados
 fn padrao_on(k: Kind) -> &'static str {
-    if matches!(k, Kind::Digital | Kind::Moon | Kind::Notes | Kind::Reminders | Kind::Music) {
+    if matches!(k, Kind::Digital | Kind::Moon | Kind::Notes | Kind::Reminders | Kind::Music | Kind::Storage | Kind::Uptime) {
         "0"
     } else {
         "1"
@@ -2681,6 +2928,8 @@ fn lista() -> Vec<Widget> {
         Widget::new(Kind::Notes, "notas", "Notas", SMALL, SMALL),
         Widget::new(Kind::Reminders, "lembretes", "Lembretes", SMALL, SMALL),
         Widget::new(Kind::Music, "musica", "Tocando Agora", MEDIUM, SMALL),
+        Widget::new(Kind::Storage, "storage", "Storage", SMALL, SMALL),
+        Widget::new(Kind::Uptime, "uptime", "Uptime", SMALL, SMALL),
     ]
 }
 pub fn create(hi: HINSTANCE) -> bool {
@@ -2700,6 +2949,7 @@ pub fn create(hi: HINSTANCE) -> bool {
     }
     st.w = lista();
     st.dark = ui::dark();
+    st.windows_reduce_motion = weather_sky::windows_reduces_motion();
     load_cache();
     for i in 0..st.w.len() {
         unsafe {
@@ -2787,6 +3037,9 @@ pub fn foto(tela_w: f32, tela_h: f32, barra_h: f32, dock_h: f32, todos: bool) {
             position(i, false, false);
         }
     }
+    if st.w.iter().any(|w| w.on && w.kind == Kind::Storage) {
+        (st.disk_available, st.disk_total) = system_drive_space();
+    }
     if todos || crate::foto::exemplo() {
         // uma faixa de exemplo: a foto não fala com os apps de mídia
         let art = (0..64 * 64u32).flat_map(|p| [(90 + p / 64 * 2) as u8, (60 + p % 64) as u8, 220 - (p / 64) as u8, 255]).collect();
@@ -2818,6 +3071,23 @@ pub fn foto(tela_w: f32, tela_h: f32, barra_h: f32, dock_h: f32, todos: bool) {
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn new_local_widgets_are_available_in_the_gallery_and_off_by_default() {
+        let widgets = lista();
+        assert!(widgets.iter().any(|w| w.kind == Kind::Storage && w.id == "storage" && w.name == "Storage"));
+        assert!(widgets.iter().any(|w| w.kind == Kind::Uptime && w.id == "uptime" && w.name == "Uptime"));
+        assert_eq!(padrao_on(Kind::Storage), "0");
+        assert_eq!(padrao_on(Kind::Uptime), "0");
+    }
+
+    #[test]
+    fn local_storage_and_uptime_values_format_compactly() {
+        assert_eq!(bytes_label(127 * 1024 * 1024 * 1024), "127 GB");
+        assert_eq!(bytes_label(1024_u64.pow(4)), "1.0 TB");
+        assert_eq!(uptime_label(3 * 24 * 60 * 60 * 1000 + 6 * 60 * 60 * 1000), "3d 06h");
+        assert_eq!(uptime_label(2 * 60 * 60 * 1000 + 5 * 60 * 1000), "2h 05m");
+    }
 
     #[test]
     fn cidades_do_relogio_mundial() {

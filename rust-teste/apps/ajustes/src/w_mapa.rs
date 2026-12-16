@@ -202,6 +202,7 @@ pub fn abre_sub(id: &str) -> bool {
     let Some((_, sub)) = resolve(id) else { return false };
     match sub {
         Nada => return false,
+        Pagina("AirDrop e Continuidade", f) => push_page(&crate::navigation::title("airdrop", ""), f),
         Pagina(t, f) => push_page(t, f),
         Privacidade(cap) => return crate::w_priv::abre(cap),
         Armazenamento => crate::storage::open(),

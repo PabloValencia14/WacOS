@@ -22,6 +22,7 @@ pub mod cfmt;
 pub mod cidades;
 pub mod cjk;
 pub mod ctxmenu;
+pub mod cursor;
 pub mod modernos; // comandos do menu moderno do Windows 11 (issue #559)
 pub mod gpu;
 pub mod google_calendar;
@@ -29,6 +30,7 @@ pub mod icones_online;
 pub mod idioma;
 pub mod leopard;
 pub mod nomes;
+pub mod palavras; // atalhos de palavra-chave do Spotlight
 pub mod novoarq; // Novo Arquivo (issue #454)
 pub mod pressao;
 pub mod rede;
@@ -40,9 +42,11 @@ pub mod squircle;
 pub mod tahoe;
 pub mod tema;
 pub mod temperatura;
+pub mod touch_keyboard;
 pub mod url_busca; // URLs que o Shell aceita buscar (fontes da Ilha)
 pub mod util;
 pub mod vidro;
+pub mod weather_sky;
 
 pub use cfmt::Arg;
 pub use idioma::{tr, tr_pick};
@@ -71,3 +75,5 @@ macro_rules! cf {
         $crate::cfmt::format(&$f, &[$($crate::cfmt::Arg::from($a)),*])
     };
 }
+
+pub mod live_text;

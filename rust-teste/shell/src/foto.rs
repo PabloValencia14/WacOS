@@ -253,6 +253,7 @@ pub fn rodar(out: &str, args: &[String]) -> Result<()> {
         let mut linha = format!("{painel}\t{}\tmin {:.2} ms\tmediana {:.2} ms\tp95 {:.2} ms", v.len(), q(0.0), q(0.5), q(0.95));
         // só o desenho de novo (sem refazer a lista de apps, a busca etc.), nos painéis que sabem
         let repinta: Option<fn()> = match painel.split(':').next().unwrap_or("") {
+            "ilha" => Some(crate::ilha::foto_repinta),
             "central" => Some(crate::central::foto_repinta),
             "missioncontrol" => Some(crate::missioncontrol::foto_repinta),
             "launchpad" => Some(crate::launchpad::foto_repinta),

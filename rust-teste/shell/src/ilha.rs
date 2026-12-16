@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use comum::windows::core::*;
 use comum::windows::Foundation::{EventRegistrationToken, TypedEventHandler};
@@ -48,7 +48,7 @@ use crate::{anim, apps, central, liquid, log, menubar, shell, tray, ui, widgets}
 #[path = "flow.rs"]
 mod flow;
 #[path = "t3code.rs"]
-mod t3code;
+pub(crate) mod t3code;
 #[path = "ilha_share.rs"]
 mod ilha_share;
 #[path = "ilha_mirror.rs"]
@@ -111,6 +111,9 @@ const WM_IL_FLOW: u32 = WM_APP + 80;
 const WM_IL_T3: u32 = WM_APP + 79;
 const WM_IL_T3_REPLY: u32 = WM_APP + 82;
 const WM_IL_PERIPH: u32 = WM_APP + 83;
+const WM_IL_AGENDA: u32 = WM_APP + 84;
+const WM_IL_POWER: u32 = WM_APP + 85;
+const WM_IL_VOLUME_READY: u32 = WM_APP + 86;
 const TM_T3: usize = 150;
 /// a pessoa falou por cima da resposta (voz::vigia_interrupcao): a Ilha já se calou e a gravação segue
 const WM_IL_INTERROMPE: u32 = WM_APP + 31;
@@ -191,6 +194,7 @@ enum Mode {
     Open,
     Ia,
     FlowLive,
+    Claude,
     T3Prompt,
     CaptureTools,
 }
@@ -203,7 +207,9 @@ const TAB_IA: usize = 5; // só com a IA ligada (ilha_ia)
 const TAB_FLOW: usize = 6;
 const TAB_T3: usize = 7;
 const TAB_CAPTURE: usize = 8;
-const TAB_N: usize = 9;
+const TAB_CLAUDE: usize = 9;
+const TAB_QUOTA: usize = 10;
+const TAB_N: usize = 11;
 
 #[derive(Default)]
 struct CaptureRecording {
@@ -215,6 +221,7 @@ static CAPTURE_RECORDING: Global<CaptureRecording> = Global::new(CaptureRecordin
 const TM_CAPTURE_RECORDING: usize = 21;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hud {
+    Peripheral,
     Vol,
     Caps,
     Bat,
@@ -273,7 +280,7 @@ const BODY_H: f32 = 106.0;
 const NOTCH_W: f32 = 185.0;
 const BORING_OPEN_W: f32 = 640.0;
 const BORING_OPEN_H: f32 = 190.0;
-const TM_BORING_STATUS: usize = 149; // distinct from monitor (147) and privacy (148)
+const TM_BORING_STATUS: usize = 153;
 const TM_BORING_MIRROR: usize = 151;
 const WING_ACT: f32 = 12.0;
 const WING_HUD: f32 = 18.0;
@@ -458,6 +465,10 @@ enum HitId {
     BoringHudBrightness,
     BoringMediaSkip,
     BoringMediaVolume,
+    LyricJump,
+    BoringMusicQueue,
+    BoringQueueTrack,
+    BoringMusicCompact,
     T3Wing,
     T3Thread,
     T3Focus,
@@ -470,7 +481,13 @@ enum HitId {
     T3TaskList,
     T3TaskRow,
     T3TaskPage,
+    T3View,
+    T3ActivityRow,
+    T3ActivityPage,
+    T3CopyDetail,
+    T3CurrentStep,
     SimpItem,
+    IaQuotaRefresh,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -522,6 +539,7 @@ struct S {
     copy_on: bool,
     copy_files: bool,
     shot_clip: bool,
+    peripheral: (String, String, i32, String),
     aviso_txt: String,
     copy_at: u32,
     style: Style,
@@ -555,6 +573,7 @@ struct S {
     tab: usize,
     hub_style: bool,
     hub_music: bool,
+    music_compact_on: bool,
     panel_scroll: f32,
     expanded_content_override_h: f32,
     tab_at: f64,
@@ -583,6 +602,7 @@ struct S {
     meter: Option<IAudioMeterInformation>,
     meter_at: f64,
     eq_frame: f64,
+    eq_timer_ms: u32,
     bars: [f32; 4],
     clips: VecDeque<String>,
     clip_tentou: i32,
@@ -601,14 +621,21 @@ struct S {
     hover_arg: i32,
     press_hit: HitId,
     press_arg: i32,
+    pressed_queue_video_id: Option<String>,
     press_pt: POINT,
     flash_at: f64,
     flash_clip: i32,
     theme: Theme,
     ola_tentativas: i32,
     flow: flow::Snapshot,
+    claude_on: bool,
+    cl: crate::ilha_claude::Estado,
     t3: t3code::Snapshot,
     t3_sel: usize,
+    t3_selected_id: String,
+    t3_view: usize,
+    t3_activity_scroll: usize,
+    t3_activity_selected: Option<usize>,
     t3_task_scroll: usize,
     t3_task_rows: usize,
     t3_task_selected: Option<usize>,
@@ -643,6 +670,7 @@ fn s() -> &'static mut S {
         copy_on: true,
         copy_files: false,
         shot_clip: false,
+        peripheral: Default::default(),
         aviso_txt: String::new(),
         copy_at: 0,
         style: Style::Notch,
@@ -674,6 +702,7 @@ fn s() -> &'static mut S {
         tab: TAB_HOME,
         hub_style: false,
         hub_music: false,
+        music_compact_on: false,
         panel_scroll: 0.0,
         expanded_content_override_h: 0.0,
         tab_at: -1e9,
@@ -702,6 +731,7 @@ fn s() -> &'static mut S {
         meter: None,
         meter_at: -1e9,
         eq_frame: 0.0,
+        eq_timer_ms: 0,
         bars: [0.18; 4],
         clips: VecDeque::new(),
         clip_tentou: 0,
@@ -720,14 +750,21 @@ fn s() -> &'static mut S {
         hover_arg: -1,
         press_hit: HitId::None,
         press_arg: -1,
+        pressed_queue_video_id: None,
         press_pt: POINT::default(),
         flash_at: 0.0,
         flash_clip: -1,
         theme: Theme::Sequoia,
         ola_tentativas: 0,
         flow: flow::Snapshot::default(),
+        claude_on: false,
+        cl: Default::default(),
         t3: t3code::Snapshot::default(),
         t3_sel: 0,
+        t3_selected_id: String::new(),
+        t3_view: 0,
+        t3_activity_scroll: 0,
+        t3_activity_selected: None,
         t3_task_scroll: 0,
         t3_task_rows: 0,
         t3_task_selected: None,
@@ -1060,13 +1097,31 @@ fn metadata_media_duration(title: &str, artist: &str) -> f64 {
     MEDIA_DURATION_LOOKUP.lock().unwrap().as_ref().and_then(|state| state.completed.as_ref())
         .filter(|(t, a, _)| t == title && a == artist).and_then(|(_, _, duration)| *duration).unwrap_or(0.0)
 }
+fn estimated_position(previous: f64, elapsed_ms: f64, playing: bool, duration: f64, seek: Option<f64>) -> f64 {
+    if let Some(position) = seek { return position.max(0.0); }
+    let elapsed = if playing && (0.0..21_600_000.0).contains(&elapsed_ms) { elapsed_ms / 1000.0 } else { 0.0 };
+    let next = previous + elapsed;
+    if duration > 1.0 && next >= duration && playing { next % duration } else { next }
+}
+
+#[test]
+fn zero_samples_with_duration_keep_the_playback_clock() {
+    let mut pos = 0.0;
+    for _ in 0..15 { pos = estimated_position(pos, 1000.0, true, 240.0, None); }
+    assert_eq!(pos, 15.0);
+    assert_eq!(estimated_position(pos, 3000.0, false, 240.0, None), 15.0);
+    assert_eq!(estimated_position(pos, 1000.0, true, 240.0, Some(0.0)), 0.0);
+    assert_eq!(estimated_position(pos, 1000.0, true, 240.0, Some(72.0)), 72.0);
+}
 fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32, f64)>, last_key: &mut String, ret: &mut Retentar) -> Result<()> {
     let (old_app, old_start) = with_m(|m| (m.md.aumid.clone(), m.md.start));
     let same_app = ses.SourceAppUserModelId().map(|id| id.to_string() == old_app).unwrap_or(false);
     let start_now = ses.GetTimelineProperties().and_then(|tl| tl.StartTime()).map(|t| t.Duration as f64 / 1e7).unwrap_or(old_start);
     let mut accepted_seek = None;
     for (c, v) in cmds {
-        if c == 5 && (!same_app || !v.is_finite() || v < 0.0) { continue; }
+        // A session change must not send a pending command to another player.
+        if !same_app || (c == 5 && (!v.is_finite() || v < 0.0)) { continue; }
+        if c == 5 && simpmusic::clock(&old_app, Some(v)).is_some() { continue; }
         let result = match c {
             1 => ses.TryTogglePlayPauseAsync().and_then(|a| a.get()),
             2 => ses.TrySkipNextAsync().and_then(|a| a.get()),
@@ -1100,6 +1155,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     let p = ses.TryGetMediaPropertiesAsync()?.get()?;
     out.title = p.Title()?.to_string();
     out.artist = p.Artist()?.to_string();
+    let native_duration = simpmusic::refresh_native_track(&out.title, &out.artist, out.aumid.to_ascii_lowercase().contains("simpmusic"));
     if out.title.is_empty() {
         out.has = false; // aba do navegador parada
     }
@@ -1112,8 +1168,13 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     out.seek_max = (seek_end - start).max(0.0);
     out.range_only = end <= start && out.seek_max > 1.0;
     out.len = if end > start { end - start } else if out.range_only { out.seek_max } else { 0.0 };
+    if native_duration > 1.0 && (out.len <= 1.0 || out.range_only) {
+        out.len = native_duration;
+        out.range_only = false;
+    }
     pos -= start;
-    out.position_estimated = out.len <= 1.0 && pos <= 0.0;
+    // Some players publish a duration but refresh a zero position every second.
+    out.position_estimated = pos <= 0.0;
     if out.has && (out.len <= 1.0 || out.range_only) { request_media_duration(&out.title, &out.artist); }
     if out.playing && !out.position_estimated {
         // o app avisa a posição de vez em quando: soma o tempo desde o aviso
@@ -1130,14 +1191,18 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     static EST: Global<(String, f64, f64, bool)> = Global::new((String::new(), 0.0, 0.0, false));
     let e = EST.get();
     if key != e.0 { *e = (key.clone(), 0.0, agora, false); }
-    if out.position_estimated {
-        if let Some(v) = accepted_seek.filter(|_| !new_track) { e.1 = v; }
-        else if e.3 {
-            let d = (agora - e.2) / 1000.0;
-            if d > 0.0 && d < 6.0 * 3600.0 { e.1 += d; }
-        }
-        pos = e.1;
-    } else { e.1 = pos.max(0.0); }
+    if let Some((position, duration)) = simpmusic::clock(&out.aumid, None) {
+        pos = position;
+        out.len = duration;
+        out.range_only = false;
+        out.position_estimated = false;
+        out.can_seek = true;
+        out.seek_min = 0.0;
+        out.seek_max = duration;
+    } else if out.position_estimated {
+        pos = estimated_position(e.1, agora - e.2, e.3, out.len, accepted_seek);
+    }
+    e.1 = pos.max(0.0);
     e.2 = agora;
     e.3 = out.playing;
     out.pos = if pos < 0.0 { 0.0 } else if out.len > 1.0 && !out.range_only { pos.min(out.len) } else { pos };
@@ -1503,9 +1568,15 @@ fn peak() -> f32 {
         None => 0.0,
     }
 }
-fn step_bars() {
+fn step_bars(now: f64, interval_ms: u32) {
     let st = s();
-    let now = anim::now();
+    if anim::reduce_motion() {
+        st.bars = [0.18; 4];
+        return;
+    }
+    if now - st.eq_frame < f64::from(interval_ms) - 1.0 {
+        return;
+    }
     let dt = (now - st.eq_frame).clamp(1.0, 100.0) as f32;
     st.eq_frame = now;
     let t = (now / 1000.0) as f32;
@@ -1513,7 +1584,11 @@ fn step_bars() {
     const PH: [f32; 4] = [0.3, 1.9, 3.1, 4.4];
     let mut lvl = 0.18;
     if st.m.playing {
-        let p = if st.foto.is_some() { 0.0 } else { peak() };
+        // Interpolate every frame, but do not increase audio driver traffic with display Hz.
+        static SAMPLE: Global<(f64, f32)> = Global::new((0.0, 0.0));
+        let sample = SAMPLE.get();
+        if st.foto.is_none() && now - sample.0 >= 32.0 { *sample = (now, peak()); }
+        let p = if st.foto.is_some() { 0.0 } else { sample.1 };
         lvl = if p > 0.002 { (0.45 + p.sqrt() * 0.8).clamp(0.0, 1.0) } else { 0.8 }; // sem medida: balanço calmo
     }
     for i in 0..4 {
@@ -1949,7 +2024,7 @@ fn copy_text(t: &str) {
 // ================= o que a ilha mostra
 fn shows_media() -> bool {
     let st = s();
-    st.m.has && (st.m.playing || st.pause_hold)
+    st.m.has && (st.m.playing || st.pause_hold || (notch() && st.music_compact_on))
 }
 fn notch() -> bool {
     s().style == Style::Notch
@@ -2227,7 +2302,7 @@ fn capture_tool_click(action: i32) {
 
 fn want() -> Mode {
     let st = s();
-    if st.overview {
+    if st.overview || crate::isla_bridge::should_yield_notch() {
         return Mode::Hidden;
     }
     if *CAPTURE_PAUSE.get() != 0 {
@@ -2260,6 +2335,8 @@ fn want() -> Mode {
         Mode::Media
     } else if st.t_run {
         Mode::Timer
+    } else if claude_ativo() {
+        Mode::Claude
     } else if st.style == Style::Aviso && st.priv_ == 0 && !ia().mascote && !topo_revela() && !t3_active() {
         Mode::Hidden
     } else {
@@ -2285,6 +2362,9 @@ fn size_of(m: Mode) -> Size {
     let st = s();
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
     let t3w = if t3_active() { 36.0 } else { 0.0 };
+    if m == Mode::Hud && st.hud == Hud::Peripheral {
+        return if notch() { sz(304.0, st.bar_pt + 58.0, 10.0, 20.0) } else { sz(304.0, 60.0, 22.0, 22.0) };
+    }
     if m == Mode::Open && ia().grande {
         if notch() {
             let body = expanded_layout().viewport_h;
@@ -2353,7 +2433,7 @@ fn size_of(m: Mode) -> Size {
             // o HUD do 10.5 pendurado reto da barra, cantos de painel 6/10
             return match m {
                 Mode::Idle => sz(NOTCH_W + pv + t3w, h, 0.0, 6.0),
-                Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 0.0, 6.0),
+                Mode::Media | Mode::Timer | Mode::Claude => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 0.0, 6.0),
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
                 Mode::Open => sz(OPEN_W, h + BODY_H + letra_h(), 0.0, 10.0),
@@ -2362,7 +2442,7 @@ fn size_of(m: Mode) -> Size {
         }
         return match m {
             Mode::Idle => sz(NOTCH_W + pv + t3w, h, 6.0, 9.0),
-            Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 6.0, 9.0),
+            Mode::Media | Mode::Timer | Mode::Claude => sz(NOTCH_W + 2.0 * WING_ACT + pv + t3w, h, 6.0, 9.0),
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
             Mode::Open => sz(OPEN_W + 38.0, h + BODY_H + letra_h(), 19.0, if visual_ilha() == 0 { 16.0 } else { 24.0 }), // com as orelhas
@@ -2371,7 +2451,7 @@ fn size_of(m: Mode) -> Size {
     }
     match m {
         Mode::Idle => sz(112.0 + pv + t3w, PILL_H, 11.0, 11.0),
-        Mode::Media | Mode::Timer => sz(150.0 + pv + t3w, PILL_H, 11.0, 11.0),
+        Mode::Media | Mode::Timer | Mode::Claude => sz(150.0 + pv + t3w, PILL_H, 11.0, 11.0),
         Mode::Hud => sz(176.0, PILL_H, 11.0, 11.0),
         Mode::Peek => sz(320.0, 54.0, 20.0, 20.0),
         Mode::Open => {
@@ -2391,19 +2471,61 @@ fn size_of(m: Mode) -> Size {
 }
 /// o período armado do TM_IA (0 = desligado)
 static RITMO_IA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn expanded_music_frames() -> bool {
+    let st = s();
+    st.shown && st.mode == Mode::Open && st.tab == TAB_HOME && notch() && st.m.has
+        && !anim::reduce_motion() && !crate::leve::tela_apagada()
+        && (st.m.playing || (!st.hub_music && px_fundo_animado() && !crate::leve::economia()))
+}
+
+fn media_bar_interval() -> u32 {
+    if crate::leve::economia() || crate::leve::ativo() { 100 } else { 33 }
+}
+
+fn media_timer_interval() -> u32 {
+    let st = s();
+    let home = st.mode == Mode::Open && st.tab == TAB_HOME;
+    let assistant = st.mode == Mode::Open && ia().grande && st.tab == TAB_IA && ia().sub == SUB_INICIO;
+    if !st.shown || !st.m.has || !(st.mode == Mode::Media || home || assistant) || crate::leve::tela_apagada() || expanded_music_frames() {
+        return 0;
+    }
+    if anim::reduce_motion() {
+        // Keep elapsed time and synchronized lyric changes visible with motion reduced.
+        return if st.m.playing && (home || assistant) { 250 } else { 0 };
+    }
+    if st.m.playing || st.bars.iter().any(|b| (b - 0.18).abs() > 0.01) { media_bar_interval() } else { 0 }
+}
+
+fn set_media_timer(interval_ms: u32) {
+    let st = s();
+    if st.eq_timer_ms == interval_ms {
+        return;
+    }
+    unsafe {
+        if interval_ms == 0 {
+            let _ = KillTimer(st.wnd, TM_EQ);
+        } else if SetTimer(st.wnd, TM_EQ, interval_ms, None) == 0 {
+            return;
+        }
+    }
+    st.eq_timer_ms = interval_ms;
+}
+
 fn update_timers() {
+    claude_timers();
     let st = s();
     if st.foto.is_some() {
         return;
     }
+    if anim::reduce_motion() {
+        st.bars = [0.18; 4];
+    }
+    set_media_timer(media_timer_interval());
+    if expanded_music_frames() {
+        start_frames();
+    }
     unsafe {
-        let eq = st.shown && st.m.has && (st.mode == Mode::Media || (st.mode == Mode::Open && (st.tab == TAB_HOME || (ia().grande && st.tab == TAB_IA && ia().sub == SUB_INICIO)))) && (st.m.playing || st.bars.iter().any(|b| (b - 0.18).abs() > 0.01));
-        // issue #490: na bateria, 10 quadros por segundo; com a tela apagada, parado (energia_mudou religa)
-        if eq && !crate::leve::tela_apagada() {
-            SetTimer(st.wnd, TM_EQ, if crate::leve::economia() { 100 } else { 33 }, None);
-        } else {
-            let _ = KillTimer(st.wnd, TM_EQ);
-        }
         if st.t_run && !st.t_paused {
             SetTimer(st.wnd, TM_TICK, 250, None); // corre mesmo escondido: precisa avisar ao acabar
         } else {
@@ -2431,7 +2553,7 @@ fn update_timers() {
         // só o fundo de manchas anda (~0,1 rad/s): 15 quadros por segundo bastam, metade do trabalho de repintar o painel
         let so_fundo = !notch() && !tick && st.shown && st.mode == Mode::Open && a.grande && px_fundo_animado();
         crate::espectro::liga(st.shown && st.mode == Mode::Open && a.grande && (st.tab == TAB_HOME || (st.tab == TAB_IA && a.sub == SUB_INICIO)) && st.m.has && st.m.playing);
-        // re-armar a cada chamada (o TM_EQ chama a 33 ms) adiaria um relógio mais lento para sempre: só quando muda
+        // Rearm only when the interval changes so other updates cannot defer the next tick.
         if (tick || so_fundo) && !crate::leve::tela_apagada() {
             let ms = if so_fundo { if crate::leve::economia() { 132 } else { 66 } } else if crate::leve::economia() { 66 } else { 33 };
             if RITMO_IA.swap(ms, Ordering::Relaxed) != ms {
@@ -2448,10 +2570,12 @@ fn update_timers() {
             && (matches!(st.mode, Mode::Idle | Mode::Media | Mode::Timer)
                 || (st.mode == Mode::Open
                     && (st.tab == TAB_T3 || (a.grande && st.tab == TAB_IA && a.sub == SUB_INICIO))));
-        if t3_anim {
-            SetTimer(st.wnd, TM_T3, if crate::leve::economia() { 100 } else { 50 }, None);
-        } else {
-            let _ = KillTimer(st.wnd, TM_T3);
+        // Frequent updates must not reset an outstanding animation deadline.
+        static T3_INTERVAL: AtomicI32 = AtomicI32::new(0);
+        let interval = if !t3_anim { 0 } else if crate::leve::economia() { 100 } else { 50 };
+        if T3_INTERVAL.swap(interval, Ordering::Relaxed) != interval {
+            if interval == 0 { let _ = KillTimer(st.wnd, TM_T3); }
+            else if SetTimer(st.wnd, TM_T3, interval as u32, None) == 0 { T3_INTERVAL.store(0, Ordering::Relaxed); }
         }
     }
 }
@@ -2573,6 +2697,7 @@ fn update() {
         if m != Mode::T3Prompt && st.t3_reply_focus { t3_reply_focus_set(false); }
         if m != Mode::Open && ilha_mirror::active() { stop_boring_mirror(); }
         if m == Mode::Open {
+            st.music_compact_on = false;
             BORING_BATTERY_DETAILS.store(false, Ordering::Relaxed);
             BORING_DAY.store(0, Ordering::Relaxed);
             BORING_AGENDA_SCROLL.store(0, Ordering::Relaxed);
@@ -2671,9 +2796,18 @@ fn timer_left() -> f64 {
         (st.t_end - anim::now()).max(0.0)
     }
 }
+pub(crate) fn focus_session(minutes: u64) {
+    crate::central::pause_banners(minutes);
+    let st = s();
+    if st.on && !st.wnd.0.is_null() && !st.t_run && !st.t_paused {
+        timer_start(minutes as f64);
+    }
+    aviso(&format!("{} · {minutes} min", tr("Foco")));
+}
 fn timer_start(minutes: f64) {
     let st = s();
     st.t_total = minutes * 60000.0;
+    crate::isla_bridge::push_timer(&tr("Timer"), &clock(st.t_total / 1000.0), 1.0, false);
     st.t_end = anim::now() + st.t_total;
     st.t_run = true;
     st.t_paused = false;
@@ -2682,6 +2816,7 @@ fn timer_start(minutes: f64) {
 }
 fn timer_stop() {
     let st = s();
+    crate::isla_bridge::dismiss_timer();
     st.t_run = false;
     st.t_paused = false;
     update();
@@ -3627,7 +3762,35 @@ unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, r:
         central::sym(dc, br, name, fallback, r, tinta(&c));
         return;
     }
-    simbolo::draw(&dc.cast().unwrap(), name, r, &br.cast().unwrap());
+    let rt = dc.cast().unwrap();
+    let brush = br.cast().unwrap();
+    if simbolo::draw(&rt, name, r, &brush) {
+        return;
+    }
+    let (alias, glyph) = match name {
+        "backward.fill" => ("", 0xE892),
+        "shuffle" => ("", 0xE8B1),
+        "repeat" => ("", 0xE8EE),
+        "repeat.1" => ("", 0xE8ED),
+        "music.note.list" => ("list.bullet", 0xE8FD),
+        "macwindow" => ("macwindow.on.rectangle", 0xE8A7),
+        "crop" => ("", 0xE7A8),
+        "mic.fill" => ("microphone.fill", 0xE720),
+        "chevron.compact.up" => ("", 0xE70E),
+        "gobackward.15" | "goforward.15" => {
+            // Segoe has numbered skip glyphs for different durations. Keep the actual 15-second label.
+            let glyph = if name == "gobackward.15" { 0xE7A7 } else { 0xE7A6 };
+            let cx = (r.left + r.right) / 2.0;
+            let size = (r.right - r.left).min(r.bottom - r.top);
+            central::sym(dc, br, "", glyph, around(cx, r.top + size * 0.30, size * 0.64, size * 0.64), tinta(&c));
+            static FORMAT: Global<Option<IDWriteTextFormat>> = Global::new(None);
+            let format = FORMAT.get().get_or_insert_with(|| fmt(7.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false));
+            text(dc, br, "15", format, rf(r.left, r.top + size * 0.48, r.right, r.bottom + 1.0), c);
+            return;
+        }
+        _ => return,
+    };
+    central::sym(dc, br, alias, glyph, r, tinta(&c));
 }
 fn around(cx: f32, cy: f32, w: f32, h: f32) -> RectF {
     rf(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
@@ -3664,10 +3827,14 @@ fn add_hit(id: HitId, r: RectF, arg: i32) {
 }
 fn hover(id: HitId, arg: i32) -> bool {
     let st = s();
-    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo | HitId::T3Thread | HitId::T3PromptOpt | HitId::T3PromptApprove | HitId::BoringCalendarDay | HitId::BoringMeetingJoin | HitId::BoringShelfPreview | HitId::BoringShelfSelect | HitId::BoringShelfRemove | HitId::BoringMediaSkip))
+    if matches!(id, HitId::CaptureTool | HitId::LyricJump) { return st.hover_hit == id && st.hover_arg == arg; }
+    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo | HitId::T3Thread | HitId::T3View | HitId::T3ActivityRow | HitId::T3ActivityPage | HitId::T3TaskRow | HitId::T3TaskPage | HitId::T3CopyDetail | HitId::T3CurrentStep | HitId::T3PromptOpt | HitId::T3PromptApprove | HitId::BoringCalendarDay | HitId::BoringMeetingJoin | HitId::BoringShelfPreview | HitId::BoringShelfSelect | HitId::BoringShelfRemove | HitId::BoringMediaSkip))
 }
 fn layer_op(dc: &ID2D1DeviceContext, op: f32, mask: Option<ID2D1Geometry>, opb: Option<ID2D1Brush>, bounds: RectF) {
-    let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, geometricMask: std::mem::ManuallyDrop::new(mask), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: op, opacityBrush: std::mem::ManuallyDrop::new(opb), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
+    layer_op_with_transform(dc, op, mask, opb, bounds, mat::ident());
+}
+fn layer_op_with_transform(dc: &ID2D1DeviceContext, op: f32, mask: Option<ID2D1Geometry>, opb: Option<ID2D1Brush>, bounds: RectF, transform: comum::windows::Foundation::Numerics::Matrix3x2) {
+    let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, geometricMask: std::mem::ManuallyDrop::new(mask), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: transform, opacity: op, opacityBrush: std::mem::ManuallyDrop::new(opb), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
     unsafe { dc.PushLayer(&lp, None) };
     // o D2D guarda a própria referência: sem soltar, a máscara e o pincel de cada quadro ficavam para sempre
     drop(std::mem::ManuallyDrop::into_inner(lp.geometricMask));
@@ -3679,10 +3846,18 @@ unsafe fn draw_art(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF,
         let bs = a.GetSize();
         let side = bs.width.min(bs.height);
         let src = rf((bs.width - side) / 2.0, (bs.height - side) / 2.0, (bs.width + side) / 2.0, (bs.height + side) / 2.0);
-        let g = ui::d2d().CreateRoundedRectangleGeometry(&comum::rr(r, rad, rad)).ok();
-        let has = g.is_some();
-        if let Some(g) = g {
-            layer_op(dc, 1.0, Some(g.cast().unwrap()), None, INF);
+        // A moving cover only needs a translation of its existing shape.
+        type CoverMask = ([f32; 3], ID2D1Geometry);
+        static MASK: Global<Option<CoverMask>> = Global::new(None);
+        let key = [r.right-r.left, r.bottom-r.top, rad];
+        let cached = MASK.get();
+        if cached.as_ref().is_none_or(|item| item.0 != key) {
+            *cached = ui::d2d().CreateRoundedRectangleGeometry(&comum::rr(rf(0.,0.,key[0],key[1]),rad,rad))
+                .and_then(|shape| shape.cast()).ok().map(|shape| (key,shape));
+        }
+        let has = cached.is_some();
+        if let Some((_,mask)) = cached.as_ref() {
+            layer_op_with_transform(dc,1.0,Some(mask.clone()),None,r,mat::trans(r.left,r.top));
         }
         dc.DrawBitmap(&a, Some(&r), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&src), None);
         if has {
@@ -3817,7 +3992,7 @@ unsafe fn draw_progress(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, tr: 
         dc.FillRoundedRectangle(&comum::rr(rf(fill.left, fill.top, fill.right, (fill.top + fill.bottom) / 2.0), r / 2.0, r / 2.0), br);
     }
 }
-const TAB_GLYPH: [u16; TAB_N] = [0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE99A, 0xE720, 0xE945, 0xE722];
+const TAB_GLYPH: [u16; TAB_N] = [0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE99A, 0xE720, 0xE945, 0xE722, 0xE945, 0xE9D9];
 /// b = o corpo (no notch, sem as orelhas); o cabeçalho fica na faixa da barra de menus
 unsafe fn draw_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     draw_header_com(dc, br, b, true);
@@ -3838,6 +4013,8 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
         if i == TAB_FLOW && !st.flow.available && !st.flow.running && st.tab != TAB_FLOW {
             continue;
         }
+        if i == TAB_CLAUDE && !claude_on() { continue; }
+        if i == TAB_QUOTA && !ia_uso_on() && st.tab != TAB_QUOTA { continue; }
         if i == TAB_T3 && !st.t3.server_alive && st.t3.threads.is_empty() && st.tab != TAB_T3 {
             continue;
         }
@@ -3865,7 +4042,7 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
             chip(dc, br, r, chip_r(18.0), if on { 1.0 } else { 0.0 });
         }
         // os símbolos SF das abas (01/12/2026: no lugar dos glifos da fonte do Windows); o glifo fica de reserva
-        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "flow.logo", "bolt.fill", "record.circle"];
+        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "flow.logo", "bolt.fill", "record.circle", "sparkles", "gauge.with.dots.needle.67percent"];
         let icon_color = if on && wacos { acento_wacos() } else if on { WHITE } else { GRAY };
         br.SetColor(&tinta(&icon_color));
         let sym_r = around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 11.0);
@@ -3963,7 +4140,7 @@ unsafe fn draw_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
     // #342: apps como o KuGou nunca informam o tempo da faixa: a duração que a letra conhece entra no lugar
     let len = if st.m.len > 1.0 { st.m.len } else { crate::letra::duracao() };
     let tl = has && len > 1.0;
-    let pos = if has { (st.m.pos + if st.m.playing && st.foto.is_none() { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len.max(0.0)) } else { 0.0 };
+    let pos = if has { boring_media_pos().min(len.max(0.0)) } else { 0.0 };
     let trk = rf(l + 36.0, ty - 1.5, r - 38.0, ty + 1.5);
     if tl {
         text(dc, br, &clock_floor(pos), &f.small, rf(l, ty - 7.0, trk.left - 4.0, ty + 7.0), WHITE);
@@ -5105,25 +5282,25 @@ unsafe fn draw_t3_idle_strip(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
 fn t3_status_label(t: &t3code::ActiveThread) -> (String, Cor) {
     if t.pending_requests > 0 {
         let lbl = if t.pending_kind == "user_input" {
-            tr_pick("Pergunta", "Input")
+            notch_text("Pergunta", "Input", "Pregunta")
         } else {
-            tr_pick("Aprovação", "Approval")
+            notch_text("Aprovação", "Approval", "Aprobación")
         };
         return (lbl, ORANGE);
     }
     if t.subagent_count > 0 {
         let lbl = if t.subagent_count == 1 {
-            tr_pick("1 subagente", "1 subagent")
+            notch_text("1 subagente", "1 subagent", "1 subagente")
         } else {
-            format!("{} {}", t.subagent_count, tr_pick("subagentes", "subagents"))
+            format!("{} {}", t.subagent_count, notch_text("subagentes", "subagents", "subagentes"))
         };
         return (lbl, col(0.35, 0.76, 1.0, 1.0));
     }
     let lbl = match t.run_status.as_str() {
-        "queued" => tr_pick("Na fila", "Queued"),
-        "preparing" | "starting" => tr_pick("Iniciando", "Starting"),
-        "waiting" => tr_pick("Aguardando", "Waiting"),
-        _ => tr_pick("Rodando", "Running"),
+        "queued" => notch_text("Na fila", "Queued", "En cola"),
+        "preparing" | "starting" => notch_text("Iniciando", "Starting", "Iniciando"),
+        "waiting" => notch_text("Aguardando", "Waiting", "Esperando"),
+        _ => notch_text("Rodando", "Running", "En curso"),
     };
     (lbl, col(0.35, 0.76, 1.0, 1.0))
 }
@@ -5296,159 +5473,166 @@ unsafe fn draw_t3_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca:
     dc.FillRoundedRectangle(&comum::rr(pill, 11.0, 11.0), br);
     text(dc, br, &badge, &f.small_c, pill, bc);
     chip(dc, br, btn, 11.0, if hover(HitId::T3Focus, -1) { 1.0 } else { 0.0 });
-    text(dc, br, &tr_pick("Abrir", "Open"), &f.small_c, btn, WHITE);
+    text(dc, br, &notch_text("Abrir", "Open", "Abrir"), &f.small_c, btn, WHITE);
     add_hit(HitId::T3Focus, btn, -1);
 
     let proj = if th.project_name.is_empty() { "T3 CODE".to_string() } else { th.project_name.to_uppercase() };
     text(dc, br, &proj, &fonte_painel(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, pill.left - 8.0, y + 13.0), col(1.0, 1.0, 1.0, 0.42));
-    text(dc, br, &th.title, &fonte_painel(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y + 13.0, pill.left - 8.0, y + 34.0), WHITE);
-    y += 38.0;
+    text(dc, br, &th.title, &fonte_painel(16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y + 13.0, pill.left - 8.0, y + 45.0), WHITE);
+    y += 49.0;
 
-    draw_provider_logo(dc, br, around(l + 6.0, y + 7.5, 11.0, 11.0), &th.provider);
-    let mut row1 = Vec::new();
-    if !th.model.is_empty() {
-        row1.push(th.model.clone());
-    } else if !th.provider.is_empty() {
-        row1.push(th.provider.clone());
-    }
-    if !th.provider.is_empty() && !th.model.is_empty() {
-        row1.push(th.provider.clone());
-    }
-    row1.push("Windows".into());
-    text(dc, br, &row1.join("  |  "), &fonte_painel(10.0, DWRITE_FONT_WEIGHT_MEDIUM), rf(l + 16.0, y, r, y + 15.0), col(1.0, 1.0, 1.0, 0.72));
-    y += 16.0;
+    draw_t3_views(dc, br, ca, y, sel);
+    return;
+}
+unsafe fn draw_t3_views(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF, mut y: f32, sel: usize) {
+    let st = s();
+    let f = fonts();
+    let th = &st.t3.threads[sel];
+    let (l, r) = (ca.left, ca.right);
+    let provider = if th.model.is_empty() { th.provider.as_str() } else { th.model.as_str() };
+    draw_provider_logo(dc, br, around(l + 6.0, y + 8.0, 12.0, 12.0), &th.provider);
+    text(dc, br, provider, &fonte_painel(11.5, DWRITE_FONT_WEIGHT_MEDIUM), rf(l + 18.0, y, r - 70.0, y + 17.0), col(1.0, 1.0, 1.0, 0.78));
+    let time = if !th.elapsed.is_empty() { th.elapsed.as_str() } else { th.started_hhmm.as_str() };
+    text(dc, br, time, &fonte_painel(10.5, DWRITE_FONT_WEIGHT_MEDIUM), rf(r - 66.0, y, r, y + 17.0), GRAY);
+    y += 22.0;
 
-    let task_min_space = if th.plan_steps.is_empty() { 0.0 } else if th.plan_steps.len() > 1 { 41.0 } else { 33.0 };
-    let mut row2 = Vec::new();
-    if !th.started_hhmm.is_empty() && !th.elapsed.is_empty() {
-        row2.push(format!("{} {} · {}", tr_pick("Ativo desde", "Working since"), th.started_hhmm, th.elapsed));
-    } else if !th.elapsed.is_empty() {
-        row2.push(th.elapsed.clone());
+    let tabs = [notch_text("Resumo", "Summary", "Resumen"), notch_text("Atividade", "Activity", "Actividad"), notch_text("Plano", "Plan", "Plan")];
+    let tab_gap = 6.0;
+    let tab_w = ((r - l - tab_gap * 2.0) / 3.0).max(44.0);
+    for (i, label) in tabs.iter().enumerate() {
+        let rect = rf(l + i as f32 * (tab_w + tab_gap), y, l + i as f32 * (tab_w + tab_gap) + tab_w, y + 25.0);
+        let active = st.t3_view == i;
+        let hot = hover(HitId::T3View, i as i32);
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if active { 0.16 } else if hot { 0.10 } else { 0.045 })));
+        dc.FillRoundedRectangle(&comum::rr(rect, 7.0, 7.0), br);
+        text(dc, br, label, &f.small_c, rect, if active { WHITE } else { GRAY });
+        add_hit(HitId::T3View, rect, i as i32);
     }
-    if !th.branch.is_empty() {
-        row2.push(th.branch.clone());
-    }
-    if !row2.is_empty() && ca.bottom - y >= task_min_space + 18.0 {
-        text(dc, br, &row2.join("  |  "), &fonte_painel(10.0, DWRITE_FONT_WEIGHT_NORMAL), rf(l, y, r, y + 15.0), GRAY);
-        y += 18.0;
-    } else if task_min_space == 0.0 || ca.bottom - y >= task_min_space + 4.0 {
-        y += 4.0;
-    }
-
-    let activity_bottom = ca.bottom - task_min_space;
-    let activity_rows = ((activity_bottom - (y + 20.0)) / 17.0).floor().max(0.0) as usize;
-    let feed_limit = activity_rows.min(if th.plan_steps.is_empty() { 4 } else { 2 });
-    if !th.activity_feed.is_empty() && feed_limit > 0 {
-        text(dc, br, &tr_pick("Atividade", "Activity"), &fonte_painel(9.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, r, y + 14.0), col(1.0, 1.0, 1.0, 0.42));
-        y += 16.0;
-        let mono = ui::format_face("Consolas", 10.5, DWRITE_FONT_WEIGHT_NORMAL);
-        for e in th.activity_feed.iter().take(feed_limit) {
-            if y + 17.0 > activity_bottom {
-                break;
+    y += 31.0;
+    match st.t3_view {
+        1 => {
+            let count = th.activity_feed.len();
+            let rows = 3usize;
+            let last = count.saturating_sub(rows);
+            st.t3_activity_scroll = st.t3_activity_scroll.min(last);
+            let start = st.t3_activity_scroll;
+            let end = (start + rows).min(count);
+            let page_right = if count > rows { r - 48.0 } else { r };
+            text(dc, br, &format!("{} · {}", notch_text("Atividade recente", "Recent activity", "Actividad reciente"), count), &fonte_painel(10.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, page_right, y + 16.0), GRAY);
+            if count > rows {
+                draw_t3_activity_pager(dc, br, rf(r - 44.0, y - 2.0, r, y + 19.0), start > 0, end < count);
             }
-            let cyan = col(0.22, 0.78, 0.98, 1.0);
-            let icon_r = rf(l + 2.0, y + 1.5, l + 15.0, y + 14.5);
-            let (sym_name, fb_glyph): (&str, u16) = match e.kind.as_str() {
-                "command" => ("terminal", 0xE756),
-                "fileChange" => ("pencil", 0xE70F),
-                "search" => ("magnifyingglass", 0xE721),
-                "image" => ("photo.fill", 0xEB9F),
-                _ => ("wrench", 0xE90F),
-            };
-            if e.running && e.kind == "command" {
-                br.SetColor(&tinta(&cyan));
-                dc.FillRoundedRectangle(&comum::rr(icon_r, 3.0, 3.0), br);
-                let ic = hexcor(0x0b1014, 1.0);
-                br.SetColor(&tinta(&ic));
-                if !simbolo::draw(&dc.cast().unwrap(), sym_name, around(l + 8.5, y + 8.0, 9.0, 9.0), &br.cast().unwrap()) {
-                    glyph(dc, br, fb_glyph, &f.small_c, icon_r, ic);
+            y += 19.0;
+            for idx in start..end {
+                let e = &th.activity_feed[idx];
+                let row = rf(l, y, r, y + 25.0);
+                let selected = st.t3_activity_selected == Some(idx);
+                let hot = hover(HitId::T3ActivityRow, idx as i32);
+                if selected || hot {
+                    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if selected { 0.13 } else { 0.07 })));
+                    dc.FillRoundedRectangle(&comum::rr(row, 6.0, 6.0), br);
                 }
-            } else {
-                let ic = if e.running { cyan } else { col(1.0, 1.0, 1.0, 0.36) };
-                br.SetColor(&tinta(&ic));
-                if !simbolo::draw(&dc.cast().unwrap(), sym_name, around(l + 8.5, y + 8.0, 11.0, 11.0), &br.cast().unwrap()) {
-                    glyph(dc, br, fb_glyph, &f.small_c, icon_r, ic);
-                }
+                let icon = match e.kind.as_str() { "command" => "terminal", "fileChange" => "pencil", "search" => "magnifyingglass", _ => "wrench" };
+                sym(dc, br, icon, around(l + 10.0, y + 12.0, 12.0, 12.0), if e.running { col(0.22, 0.78, 0.98, 1.0) } else { GRAY });
+                text(dc, br, &e.verb, &fonte_painel(10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l + 22.0, y + 1.0, l + 106.0, y + 24.0), WHITE);
+                text(dc, br, &e.detail, &fonte_painel(10.0, DWRITE_FONT_WEIGHT_NORMAL), rf(l + 110.0, y + 1.0, r - 5.0, y + 24.0), col(1.0, 1.0, 1.0, 0.68));
+                add_hit(HitId::T3ActivityRow, row, idx as i32);
+                y += 27.0;
             }
-            let verb_c = if e.running { col(1.0, 1.0, 1.0, 0.92) } else { col(1.0, 1.0, 1.0, 0.56) };
-            let det_c = if e.running { col(1.0, 1.0, 1.0, 0.78) } else { col(1.0, 1.0, 1.0, 0.44) };
-            text(dc, br, &e.verb, &fonte_painel(10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l + 20.0, y, l + 104.0, y + 16.0), verb_c);
-            text(dc, br, &e.detail, &mono, rf(l + 108.0, y, r, y + 16.0), det_c);
-            y += 17.0;
-        }
-        y += 4.0;
-    }
-
-    if !th.plan_steps.is_empty() && ca.bottom - y >= task_min_space {
-        let rows_without_pager = ((ca.bottom - (y + 16.0)) / 17.0).floor().max(1.0) as usize;
-        let has_pager = th.plan_steps.len() > rows_without_pager;
-        let header_h = if has_pager { 24.0 } else { 16.0 };
-        if ca.bottom - y < header_h + 17.0 {
-            return;
-        }
-        let header_top = y;
-        let rows_visible = ((ca.bottom - (y + header_h)) / 17.0).floor().max(1.0) as usize;
-        let tasks_hdr = if th.plan_total > 0 {
-            format!("{} ({}/{})", tr_pick("Tarefas", "Tasks"), th.plan_done, th.plan_total)
-        } else {
-            tr_pick("Tarefas", "Tasks")
-        };
-        let last_start = th.plan_steps.len().saturating_sub(rows_visible);
-        st.t3_task_scroll = st.t3_task_scroll.min(last_start);
-        st.t3_task_rows = rows_visible;
-        if st.t3_task_selected.is_some_and(|idx| idx >= th.plan_steps.len()) {
-            st.t3_task_selected = None;
-        }
-        let first = st.t3_task_scroll;
-        let end = (first + rows_visible).min(th.plan_steps.len());
-        let task_hdr_right = if th.plan_steps.len() > rows_visible { r - 54.0 } else { r };
-        text(dc, br, &tasks_hdr, &fonte_painel(9.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, task_hdr_right, y + 14.0), col(1.0, 1.0, 1.0, 0.42));
-        if th.plan_steps.len() > rows_visible {
-            draw_t3_task_pager(dc, br, rf(r - 47.0, header_top, r, header_top + 22.0), first > 0, end < th.plan_steps.len());
-        }
-        y += header_h;
-        add_hit(HitId::T3TaskList, rf(l, y, r, ca.bottom), 0);
-
-        let tf_step = fonte_painel(10.5, DWRITE_FONT_WEIGHT_NORMAL);
-        for (idx, step) in th.plan_steps.iter().enumerate().skip(first).take(rows_visible) {
-            if y + 17.0 > ca.bottom {
-                break;
+            if let Some(idx) = st.t3_activity_selected.filter(|i| *i < count) {
+                let e = &th.activity_feed[idx];
+                let detail = format!("{}\n{}", e.verb, e.detail);
+                text(dc, br, &detail, &fonte_painel(10.5, DWRITE_FONT_WEIGHT_NORMAL), rf(l, y, r - 86.0, (y + 42.0).min(ca.bottom)), WHITE);
+                let b = rf(r - 82.0, y, r, y + 24.0);
+                chip(dc, br, b, 7.0, if hover(HitId::T3CopyDetail, 0) { 1.0 } else { 0.0 });
+                text(dc, br, &notch_text("Copiar", "Copy", "Copiar"), &f.small_c, b, WHITE);
+                add_hit(HitId::T3CopyDetail, b, 0);
             }
-            let row = rf(l, y, r, y + 17.0);
-            if st.t3_task_selected == Some(idx) {
-                br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08)));
-                dc.FillRoundedRectangle(&comum::rr(row, 5.0, 5.0), br);
+        }
+        2 => {
+            if th.plan_steps.is_empty() {
+                text(dc, br, &notch_text("Nenhum plano disponível para esta conversa.", "No plan is available for this thread.", "Este hilo no tiene un plan disponible."), &fonte_painel(11.0, DWRITE_FONT_WEIGHT_NORMAL), rf(l, y, r, y + 36.0), GRAY);
+                return;
             }
-            let cy_s = y + 8.0;
-            let dot = pt(l + 8.5, cy_s);
-            let checkbox = rf(dot.x - 4.8, dot.y - 4.8, dot.x + 4.8, dot.y + 4.8);
-            let done = step.status == "completed";
-            let in_prog = step.status == "in_progress";
-            if done {
-                br.SetColor(&tinta(&hexcor(0x22c55e, 1.0)));
-                dc.FillRoundedRectangle(&comum::rr(checkbox, 2.5, 2.5), br);
-                br.SetColor(&tinta(&hexcor(0x0a0d0a, 1.0)));
-                dc.DrawLine(pt(dot.x - 2.6, dot.y + 0.2), pt(dot.x - 0.6, dot.y + 2.2), br, 1.4, None);
-                dc.DrawLine(pt(dot.x - 0.6, dot.y + 2.2), pt(dot.x + 2.8, dot.y - 1.8), br, 1.4, None);
-            } else if in_prog {
+            let total = th.plan_total.max(th.plan_steps.len());
+            let done = th.plan_done.min(total);
+            text(dc, br, &format!("{} / {} {}", done, total, notch_text("tarefas", "tasks", "tareas")), &fonte_painel(10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, r, y + 16.0), GRAY);
+            y += 19.0;
+            let track = rf(l, y, r, y + 3.0);
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.13)));
+            dc.FillRoundedRectangle(&comum::rr(track, 2.0, 2.0), br);
+            if total > 0 {
                 br.SetColor(&tinta(&col(0.22, 0.78, 0.98, 1.0)));
-                dc.DrawRoundedRectangle(&comum::rr(checkbox, 2.5, 2.5), br, 1.4, None);
-            } else {
-                br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.28)));
-                dc.DrawRoundedRectangle(&comum::rr(checkbox, 2.5, 2.5), br, 1.0, None);
+                dc.FillRoundedRectangle(&comum::rr(rf(l, y, l + (r-l) * done as f32 / total as f32, y + 3.0), 2.0, 2.0), br);
             }
-            let tx0 = l + 21.0;
-            let txt_c = if done { col(1.0, 1.0, 1.0, 0.42) } else { WHITE };
-            text(dc, br, &step.text, &tf_step, rf(tx0, y, r, y + 16.0), txt_c);
-            if done {
-                let sw = largura_texto(&step.text, &tf_step).min(r - tx0);
-                if sw > 4.0 {
-                    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.42)));
-                    dc.DrawLine(pt(tx0, cy_s), pt(tx0 + sw, cy_s), br, 1.0, None);
+            y += 8.0;
+            let rows = 3usize;
+            st.t3_task_rows = rows;
+            let last = th.plan_steps.len().saturating_sub(rows);
+            st.t3_task_scroll = st.t3_task_scroll.min(last);
+            let start = st.t3_task_scroll;
+            let end = (start + rows).min(th.plan_steps.len());
+            for idx in start..end {
+                let step = &th.plan_steps[idx];
+                let row = rf(l, y, r, y + 24.0);
+                let active = step.status == "in_progress";
+                if active || st.t3_task_selected == Some(idx) {
+                    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if active { 0.12 } else { 0.07 })));
+                    dc.FillRoundedRectangle(&comum::rr(row, 6.0, 6.0), br);
                 }
+                let marker = if step.status == "completed" { "checkmark.circle.fill" } else if active { "circle.inset.filled" } else { "circle" };
+                sym(dc, br, marker, around(l + 11.0, y + 12.0, 13.0, 13.0), if active { col(0.22, 0.78, 0.98, 1.0) } else if step.status == "completed" { col(0.35, 0.82, 0.48, 1.0) } else { GRAY });
+                text(dc, br, &step.text, &fonte_painel(11.0, if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL }), rf(l + 25.0, y, r - 4.0, y + 24.0), if step.status == "completed" { GRAY } else { WHITE });
+                add_hit(HitId::T3TaskRow, row, idx as i32);
+                y += 26.0;
             }
-            add_hit(HitId::T3TaskRow, row, idx as i32);
-            y += 17.0;
+            if th.plan_steps.len() > rows {
+                draw_t3_task_pager(dc, br, rf(r - 46.0, y - 105.0, r, y - 84.0), start > 0, end < th.plan_steps.len());
+            }
+            let current = st.t3_task_selected.and_then(|i| th.plan_steps.get(i)).or_else(|| th.plan_steps.iter().find(|step| step.status == "in_progress"));
+            if let Some(step) = current {
+                let detail = step.text.clone();
+                text(dc, br, &detail, &fonte_painel(10.5, DWRITE_FONT_WEIGHT_NORMAL), rf(l, y, r - 90.0, (y + 34.0).min(ca.bottom)), WHITE);
+                let copy = rf(r - 84.0, y, r, y + 24.0);
+                chip(dc, br, copy, 7.0, if hover(HitId::T3CopyDetail, 1) { 1.0 } else { 0.0 });
+                text(dc, br, &notch_text("Copiar", "Copy", "Copiar"), &f.small_c, copy, WHITE);
+                add_hit(HitId::T3CopyDetail, copy, 1);
+            }
+            let current_btn = rf(l, ca.bottom - 26.0, r, ca.bottom - 2.0);
+            if let Some((idx, _)) = th.plan_steps.iter().enumerate().find(|(_, step)| step.status == "in_progress") {
+                let hot = hover(HitId::T3CurrentStep, idx as i32);
+                br.SetColor(&tinta(&col(0.22, 0.78, 0.98, if hot { 0.23 } else { 0.13 })));
+                dc.FillRoundedRectangle(&comum::rr(current_btn, 7.0, 7.0), br);
+                text(dc, br, &notch_text("Voltar à etapa atual", "Return to current step", "Volver al paso actual"), &f.small_c, current_btn, WHITE);
+                add_hit(HitId::T3CurrentStep, current_btn, idx as i32);
+            }
+        }
+        _ => {
+            if !th.current_step.is_empty() || !th.plan_steps.is_empty() {
+                let progress = format!("{} / {} {}", th.plan_done, th.plan_total.max(th.plan_steps.len()), notch_text("tarefas", "tasks", "tareas"));
+                text(dc, br, &progress, &fonte_painel(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, r, y + 17.0), GRAY);
+                y += 19.0;
+                let total = th.plan_total.max(th.plan_steps.len()).max(1);
+                let track = rf(l, y, r, y + 3.0);
+                br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.13)));
+                dc.FillRoundedRectangle(&comum::rr(track, 2.0, 2.0), br);
+                br.SetColor(&tinta(&col(0.22, 0.78, 0.98, 1.0)));
+                dc.FillRoundedRectangle(&comum::rr(rf(l, y, l + (r-l) * th.plan_done.min(total) as f32 / total as f32, y + 3.0), 2.0, 2.0), br);
+                y += 9.0;
+            }
+            let step = if !th.current_step.is_empty() { th.current_step.clone() } else { notch_text("Nenhuma etapa em curso", "No current step", "Sin pasos en curso") };
+            text(dc, br, &step, &fonte_painel(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(l, y, r, y + 34.0), WHITE);
+            y += 38.0;
+            let activity = th.activity_feed.last().map(|e| format!("{}  {}", e.verb, e.detail)).unwrap_or_else(|| th.activity.clone());
+            if !activity.is_empty() {
+                text(dc, br, &activity, &fonte_painel(11.0, DWRITE_FONT_WEIGHT_NORMAL), rf(l, y, r, (y + 38.0).min(ca.bottom)), col(1.0, 1.0, 1.0, 0.72));
+            }
+            if !th.activity_feed.is_empty() {
+                let b = rf(r - 80.0, ca.bottom - 25.0, r, ca.bottom - 2.0);
+                chip(dc, br, b, 7.0, if hover(HitId::T3CopyDetail, 2) { 1.0 } else { 0.0 });
+                text(dc, br, &notch_text("Copiar", "Copy", "Copiar"), &f.small_c, b, WHITE);
+                add_hit(HitId::T3CopyDetail, b, 2);
+            }
         }
     }
 }
@@ -5467,6 +5651,17 @@ unsafe fn draw_t3_task_pager(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         if enabled {
             add_hit(HitId::T3TaskPage, button, arg);
         }
+    }
+}
+unsafe fn draw_t3_activity_pager(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, can_back: bool, can_forward: bool) {
+    let mid = (r.left + r.right) * 0.5;
+    for (arg, enabled, cx, name) in [(-1, can_back, (r.left + mid) * 0.5, "chevron.left"), (1, can_forward, (mid + r.right) * 0.5, "chevron.right")] {
+        let button = around(cx, (r.top + r.bottom) * 0.5, 20.0, 20.0);
+        let hot = enabled && hover(HitId::T3ActivityPage, arg);
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if hot { 0.18 } else if enabled { 0.08 } else { 0.025 })));
+        dc.FillRoundedRectangle(&comum::rr(button, 6.0, 6.0), br);
+        sym(dc, br, name, around(cx, (r.top + r.bottom) * 0.5, 9.0, 9.0), if enabled { WHITE } else { col(1.0, 1.0, 1.0, 0.22) });
+        if enabled { add_hit(HitId::T3ActivityPage, button, arg); }
     }
 }
 unsafe fn draw_t3_inicio_card(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
@@ -7190,6 +7385,7 @@ fn sessoes_do_app(aumid: &str, mut f: impl FnMut(&ISimpleAudioVolume, &str)) -> 
             }
             let pkg_match = c2.GetSessionIdentifier().ok().map(|sid| {
                 let s_low = sid.to_string().unwrap_or_default().to_lowercase();
+                CoTaskMemFree(Some(sid.0 as *const _));
                 let pkg = alvo.split('!').next().unwrap_or(&alvo);
                 !pkg.is_empty() && s_low.contains(pkg)
             }).unwrap_or(false);
@@ -7210,35 +7406,52 @@ fn volume_geral() -> Option<comum::windows::Win32::Media::Audio::Endpoints::IAud
         en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?.Activate(CLSCTX_ALL, None).ok()
     }
 }
-fn app_vol_le() {
-    let aumid = s().m.aumid.clone();
-    let a = av();
-    let agora = unsafe { GetTickCount64() };
-    if a.aumid == aumid && agora - a.at < 1000 {
-        return;
-    }
-    *a = AppVolume { aumid: aumid.clone(), at: agora, ..Default::default() };
-    sessoes_do_app(&aumid, |sv, nome| unsafe {
-        let a = av();
-        if a.tem {
-            return;
-        }
-        a.v = sv.GetMasterVolume().unwrap_or(1.0);
-        a.mudo = sv.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-        a.nome = nome.to_string();
-        a.tem = true;
+// Keep session enumeration and cross-process audio calls off the render thread.
+static VOLUME_RESULT: std::sync::Mutex<Option<AppVolume>> = std::sync::Mutex::new(None);
+fn read_player_volume(aumid: String, at: u64) -> AppVolume {
+    let mut result = AppVolume { aumid, at, ..Default::default() };
+    sessoes_do_app(&result.aumid, |sv, name| unsafe {
+        if result.tem { return; }
+        result.v = sv.GetMasterVolume().unwrap_or(1.0);
+        result.mudo = sv.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        result.nome = name.to_string();
+        result.tem = true;
     });
-    if !av().tem && !aumid.is_empty() {
+    if !result.tem && !result.aumid.is_empty() {
         if let Some(ev) = volume_geral() {
-            let a = av();
             unsafe {
-                a.v = ev.GetMasterVolumeLevelScalar().unwrap_or(1.0);
-                a.mudo = ev.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                result.v = ev.GetMasterVolumeLevelScalar().unwrap_or(1.0);
+                result.mudo = ev.GetMute().map(|b| b.as_bool()).unwrap_or(false);
             }
-            a.tem = true;
-            a.geral = true;
+            result.tem = true;
+            result.geral = true;
         }
     }
+    result
+}
+fn app_vol_le() {
+    static WORKER: std::sync::OnceLock<std::sync::mpsc::SyncSender<(String, u64)>> = std::sync::OnceLock::new();
+    let id = &s().m.aumid;
+    let a = av();
+    let now = unsafe { GetTickCount64() };
+    if a.aumid != *id {
+        *a = AppVolume { aumid: id.clone(), ..Default::default() };
+    }
+    if id.is_empty() || now.saturating_sub(a.at) < 1000 || s().foto.is_some() { return; }
+    let sender = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            for (id, at) in rx {
+                let value = read_player_volume(id, at);
+                *VOLUME_RESULT.lock().unwrap() = Some(value);
+                post(WM_IL_VOLUME_READY, 0, 0);
+            }
+            if com.is_ok() { unsafe { CoUninitialize() }; }
+        });
+        tx
+    });
+    if sender.try_send((id.clone(), now)).is_ok() { a.at = now; }
 }
 /// o Spotify tocando com o slider de volume dele achado pela UI Automation: o volume vai para o próprio app
 fn spotify_no_comando() -> bool {
@@ -7305,6 +7518,12 @@ fn app_vol_mudo() {
 /// o clique ou o arrasto na barra do volume: a fração pela barra de verdade (a área de clique tem folga dos lados, e o
 /// volume saía deslocado; 01/12/2026)
 fn app_vol_do_ponto(p: Ponto) {
+    if notch() && s().hub_music {
+        if let Some(h) = s().hits.iter().find(|h| h.id == HitId::AppVol && h.r.right > h.r.left).copied() {
+            app_vol_poe((p.x - h.r.left) / (h.r.right - h.r.left));
+            return;
+        }
+    }
     if let Some(f) = px_vol_fracao(p) {
         app_vol_poe(f);
     } else if let Some(h) = s().hits.iter().find(|h| h.id == HitId::AppVol && h.r.right > h.r.left).copied() {
@@ -7359,17 +7578,16 @@ unsafe fn degrade(dc: &ID2D1DeviceContext, p0: Ponto, p1: Ponto, stops: &[(f32, 
 /// uma mancha radial suave (a cor no centro, sumindo até a borda da elipse)
 unsafe fn mancha(dc: &ID2D1DeviceContext, c: Ponto, rx: f32, ry: f32, cor: Cor) {
     let Ok(rt) = dc.cast::<ID2D1RenderTarget>() else { return };
-    let st = [D2D1_GRADIENT_STOP { position: 0.0, color: cor }, D2D1_GRADIENT_STOP { position: 1.0, color: col(cor.r, cor.g, cor.b, 0.0) }];
-    let Ok(gs) = rt.CreateGradientStopCollection(&st, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
-    let pr = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: c, gradientOriginOffset: pt(0.0, 0.0), radiusX: rx, radiusY: ry };
-    if let Ok(rg) = rt.CreateRadialGradientBrush(&pr, None, &gs) {
-        // nada de borda de forma à vista: a borda antisserrilhada da elipse virava um fio branco no PC (as manchas
-        // apareciam como arcos finos sobre a barra lateral e no canto do cartão da música). Um retângulo maior,
-        // recortado sem antisserrilhado um pouco além do raio, onde o pincel já é transparente
-        dc.PushAxisAlignedClip(&rf(c.x - rx - 1.0, c.y - ry - 1.0, c.x + rx + 1.0, c.y + ry + 1.0), D2D1_ANTIALIAS_MODE_ALIASED);
-        dc.FillRectangle(&rf(c.x - rx - 12.0, c.y - ry - 12.0, c.x + rx + 12.0, c.y + ry + 12.0), &rg);
-        dc.PopAxisAlignedClip();
+    if let Some(brush) = radial(&rt, &[(0.0, cor), (1.0, col(cor.r, cor.g, cor.b, 0.0))], c, pt(0.0, 0.0), rx, ry) {
+        draw_radial_spot(dc, &brush, c, rx, ry);
     }
+}
+unsafe fn draw_radial_spot(dc: &ID2D1DeviceContext, brush: &ID2D1RadialGradientBrush, center: Ponto, rx: f32, ry: f32) {
+    // Clip beyond the transparent edge to avoid visible antialiasing arcs.
+    let (x, y) = (center.x, center.y);
+    dc.PushAxisAlignedClip(&rf(x - rx - 1.0, y - ry - 1.0, x + rx + 1.0, y + ry + 1.0), D2D1_ANTIALIAS_MODE_ALIASED);
+    dc.FillRectangle(&rf(x - rx - 12.0, y - ry - 12.0, x + rx + 12.0, y + ry + 12.0), brush);
+    dc.PopAxisAlignedClip();
 }
 /// o ícone da seção: o símbolo SF branco num quadradinho arredondado com degradê
 unsafe fn quadradinho(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, cores: (u32, u32), simb: &str) {
@@ -7655,7 +7873,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     // a linha do tempo com a bolinha brilhante
     let len = if st.m.len > 1.0 { st.m.len } else { crate::letra::duracao() };
     let tl = has && len > 1.0;
-    let pos = if has { (st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len.max(0.0)) } else { 0.0 };
+    let pos = if has { boring_media_pos().min(len.max(0.0)) } else { 0.0 };
     let ty = tp + if compact_h { 78.0 } else { 106.0 };
     let trk = rf(x, ty - 1.8, r, ty + 1.8);
     br.SetColor(&tinta(&if wacos { hexcor(0x343b40, 1.0) } else { col(1.0, 1.0, 1.0, 0.16) }));
@@ -7891,6 +8109,11 @@ fn ir_secao(i: usize) {
         return;
     }
     let (_, _, tab, sub) = SECOES[i];
+    if tab == TAB_IA && sub == SUB_AJUSTES {
+        close();
+        shell::open_settings("ilha");
+        return;
+    }
     if tab == TAB_IA {
         ia().sub = sub;
     }
@@ -8616,7 +8839,7 @@ fn expanded_natural_content_h() -> f32 {
         }
     }
     match st.tab {
-        TAB_HOME if notch() && st.hub_music => if st.letra_on { 318.0 } else { 255.0 },
+        TAB_HOME if notch() && st.hub_music => if st.letra_on || BORING_MUSIC_QUEUE.load(Ordering::Relaxed) { 318.0 } else { 255.0 },
         TAB_HOME if notch() => {
             let devices = boring_battery_tiles().len();
             let rows = (devices + 3) / 4;
@@ -8625,13 +8848,14 @@ fn expanded_natural_content_h() -> f32 {
         TAB_HOME => if st.m.has { PANEL_H0 } else { 300.0 },
         TAB_FLOW => flow_panel_natural_h(&st.flow.recent, &st.flow.live.preview),
         TAB_CAPTURE => 250.0,
-        TAB_T3 if notch() => 332.0 + ((st.t3.threads.len().saturating_add(2) / 3).saturating_sub(1)) as f32 * 72.0,
+        TAB_T3 if notch() => (match st.t3_view { 1 => 310.0, 2 => 330.0, _ => 254.0 }) + if st.t3.threads.len() > 1 { ((st.t3.threads.len() + 2) / 3) as f32 * 72.0 } else { 0.0 },
         TAB_T3 => 400.0,
         TAB_TIMER => if st.t_run { 320.0 } else { 360.0 },
         TAB_CLIP => if st.clips.is_empty() { 180.0 } else { (84.0 + st.clips.len() as f32 * 56.0).max(180.0) },
         TAB_SHELF if notch() => 48.0 + ((st.shelf.len().max(1) + 5) / 6) as f32 * 96.0,
         TAB_SHELF => 224.0,
         TAB_STATS => 232.0 + pc_info().discos.len() as f32 * 46.0,
+        TAB_QUOTA => ia_quota_natural_h(),
         _ => PANEL_H0,
     }
 }
@@ -8867,30 +9091,163 @@ static BORING_SCROLL_GESTURE: Mutex<(u64, i32)> = Mutex::new((0, 0));
 fn boring_gestures() -> bool { shell::setting("ilha_gestos", "1") != "0" }
 fn boring_close_gesture() -> bool { shell::setting("ilha_gestos_fechar", "1") != "0" }
 fn boring_gesture_threshold() -> f32 { shell::setting("ilha_gestos_sensibilidade", "48").parse::<f32>().unwrap_or(48.0).clamp(16.0, 100.0) }
-type BoringAgendaCache = Option<(i32, std::time::Instant, Vec<crate::assistente::NotchAgendaItem>, HashMap<i32, String>)>;
-static BORING_AGENDA_CACHE: Mutex<BoringAgendaCache> = Mutex::new(None);
+static BORING_AGENDA_UPCOMING: AtomicBool = AtomicBool::new(true);
 
-fn boring_agenda(day: i32) -> Vec<crate::assistente::NotchAgendaItem> {
-    let mut cache = BORING_AGENDA_CACHE.lock().unwrap();
-    if let Some((cached_day, at, items, _)) = cache.as_ref() {
-        if *cached_day == day && at.elapsed().as_secs() < 2 { return items.clone(); }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BoringAgendaKey {
+    today: (i64, i64, i64, usize),
+    day: i32,
+    upcoming: bool,
+}
+
+#[derive(Default)]
+struct BoringAgendaSnapshot {
+    items: Vec<crate::assistente::NotchAgendaItem>,
+    links: HashMap<i32, String>,
+    connected: bool,
+}
+
+struct BoringAgendaCache {
+    snapshot: Option<(BoringAgendaKey, std::time::Instant, Arc<BoringAgendaSnapshot>)>,
+    loading: bool,
+    revision: u64,
+}
+
+impl BoringAgendaCache {
+    fn invalidate(&mut self) {
+        self.snapshot = None;
+        self.revision = self.revision.wrapping_add(1);
     }
-    let items = if crate::shell::foto() && crate::foto::exemplo() {
-        vec![crate::assistente::NotchAgendaItem { title: "Example meeting".into(), time: "10:00–11:00".into(), reminder: false, id: 0, due: 0 }, crate::assistente::NotchAgendaItem { title: "Example reminder".into(), time: "12:30".into(), reminder: true, id: 0, due: 0 }]
-    } else { crate::assistente::notch_agenda(day) };
-    let links = crate::assistente::notch_meeting_links();
-    *cache = Some((day, std::time::Instant::now(), items.clone(), links));
-    items
+
+    fn finish(&mut self, revision: u64, key: BoringAgendaKey, snapshot: Arc<BoringAgendaSnapshot>) {
+        self.loading = false;
+        if self.revision == revision {
+            self.snapshot = Some((key, std::time::Instant::now(), snapshot));
+        }
+    }
+}
+
+static BORING_AGENDA_CACHE: Mutex<BoringAgendaCache> = Mutex::new(BoringAgendaCache {
+    snapshot: None,
+    loading: false,
+    revision: 0,
+});
+static BORING_DRAWN_AGENDA: Global<Option<Arc<BoringAgendaSnapshot>>> = Global::new(None);
+
+#[cfg(test)]
+mod boring_agenda_tests {
+    use super::*;
+
+    #[test]
+    fn invalidation_discards_a_refresh_already_in_flight() {
+        let key = BoringAgendaKey { today: (2026, 12, 12, 6), day: 0, upcoming: true };
+        let mut cache = BoringAgendaCache { snapshot: None, loading: true, revision: 0 };
+        let original = cache.revision;
+        cache.invalidate();
+        cache.finish(original, key, Arc::default());
+        assert!(cache.snapshot.is_none() && !cache.loading);
+
+        let refreshed = Arc::new(BoringAgendaSnapshot { connected: true, ..Default::default() });
+        cache.finish(cache.revision, key, Arc::clone(&refreshed));
+        let (actual_key, _, actual) = cache.snapshot.unwrap();
+        assert!(actual_key == key && actual.connected && Arc::ptr_eq(&actual, &refreshed));
+    }
+}
+
+fn boring_photo_agenda() -> Arc<BoringAgendaSnapshot> {
+    static EXAMPLE: OnceLock<Arc<BoringAgendaSnapshot>> = OnceLock::new();
+    static EMPTY: OnceLock<Arc<BoringAgendaSnapshot>> = OnceLock::new();
+    if !crate::foto::exemplo() {
+        return EMPTY.get_or_init(Arc::default).clone();
+    }
+    EXAMPLE.get_or_init(|| Arc::new(BoringAgendaSnapshot {
+        items: vec![
+            crate::assistente::NotchAgendaItem { title: "Review project plan".into(), time: "Hoy · 10:00–11:00".into(), reminder: false, task: false, id: 0, due: 0, end: 0, all_day: false },
+            crate::assistente::NotchAgendaItem { title: "Prepare presentation".into(), time: "Mañana · Tarea".into(), reminder: false, task: true, id: 0, due: 0, end: 1, all_day: true },
+            crate::assistente::NotchAgendaItem { title: "Team check-in".into(), time: "14/12 · 09:00–09:30".into(), reminder: false, task: false, id: 0, due: 0, end: 1, all_day: false },
+        ],
+        ..Default::default()
+    })).clone()
+}
+
+fn boring_agenda(day: i32, upcoming: bool) -> Option<Arc<BoringAgendaSnapshot>> {
+    if shell::foto() {
+        return Some(boring_photo_agenda());
+    }
+    let key = BoringAgendaKey { today: crate::assistente::notch_date(0), day, upcoming };
+    let mut cache = BORING_AGENDA_CACHE.lock().unwrap();
+    let matching = cache.snapshot.as_ref().filter(|(cached, _, _)| *cached == key);
+    let snapshot = matching.map(|(_, _, snapshot)| Arc::clone(snapshot));
+    if cache.loading || matching.is_some_and(|(_, at, _)| at.elapsed().as_secs() < 2) {
+        return snapshot;
+    }
+    let revision = cache.revision;
+    cache.loading = true;
+    drop(cache);
+
+    // Keep local calendar and account I/O off the drawing thread.
+    if std::thread::Builder::new().spawn(move || {
+        let items = if key.upcoming {
+            crate::assistente::notch_upcoming_agenda()
+        } else {
+            crate::assistente::notch_agenda(key.day)
+        };
+        let snapshot = Arc::new(BoringAgendaSnapshot {
+            items,
+            links: crate::assistente::notch_meeting_links(),
+            connected: comum::google_calendar::connected(),
+        });
+        BORING_AGENDA_CACHE.lock().unwrap().finish(revision, key, snapshot);
+        post(WM_IL_AGENDA, 0, 0);
+    }).is_err() {
+        BORING_AGENDA_CACHE.lock().unwrap().loading = false;
+    }
+    snapshot
+}
+
+// Keep calendar hit testing live, but reuse DirectWrite shaping while music animates.
+unsafe fn calendar_label(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, value: &str, tf: &IDWriteTextFormat, r: RectF, color: Cor) {
+    if value.is_empty() { return; }
+    type Label = (IDWriteTextFormat, String, [f32; 2], IDWriteTextLayout);
+    static LABELS: Global<Vec<Label>> = Global::new(Vec::new());
+    let labels = LABELS.get();
+    let size = [r.right - r.left, r.bottom - r.top];
+    let layout = match labels.iter().find(|(font, label, dims, _)| font.as_raw() == tf.as_raw() && *dims == size && label == value) {
+        Some((_, _, _, layout)) => layout,
+        None => {
+            let Ok(layout) = ui::dw().CreateTextLayout(&w(value), tf, size[0], size[1]) else {
+                return text(dc, br, value, tf, r, color);
+            };
+            if labels.len() >= 48 { labels.remove(0); }
+            labels.push((tf.clone(), value.to_owned(), size, layout));
+            &labels.last().unwrap().3
+        }
+    };
+    br.SetColor(&tinta(&color));
+    dc.DrawTextLayout(pt(r.left, r.top), layout, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let f = fonts();
     let day = BORING_DAY.load(Ordering::Relaxed);
-    let (year, month, _, _) = crate::assistente::notch_date(day);
-    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let week = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    text(dc, br, &tr(months[(month - 1).clamp(0, 11) as usize]), &f.title, rf(b.left, b.top + 4.0, b.left + 42.0, b.top + 22.0), WHITE);
-    text(dc, br, &year.to_string(), &f.sub, rf(b.left, b.top + 22.0, b.left + 42.0, b.top + 40.0), GRAY);
+    let (_, month, _, _) = crate::assistente::notch_date(day);
+    // Reuse localized strings for the full animation, including when switching days.
+    type DateLabels = (usize, [String; 12], [String; 7]);
+    static LABELS: Global<Option<DateLabels>> = Global::new(None);
+    let lang = idioma::current();
+    let cache = LABELS.get();
+    if cache.as_ref().is_none_or(|entry| entry.0 != lang) {
+        *cache = Some((lang,
+            std::array::from_fn(|i| idioma::month_name(i as i32 + 1, true).trim_end_matches('.').into()),
+            std::array::from_fn(|i| idioma::day_name(i as i32, 1).trim_end_matches('.').into())));
+    }
+    let Some((_, months, week)) = cache.as_ref() else { return };
+    calendar_label(dc, br, &months[(month - 1).clamp(0, 11) as usize], &f.title, rf(b.left, b.top + 4.0, b.left + 42.0, b.top + 22.0), WHITE);
+
+    let upcoming = BORING_AGENDA_UPCOMING.load(Ordering::Relaxed);
+    let agenda_mode = rf(b.left, b.top + 22.0, b.left + 42.0, b.top + 42.0);
+    calendar_label(dc, br, &notch_text("Próximos", "Next", "Próximos"), &fonte_painel(8.0, DWRITE_FONT_WEIGHT_MEDIUM), agenda_mode, if upcoming { WHITE } else { GRAY });
+    add_hit(HitId::BoringCalendarDay, agenda_mode, 100);
     let ac = ui::accent();
     let first = (day - 2).clamp(-7, 10);
     for i in 0..5 {
@@ -8898,37 +9255,43 @@ unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrus
         let (_, _, date, weekday) = crate::assistente::notch_date(offset);
         let x = b.left + 43.0 + i as f32 * 33.0;
         let r = rf(x, b.top, x + 31.0, b.top + 44.0);
-        if offset == day {
+        if offset == day && !upcoming {
             br.SetColor(&tinta(&col(ac.r, ac.g, ac.b, 0.28)));
             dc.FillRoundedRectangle(&comum::rr(r, 8.0, 8.0), br);
         }
-        text(dc, br, &tr(week[weekday]), &f.small_c, rf(x, b.top + 2.0, x + 31.0, b.top + 17.0), if day == offset { WHITE } else { GRAY });
+        calendar_label(dc, br, &week[weekday], &f.small_c, rf(x, b.top + 2.0, x + 31.0, b.top + 17.0), if day == offset { WHITE } else { GRAY });
         if offset == 0 {
             br.SetColor(&tinta(&ac));
             dc.FillEllipse(&ell(pt(x + 15.5, b.top + 30.0), 10.0, 10.0), br);
         }
-        text(dc, br, &date.to_string(), &f.small_c, rf(x, b.top + 20.0, x + 31.0, b.top + 40.0), if offset == day || offset == 0 { WHITE } else { GRAY });
+        calendar_label(dc, br, &date.to_string(), &f.small_c, rf(x, b.top + 20.0, x + 31.0, b.top + 40.0), if offset == day || offset == 0 { WHITE } else { GRAY });
         add_hit(HitId::BoringCalendarDay, r, offset);
     }
-    let items = boring_agenda(day);
-    let links = BORING_AGENDA_CACHE.lock().unwrap().as_ref().map(|(_, _, _, links)| links.clone()).unwrap_or_default();
+    let drawn = BORING_DRAWN_AGENDA.get();
+    *drawn = boring_agenda(day, upcoming);
+    let Some(agenda) = drawn.as_ref() else { return };
+    let items = &agenda.items;
     let first = BORING_AGENDA_SCROLL.load(Ordering::Relaxed).max(0) as usize;
     let first = first.min(items.len().saturating_sub(3));
     let list = rf(b.left, b.top + 48.0, b.right, b.bottom);
     add_hit(HitId::BoringCalendarList, list, 0);
     let account = rf(b.left, b.bottom + 3.0, b.right, b.bottom + 22.0);
-    let label = if !shell::foto() && comum::google_calendar::connected() { tr("Google Calendar · Settings") } else { tr("Google Calendar · Connect") };
-    text(dc, br, &label, &f.small_c, account, if hover(HitId::BoringCalendarOpen, -2) { WHITE } else { GRAY });
-    add_hit(HitId::BoringCalendarOpen, account, -2);
+    if !agenda.connected {
+        calendar_label(dc, br, &tr("Google Calendar · Connect"), &f.small_c, account, if hover(HitId::BoringCalendarOpen, -2) { WHITE } else { GRAY });
+        add_hit(HitId::BoringCalendarOpen, account, -2);
+    }
     if items.is_empty() {
         sym(dc, br, "calendar.badge.checkmark", around((b.left + b.right) / 2.0, b.top + 75.0, 22.0, 22.0), GRAY);
-        text(dc, br, &tr("No events or reminders"), &f.small_c, rf(b.left, b.top + 88.0, b.right, b.top + 106.0), GRAY);
+        calendar_label(dc, br, &tr("No events or reminders"), &f.small_c, rf(b.left, b.top + 88.0, b.right, b.top + 106.0), GRAY);
     } else {
         for (row, item) in items.iter().skip(first).take(3).enumerate() {
             let y = b.top + 49.0 + row as f32 * 22.0;
             let row = rf(b.left, y, b.right, y + 22.0);
-            let name_x = if item.reminder { b.left + 21.0 } else { b.left + 10.0 };
-            if item.reminder {
+            let name_x = if item.reminder || item.task { b.left + 21.0 } else { b.left + 10.0 };
+            if item.task {
+                br.SetColor(&tinta(&ac));
+                sym(dc, br, "checklist", around(b.left + 8.0, y + 11.0, 12.0, 12.0), ac);
+            } else if item.reminder {
                 br.SetColor(&tinta(&ORANGE));
                 dc.DrawEllipse(&ell(pt(b.left + 8.0, y + 11.0), 6.0, 6.0), br, 1.7, None);
                 if item.id > 0 { add_hit(HitId::BoringReminderComplete, rf(b.left, y, b.left + 18.0, y + 22.0), item.id); }
@@ -8937,16 +9300,21 @@ unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrus
                 dc.FillRoundedRectangle(&comum::rr(rf(b.left + 2.0, y + 3.0, b.left + 5.0, y + 18.0), 1.5, 1.5), br);
                 add_hit(HitId::BoringCalendarOpen, row, item.id);
             }
-            let time_width = if item.reminder { 40.0 } else { 77.0 };
-            let join = !item.reminder && links.contains_key(&item.id);
+            let time_width = if item.reminder || item.task { 40.0 } else { 77.0 };
+            let join = !item.reminder && !item.task && agenda.links.contains_key(&item.id);
             let right = b.right - if join { 32.0 } else { 0.0 };
-            text(dc, br, &item.title, &f.small, rf(name_x, y, right - time_width - 4.0, y + 20.0), WHITE);
-            text(dc, br, &item.time, &f.small_r, rf(right - time_width, y, right - 2.0, y + 20.0), GRAY);
+            if upcoming {
+                calendar_label(dc, br, &item.title, &fonte_painel(10.0, DWRITE_FONT_WEIGHT_MEDIUM), rf(name_x, y - 1.0, right - 2.0, y + 12.0), WHITE);
+                calendar_label(dc, br, &item.time, &fonte_painel(8.5, DWRITE_FONT_WEIGHT_NORMAL), rf(name_x, y + 10.0, right - 2.0, y + 22.0), GRAY);
+            } else {
+                calendar_label(dc, br, &item.title, &f.small, rf(name_x, y, right - time_width - 4.0, y + 20.0), WHITE);
+                calendar_label(dc, br, &item.time, &f.small_r, rf(right - time_width, y, right - 2.0, y + 20.0), GRAY);
+            }
             if join {
                 let button = rf(right + 1.0, y + 2.0, b.right - 1.0, y + 20.0);
                 br.SetColor(&tinta(&col(ac.r, ac.g, ac.b, if hover(HitId::BoringMeetingJoin, item.id) { 0.55 } else { 0.25 })));
                 dc.FillRoundedRectangle(&comum::rr(button, 6.0, 6.0), br);
-                text(dc, br, &tr("Join"), &f.small_c, button, WHITE);
+                calendar_label(dc, br, &tr("Join"), &f.small_c, button, WHITE);
                 add_hit(HitId::BoringMeetingJoin, button, item.id);
             }
         }
@@ -9093,7 +9461,19 @@ fn peripherals_enabled_in_notch() -> bool {
         && notch()
         && shell::setting("ilha_perifericos", "0") == "1"
 }
-fn boring_battery_tiles() -> Vec<BoringBatteryTile> {
+fn boring_battery_tiles() -> Arc<[BoringBatteryTile]> {
+    // Layout and painting use the same device list, even when a poll finishes mid-frame.
+    static TILES: Global<Option<(f64, Arc<[BoringBatteryTile]>)>> = Global::new(None);
+    let now = anim::now();
+    let cache = TILES.get();
+    if let Some((at, tiles)) = cache.as_ref() {
+        if now - at < 250.0 { return Arc::clone(tiles); }
+    }
+    let tiles: Arc<[BoringBatteryTile]> = collect_battery_tiles().into();
+    *cache = Some((now, Arc::clone(&tiles)));
+    tiles
+}
+fn collect_battery_tiles() -> Vec<BoringBatteryTile> {
     let mut tiles = Vec::new();
     if !peripherals_enabled_in_notch() { return tiles; }
     if crate::shell::foto() {
@@ -9230,7 +9610,18 @@ fn boring_home_base_h() -> f32 {
 /// Marquee measured with DirectWrite, clipped to one line, holding at the start before each pass.
 unsafe fn boring_marquee(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, value: &str, format: &IDWriteTextFormat, r: RectF, color: Cor) {
     let width = (r.right - r.left).max(1.0);
-    let full = largura_texto(value, format);
+    // The title and artist rarely change. Avoid measuring both on every refresh.
+    static WIDTHS: Global<Vec<(IDWriteTextFormat, String, f32)>> = Global::new(Vec::new());
+    let widths = WIDTHS.get();
+    let full = match widths.iter().find(|(tf, text, _)| tf.as_raw() == format.as_raw() && text == value) {
+        Some((_, _, width)) => *width,
+        None => {
+            let width = largura_texto(value, format);
+            if widths.len() >= 4 { widths.remove(0); }
+            widths.push((format.clone(), value.to_owned(), width));
+            width
+        }
+    };
     if full <= width || anim::reduce_motion() || !s().m.playing {
         text(dc, br, value, format, r, color);
         return;
@@ -9252,6 +9643,7 @@ unsafe fn boring_marquee(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, val
 fn boring_media_length() -> (f64, bool) {
     let m = &s().m;
     if !m.has { return (0.0, false); }
+    if let Some((_, len)) = simpmusic::clock(&m.aumid, None) { return (len, false); }
     if m.len.is_finite() && m.len > 1.0 && !m.range_only { return (m.len, false); }
     let catalog = metadata_media_duration(&m.title, &m.artist);
     if catalog > 1.0 { return (catalog, true); }
@@ -9265,6 +9657,9 @@ fn boring_media_pos() -> f64 {
     if st.press_hit == HitId::Seek && preview >= 0 && len > 0.0 {
         return len * preview as f64 / 10000.0;
     }
+    if st.foto.is_none() {
+        if let Some((pos, _)) = simpmusic::clock(&st.m.aumid, None) { return pos; }
+    }
     let elapsed = if st.m.playing && st.foto.is_none() { ((anim::now() - st.m.at) / 1000.0).max(0.0) } else { 0.0 };
     let p = (st.m.pos + elapsed).max(0.0);
     if len > 0.0 { p.min(len) } else { p }
@@ -9277,6 +9672,7 @@ fn boring_seek_to(pos: f64) {
     if !boring_seekable() { return; }
     let st = s();
     let len = boring_media_length().0;
+    if st.foto.is_none() && simpmusic::clock(&st.m.aumid, Some(pos.max(0.0))).is_some() { return; }
     let (lo, hi) = if st.m.seek_max > st.m.seek_min && st.m.seek_min < len {
         (st.m.seek_min, st.m.seek_max.min(len))
     } else { (0.0, len) };
@@ -9309,28 +9705,186 @@ unsafe fn boring_timeline(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, x:
     text(dc, br, &current, &f.small, rf(x, y + 9.0, x + 64.0, y + 23.0), tint);
     text(dc, br, &duration, &f.small_r, rf(r - 64.0, y + 9.0, r, y + 23.0), tint);
 }
+// Ambient motion is independent of track time and of any incidental repaints.
+#[derive(Default)]
+struct WaveClock {
+    last_ms: Option<f64>,
+    elapsed: f64,
+}
+impl WaveClock {
+    fn sample(&mut self, now: f64, running: bool) -> f64 {
+        if running {
+            if let Some(last) = self.last_ms {
+                // A late frame must not teleport the gradient across the card.
+                self.elapsed += (now - last).clamp(0.0, 34.0) * 0.001;
+            }
+            self.last_ms = Some(now);
+        } else {
+            self.last_ms = None;
+        }
+        self.elapsed
+    }
+}
+
+#[test]
+fn card_waves_do_not_jump_on_repaint_or_resume() {
+    let mut clock = WaveClock::default();
+    let start = 1_000_000_000.0;
+    for frame in 0..=165 {
+        let t = clock.sample(start + frame as f64 * 1000.0 / 165.0, true);
+        assert!((t - frame as f64 / 165.0).abs() < 0.000001);
+    }
+    let frozen = clock.sample(start + 1500.0, false);
+    assert_eq!(clock.sample(start + 50000.0, true), frozen);
+    assert!((clock.sample(start + 52000.0, true) - frozen - 0.034).abs() < 1e-6);
+}
+
+struct BoringMusicWaves {
+    context: ID2D1DeviceContext,
+    size: [f32; 2],
+    color: [f32; 3],
+    mask: Option<ID2D1Geometry>,
+    brushes: [Option<ID2D1RadialGradientBrush>; 3],
+}
+
+// Below one 8-bit channel step after compositing at the maximum brush opacity.
+fn wave_tint_changed(old: [f32; 3], new: [f32; 3]) -> bool {
+    old.into_iter().zip(new).any(|(a, b)| (a - b).abs() >= 1.0 / 96.0)
+}
+
+fn wheel_ticks(remainder: &mut i32, delta: i16) -> i32 {
+    *remainder += i32::from(delta);
+    let ticks = *remainder / 120;
+    *remainder %= 120;
+    ticks
+}
+
+#[test]
+fn notch_wheel_preserves_precision_and_direction() {
+    let mut rest = 0;
+    for delta in [30, 30, 30] { assert_eq!(wheel_ticks(&mut rest, delta), 0); }
+    assert_eq!(wheel_ticks(&mut rest, 30), 1);
+    assert_eq!(wheel_ticks(&mut rest, -270), -2);
+    assert_eq!(wheel_ticks(&mut rest, 30), 0);
+    assert_eq!(rest, 0);
+}
+
+#[test]
+fn notch_wave_transition_limits_resource_churn() {
+    for hz in [60, 120, 144, 240] {
+        let mut last = [0.0; 3];
+        let mut changes = 0;
+        for i in 1..=hz * 4 {
+            let v = 1.0 - (-(i as f32) / (hz as f32 * 0.6)).exp();
+            let next = [v, v * 0.5, 0.0];
+            if wave_tint_changed(last, next) { last = next; changes += 1; }
+            assert!((v - last[0]).abs() * 0.29 < 1.0 / 255.0);
+        }
+        eprintln!("{hz} Hz, 4s: {changes} tint refreshes over {} frames", hz * 4);
+        assert!(changes <= 96);
+    }
+}
+
 unsafe fn boring_music_waves(dc: &ID2D1DeviceContext, b: RectF) {
-    if !s().m.has { return; }
+    let st = s();
+    if !st.m.has { return; }
     let c = cor_da_capa_suave();
-    let w = (b.right - b.left).max(1.0);
-    let h = (b.bottom - b.top).max(1.0);
-    let t = if anim::reduce_motion() || s().foto.is_some() || !px_fundo_animado() { 0.0 } else { (anim::now() / 1000.0) as f32 };
+    let size = [b.right - b.left, b.bottom - b.top];
+    let color = [c.r, c.g, c.b];
+    let (w, h) = (size[0].max(1.0), size[1].max(1.0));
+    let (rx, ry) = (w * 0.58, h * 0.7);
+
+    // Keep one resource set for the home card and another for the music detail view.
+    static CACHE: Global<[Option<BoringMusicWaves>; 2]> = Global::new([None, None]);
+    let slot = &mut CACHE.get()[usize::from(st.hub_music)];
+    if !slot.as_ref().is_some_and(|waves| waves.context.as_raw() == dc.as_raw() && waves.size == size) {
+        let mask = ui::d2d().CreateRoundedRectangleGeometry(&comum::rr(rf(0.0, 0.0, size[0], size[1]), 16.0, 16.0))
+            .and_then(|mask| mask.cast()).ok();
+        *slot = Some(BoringMusicWaves { context: dc.clone(), size, color, mask, brushes: [None, None, None] });
+    }
+    let Some(waves) = slot.as_mut() else { return };
+    if waves.brushes[0].is_none() || wave_tint_changed(waves.color, color) {
+        let rt = dc.cast::<ID2D1RenderTarget>().ok();
+        waves.color = color;
+        waves.brushes = std::array::from_fn(|i| {
+            let k = if i == 1 { 0.6 } else { 1.0 };
+            let a = if i == 1 { 0.29 } else { 0.20 };
+            let stops = [(0.0, col(c.r * k, c.g * k, c.b * k, a)), (1.0, col(c.r * k, c.g * k, c.b * k, 0.0))];
+            radial(rt.as_ref()?, &stops, pt(0.0, 0.0), pt(0.0, 0.0), rx, ry)
+        });
+    }
+    static CLOCKS: Global<[WaveClock; 2]> = Global::new([
+        WaveClock { last_ms: None, elapsed: 0.0 },
+        WaveClock { last_ms: None, elapsed: 0.0 },
+    ]);
+    let clock = &mut CLOCKS.get()[usize::from(st.hub_music)];
+    let t = clock.sample(anim::now(), st.foto.is_none() && expanded_music_frames() && px_fundo_animado());
+    if let Some(mask) = &waves.mask {
+        layer_op_with_transform(dc, 1.0, Some(mask.clone()), None, b, mat::trans(b.left, b.top));
+    }
     dc.PushAxisAlignedClip(&b, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    for i in 0..3 {
-        let phase = i as f32 * 2.094 + t * (0.18 + i as f32 * 0.04);
-        let x = b.left + w * (0.5 + 0.34 * phase.sin());
-        let y = b.top + h * (0.5 + 0.26 * (phase * 0.7).cos());
-        let k = if i == 1 { 0.6 } else { 1.0 };
-        mancha(dc, pt(x, y), w * 0.58, h * 0.7, col(c.r * k, c.g * k, c.b * k, if i == 1 { 0.29 } else { 0.20 }));
+    for (i, brush) in waves.brushes.iter().enumerate() {
+        let Some(brush) = brush else { continue };
+        let phase = i as f64 * std::f64::consts::TAU / 3.0 + t * (0.18 + i as f64 * 0.04);
+        let x = b.left + w * (0.5 + 0.34 * phase.sin() as f32);
+        let y = b.top + h * (0.5 + 0.26 * (phase * 0.7).cos() as f32);
+        let center = pt(x, y);
+        brush.SetCenter(center);
+        draw_radial_spot(dc, brush, center, rx, ry);
     }
     dc.PopAxisAlignedClip();
+    if waves.mask.is_some() { dc.PopLayer(); }
+}
+#[derive(Clone)]
+struct LyricInk {
+    context: usize,
+    line: String,
+    width: f32,
+    blur: ID2D1Effect,
+    opacity: ID2D1Effect,
+}
+unsafe fn draw_lyric_ink(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, line: &str, tf: &IDWriteTextFormat, r: RectF, alpha: f32, sigma: f32) {
+    static CACHE: Global<Vec<LyricInk>> = Global::new(Vec::new());
+    let width = r.right - r.left;
+    let context = dc.as_raw() as usize;
+    let cache = CACHE.get();
+    let entry = cache.iter().find(|entry| entry.context == context && entry.line == line && entry.width == width).cloned();
+    let entry = entry.or_else(|| {
+        // A separate render target keeps the active panel's transforms and clip stack intact.
+        let surface = dc.CreateCompatibleRenderTarget(Some(&D2D_SIZE_F { width, height: r.bottom - r.top }), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE).ok()?;
+        let ink = surface.CreateSolidColorBrush(&WHITE, None).ok()?;
+        surface.BeginDraw();
+        surface.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+        surface.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        surface.DrawText(&w(line), tf, &rf(0.0, 0.0, width, r.bottom - r.top), &ink, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        surface.EndDraw(None, None).ok()?;
+        let bitmap = surface.GetBitmap().ok()?;
+        let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok()?;
+        blur.SetInput(0, &bitmap, true);
+        let opacity = dc.CreateEffect(&CLSID_D2D1Opacity).ok()?;
+        opacity.SetInput(0, &blur.GetOutput().ok()?, true);
+        let entry = LyricInk { context, line: line.into(), width, blur, opacity };
+        if cache.len() >= 16 { cache.clear(); }
+        cache.push(entry.clone());
+        Some(entry)
+    });
+    if let Some(entry) = entry {
+        let _ = entry.blur.SetValue(0, D2D1_PROPERTY_TYPE_FLOAT, &sigma.to_le_bytes());
+        let _ = entry.opacity.SetValue(0, D2D1_PROPERTY_TYPE_FLOAT, &alpha.to_le_bytes());
+        if let Ok(image) = entry.opacity.GetOutput() {
+            dc.DrawImage(&image, Some(&pt(r.left, r.top)), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        }
+    } else { text(dc, br, line, tf, r, col(1.0, 1.0, 1.0, alpha)); }
 }
 unsafe fn boring_lyrics(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let st = s();
     let pos = boring_media_pos();
     let lines = if st.foto.is_some() {
         vec![(66.0, "Example line fading away".into(), -1), (73.0, "The current line stays clear".into(), 0), (79.0, "The next line drifts into view".into(), 1), (86.0, "A final example line".into(), 2)]
-    } else { crate::letra::janela(&st.m.title, &st.m.artist, pos) };
+    } else {
+        let native = simpmusic::lyric_window(&st.m.title, &st.m.artist, pos);
+        if native.is_empty() { crate::letra::janela(&st.m.title, &st.m.artist, pos) } else { native }
+    };
     if lines.is_empty() {
         text(dc, br, &tr("No synchronized lyrics available"), &fonts().small_c, b, GRAY);
         return;
@@ -9339,27 +9893,38 @@ unsafe fn boring_lyrics(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: R
     let current_at = lines.iter().find(|(_, _, offset)| *offset == 0).map(|(t, _, _)| *t).unwrap_or(pos);
     let phase = if anim::reduce_motion() || !st.m.playing { 1.0 } else { ((pos - current_at) / 0.45).clamp(0.0, 1.0) as f32 };
     let phase = anim::ease_out(phase);
-    let row = 44.0;
+    // Three wrapped lyric rows fit inside each slot at this size. Keep the current line
+    // emphasized while giving longer phrases room to continue on a second or third line.
+    let row = 62.0;
     let cy = b.top + (b.bottom - b.top) * 0.36;
     static LYRIC_FORMAT: Global<Option<IDWriteTextFormat>> = Global::new(None);
     let tf = LYRIC_FORMAT.get().get_or_insert_with(|| {
-        let tf = fmt(19.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+        let tf = fmt(16.5, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false);
         let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_WRAP);
+        unsafe {
+            let _ = tf.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_NONE, delimiter: 0, delimiterCount: 0 }, None);
+        }
         tf
     }).clone();
     dc.PushAxisAlignedClip(&b, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    for (_, line, offset) in lines {
+    let can_jump = boring_seekable();
+    for (time, line, offset) in lines {
         if line.is_empty() { continue; }
         let y = cy + offset as f32 * row + (1.0 - phase) * row;
         let rr = rf(b.left + 5.0, y - row / 2.0, b.right - 5.0, y + row / 2.0);
         let alpha = match offset { 0 => 0.50 + 0.50 * phase, -1 => 0.94 - 0.70 * phase, 1 => 0.42, _ => 0.18 };
-        // Layer soft displaced glyphs for out-of-focus lines; the active line remains sharp.
-        if offset != 0 {
-            for dx in [-0.8, 0.8] {
-                text(dc, br, &line, &tf, rf(rr.left + dx, rr.top + 0.6, rr.right + dx, rr.bottom + 0.6), col(1.0, 1.0, 1.0, alpha * 0.15));
+        let sigma = match offset { 0 => 2.0 * (1.0 - phase), -1 => 2.0 * phase, 1 => 2.0, _ => 3.5 };
+        let stamp = (time * 1000.0).round() as i32;
+        let interactive = can_jump && time.is_finite() && time >= 0.0;
+        if interactive {
+            let visible = clip_hit_rect(rr, b);
+            if visible.bottom > visible.top && visible.right > visible.left {
+                add_hit(HitId::LyricJump, visible, stamp);
             }
         }
-        text(dc, br, &line, &tf, rr, col(1.0, 1.0, 1.0, alpha));
+        let highlighted = interactive && hover(HitId::LyricJump, stamp);
+        let edge = ((y - b.top) / 30.0).clamp(0.0, 1.0).min(((b.bottom - y) / 30.0).clamp(0.0, 1.0));
+        draw_lyric_ink(dc, br, &line, &tf, rr, if highlighted { 1.0 } else { alpha * edge }, if highlighted || anim::reduce_motion() { 0.0 } else { sigma });
     }
     dc.PopAxisAlignedClip();
 }
@@ -9377,13 +9942,16 @@ unsafe fn draw_boring_music(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     let l = b.left + 20.0;
     let r = b.right - 20.0;
     let y = b.top + 12.0 - scroll;
-    let show_lyrics = st.letra_on && shell::setting("ilha_media_lyrics", "1") != "0";
-    let mid = if show_lyrics { l + (r - l) * 0.44 } else { r };
-    let art_side = if show_lyrics { 126.0 } else { 154.0 };
-    let art = if show_lyrics { rf(l, y, l + art_side, y + art_side) } else { rf(l, y + 8.0, l + art_side, y + 8.0 + art_side) };
+    let simpmusic = st.m.has && st.m.aumid.as_bytes().windows(b"simpmusic".len()).any(|part| part.eq_ignore_ascii_case(b"simpmusic"));
+    let queue_open = simpmusic && BORING_MUSIC_QUEUE.load(Ordering::Relaxed);
+    let show_lyrics = !queue_open && st.letra_on && shell::setting("ilha_media_lyrics", "1") != "0";
+    let side_panel = show_lyrics || queue_open;
+    let mid = if side_panel { l + (r - l) * 0.44 } else { r };
+    let art_side = if side_panel { 100.0 } else { 154.0 };
+    let art = if side_panel { rf(l, y, l + art_side, y + art_side) } else { rf(l, y + 8.0, l + art_side, y + 8.0 + art_side) };
     draw_art(dc, br, art, 15.0);
-    let x = if show_lyrics { l } else { art.right + 20.0 };
-    let ty = if show_lyrics { art.bottom + 6.0 } else { y + 12.0 };
+    let x = if side_panel { l } else { art.right + 20.0 };
+    let ty = if side_panel { art.bottom + 6.0 } else { y + 12.0 };
     let tint = clarear(cor_da_capa_suave(), 0.72);
     boring_marquee(dc, br, &st.m.title, &fonte_painel(18.0, DWRITE_FONT_WEIGHT_BOLD), rf(x, ty, mid, ty + 25.0), WHITE);
     boring_marquee(dc, br, &st.m.artist, &f.sub, rf(x, ty + 25.0, mid, ty + 43.0), tint);
@@ -9409,19 +9977,61 @@ unsafe fn draw_boring_music(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     if shell::setting("ilha_media_lyrics", "1") != "0" { utility.push((HitId::Shuf, "captions.bubble.fill", 0)); }
     if shell::setting("ilha_media_volume", "1") != "0" { utility.push((HitId::BoringMediaVolume, "speaker.wave.2.fill", 0)); }
     if shell::setting("ilha_media_output", "1") != "0" { utility.push((HitId::Out, "airplay.audio", 0)); }
+    if simpmusic { utility.push((HitId::BoringMusicQueue, "music.note.list", 0)); }
     if shell::setting("ilha_media_skip", "1") != "0" && boring_seekable() { utility.push((HitId::BoringMediaSkip, "goforward.15", 15)); }
     let center = utility.len().saturating_sub(1) as f32 / 2.0;
     for (i, (id, icon, arg)) in utility.into_iter().enumerate() {
         let bx = cx + (i as f32 - center) * gap;
-        sym(dc, br, icon, around(bx, cy + 40.0, 16.0, 16.0), if (id == HitId::Shuf && show_lyrics) || hover(id, arg) { tint } else { WHITE });
+        let selected = id == HitId::Shuf && show_lyrics || id == HitId::BoringMusicQueue && queue_open;
+        sym(dc, br, icon, around(bx, cy + 40.0, 16.0, 16.0), if selected || hover(id, arg) { tint } else { WHITE });
         add_hit(id, around(bx, cy + 40.0, gap, 28.0), arg);
     }
     if show_lyrics {
         boring_lyrics(dc, br, rf(mid + 19.0, y + 2.0, r, y + 284.0));
     }
+    if queue_open {
+        let drawn = BORING_DRAWN_MUSIC_QUEUE.get();
+        *drawn = simpmusic::saved_queue_after_current(&st.m.title, &st.m.artist);
+        let queue = drawn.as_deref().unwrap_or_default();
+        let left = mid + 19.0;
+        text(dc, br, &notch_text("Fila salva do SimpMusic", "SimpMusic saved queue", "Cola guardada de SimpMusic"), &f.sub, rf(left, y + 6.0, r, y + 30.0), WHITE);
+        if queue.is_empty() {
+            text(dc, br, &notch_text("Nenhuma próxima faixa salva", "No saved upcoming tracks", "No hay próximas canciones guardadas"), &f.small, rf(left, y + 45.0, r, y + 100.0), GRAY);
+        }
+        for (index, track) in queue.iter().enumerate() {
+            let top = y + 40.0 + index as f32 * 34.0;
+            let row = rf(left, top, r, top + 28.0);
+            let arg = index as i32;
+            let hot = st.hover_hit == HitId::BoringQueueTrack && st.hover_arg == arg;
+            if hot {
+                br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.10)));
+                dc.FillRoundedRectangle(&comum::rr(row, 6.0, 6.0), br);
+            }
+            text(dc, br, &format!("{}  {}", index + 1, track.title), &f.sub, row, if index == 0 || hot { WHITE } else { GRAY });
+            add_hit(HitId::BoringQueueTrack, row, arg);
+        }
+    }
+    if shell::setting("ilha_media_volume", "1") != "0" {
+        app_vol_le();
+        let volume = av();
+        let player_volume = volume.tem && !volume.geral;
+        let top = cy + 74.0;
+        let muted = volume.mudo;
+        sym(dc, br, if muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, around(x + 7.0, top, 14.0, 14.0), GRAY);
+        if player_volume { add_hit(HitId::AppMute, rf(x - 5.0, top - 12.0, x + 20.0, top + 12.0), 0); }
+        let track = rf(x + 28.0, top - 2.0, mid - 5.0, top + 2.0);
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.18)));
+        dc.FillRoundedRectangle(&comum::rr(track, 2.0, 2.0), br);
+        let fraction = if muted { 0.0 } else { volume.v.clamp(0.0, 1.0) };
+        br.SetColor(&tinta(&if player_volume { tint } else { GRAY2 }));
+        dc.FillRoundedRectangle(&comum::rr(rf(track.left, track.top, track.left + (track.right - track.left) * fraction, track.bottom), 2.0, 2.0), br);
+        if player_volume { add_hit(HitId::AppVol, rf(track.left, top - 10.0, track.right, top + 10.0), 0); }
+    }
     dc.PopAxisAlignedClip();
     *HIT_CLIP.get() = old;
 }
+static BORING_MUSIC_QUEUE: AtomicBool = AtomicBool::new(false);
+static BORING_DRAWN_MUSIC_QUEUE: Global<Option<Arc<[simpmusic::SimpItem]>>> = Global::new(None);
 
 unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let st = s();
@@ -9471,14 +10081,15 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         if enabled { add_hit(id, around(bx, cy, gap.min(30.0), 28.0), arg); }
     }
     let utility_y = y + 116.0;
-    let utility: Vec<_> = [
-        (HitId::BoringMediaSkip, "gobackward.15", "ilha_media_skip", boring_seekable(), -15),
+    let seekable = boring_seekable();
+    let utility = [
+        (HitId::BoringMediaSkip, "gobackward.15", "ilha_media_skip", seekable, -15),
         (HitId::BoringMediaVolume, "speaker.wave.2.fill", "ilha_media_volume", true, 0),
         (HitId::Out, "airplay.audio", "ilha_media_output", true, 0),
-        (HitId::BoringMediaSkip, "goforward.15", "ilha_media_skip", boring_seekable(), 15),
-    ].into_iter().filter(|(_, _, key, _, _)| shell::setting(key, "1") != "0").collect();
-    let center = utility.len().saturating_sub(1) as f32 / 2.0;
-    for (index, (id, icon, _, enabled, arg)) in utility.into_iter().enumerate() {
+        (HitId::BoringMediaSkip, "goforward.15", "ilha_media_skip", seekable, 15),
+    ].map(|item| (shell::setting(item.2, "1") != "0").then_some(item));
+    let center = utility.iter().flatten().count().saturating_sub(1) as f32 / 2.0;
+    for (index, (id, icon, _, enabled, arg)) in utility.into_iter().flatten().enumerate() {
         let bx = cx + (index as f32 - center) * gap;
         let c = if !enabled { GRAY2 } else if id == HitId::Shuf && st.letra_on { tint } else if hover(id, arg) { WHITE } else { GRAY };
         sym(dc, br, icon, around(bx, utility_y, 14.0, 14.0), c);
@@ -9691,15 +10302,22 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     if st.hub_music && st.tab == TAB_HOME {
         let back = rf(x, cy - 13.0, x + 85.0, cy + 13.0);
         sym(dc, br, "chevron.left", around(x + 10.0, cy, 12.0, 12.0), WHITE);
-        text(dc, br, &tr("Back"), &f.small, rf(x + 23.0, cy - 10.0, back.right, cy + 10.0), WHITE);
+        text(dc, br, &notch_text("Voltar", "Back", "Atrás"), &f.small, rf(x + 23.0, cy - 10.0, back.right, cy + 10.0), WHITE);
         add_hit(HitId::Painel, back, HUB_BACK_ARG);
         let system_hud = st.hud_on && matches!(st.hud, Hud::Vol | Hud::Bri);
         let gx = b.right - 24.0;
-        text(dc, br, &tr("Music"), &f.title, rf(back.right + 12.0, cy - 10.0, b.right - if system_hud { 220.0 } else { 45.0 }, cy + 10.0), WHITE);
+        let controls = if st.m.has { gx - 28.0 } else { gx };
+        let title_right = controls - if system_hud { 196.0 } else { 21.0 };
+        text(dc, br, &notch_text("Música", "Music", "Música"), &f.title, rf(back.right + 12.0, cy - 10.0, title_right, cy + 10.0), WHITE);
         sym(dc, br, "gearshape.fill", around(gx, cy, 14.0, 14.0), GRAY);
         add_hit(HitId::Gear, around(gx, cy, 24.0, 24.0), 0);
+        if st.m.has {
+            let hot = hover(HitId::BoringMusicCompact, 0);
+            sym(dc, br, "chevron.compact.up", around(controls, cy, 14.0, 14.0), if hot { WHITE } else { GRAY });
+            add_hit(HitId::BoringMusicCompact, around(controls, cy, 24.0, 24.0), 0);
+        }
         if system_hud {
-            let r = rf(gx - 182.0, cy - 13.0, gx - 16.0, cy + 13.0);
+            let r = rf(controls - 182.0, cy - 13.0, controls - 16.0, cy + 13.0);
             hub_card(dc, br, r, false);
             draw_boring_hud(dc, br, r, cy, false);
         }
@@ -9709,16 +10327,20 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let tabs = [
         (TAB_HOME, "Início", "house.fill"), (TAB_SHELF, "Estante", "tray.fill"),
         (TAB_FLOW, "Flow", "flow.logo"), (TAB_T3, "T3 Code", "bolt.fill"),
+        (TAB_CLAUDE, "Claude", "sparkles"),
+        (TAB_QUOTA, "Cuotas IA", "gauge.with.dots.needle.67percent"),
         (TAB_CAPTURE, "Capture", "record.circle"),
         (TAB_TIMER, "Timer", "timer"), (TAB_CLIP, "Copiados", "paperclip"),
         (TAB_STATS, "Meu PC", "desktopcomputer"), (TAB_IA, "Conversa", "sparkles"),
     ];
     for (tab, label, icon) in tabs {
         if tab == TAB_FLOW && !st.flow.available && !st.flow.running && st.tab != tab { continue; }
+        if tab == TAB_CLAUDE && !claude_on() { continue; }
+        if tab == TAB_QUOTA && !ia_uso_on() && st.tab != tab { continue; }
         if tab == TAB_T3 && !st.t3.server_alive && st.t3.threads.is_empty() && st.tab != tab { continue; }
         if tab == TAB_IA && !ia().on && st.tab != tab { continue; }
-        let named = !system_hud && matches!(tab, TAB_HOME | TAB_SHELF | TAB_FLOW | TAB_T3 | TAB_CAPTURE);
-        let label = tr(label);
+        let named = !system_hud && matches!(tab, TAB_HOME | TAB_SHELF | TAB_FLOW | TAB_T3 | TAB_QUOTA | TAB_CAPTURE);
+        let label = if tab == TAB_CAPTURE { notch_text("Captura", "Capture", "Captura") } else if tab == TAB_QUOTA { notch_text("Cuotas", "Quotas", "Cuotas") } else { tr(label) };
         let width = if named { (largura_texto(&label, &f.small) + 33.0).clamp(54.0, 92.0) } else { 28.0 };
         let r = rf(x, cy - 13.0, x + width, cy + 13.0);
         let on = st.tab == tab;
@@ -9775,33 +10397,46 @@ unsafe fn draw_capture_panel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         return;
     }
     let f = fonts();
-    text(dc, br, "Screenshots and recording", &f.title, rf(b.left + 12.0, b.top + 6.0, b.right - 12.0, b.top + 28.0), WHITE);
-    text(dc, br, "Select a capture type", &f.small, rf(b.left + 12.0, b.top + 29.0, b.right - 12.0, b.top + 46.0), GRAY);
-    let labels = [
-        (3, "Screenshot screen", "display"), (6, "Screenshot window", "macwindow"), (4, "Screenshot region", "crop"),
-        (15, "Record screen", "record.circle"), (14, "Record window", "macwindow.on.rectangle"), (13, "Record region", "record.circle"),
-    ];
+    let left = b.left + 12.0;
+    let right = b.right - 12.0;
     let gap = 8.0;
-    let width = ((b.right - b.left - 32.0 - gap * 2.0) / 3.0).max(90.0);
-    for (i, (action, label, icon)) in labels.into_iter().enumerate() {
-        let col_idx = (i % 3) as f32;
-        let row = (i / 3) as f32;
-        let left = b.left + 12.0 + col_idx * (width + gap);
-        let top = b.top + 54.0 + row * 50.0;
-        let r = rf(left, top, left + width, top + 44.0);
-        hub_card(dc, br, r, hover(HitId::CaptureTool, action));
-        sym(dc, br, icon, rf(r.left + 9.0, r.top + 12.0, r.left + 26.0, r.top + 30.0), if action >= 13 { RED } else { WHITE });
-        text(dc, br, &tr(label), &f.small, rf(r.left + 31.0, r.top + 5.0, r.right - 5.0, r.bottom - 5.0), WHITE);
-        add_hit(HitId::CaptureTool, r, action);
+    let width = ((right - left - 2.0 * gap) / 3.0).max(1.0);
+    for (row, title, actions) in [
+        (0, notch_text("Captura de tela", "Screenshot", "Captura de pantalla"), [3, 6, 4]),
+        (1, notch_text("Gravação de tela", "Screen recording", "Grabación de pantalla"), [15, 14, 13]),
+    ] {
+        let y = b.top + 6.0 + row as f32 * 76.0;
+        text(dc, br, &title, &f.title, rf(left, y, right, y + 22.0), WHITE);
+        for (i, action) in actions.into_iter().enumerate() {
+            let rect = rf(left + i as f32 * (width + gap), y + 28.0, left + i as f32 * (width + gap) + width, y + 65.0);
+            let (icon, label) = match i {
+                0 => ("display", notch_text("Tela", "Screen", "Pantalla")),
+                1 => ("macwindow", notch_text("Janela", "Window", "Ventana")),
+                _ => ("crop", notch_text("Região", "Region", "Región")),
+            };
+            hub_card(dc, br, rect, hover(HitId::CaptureTool, action));
+            sym(dc, br, icon, around(rect.left + 20.0, (rect.top + rect.bottom) / 2.0, 17.0, 17.0), if row == 1 { RED } else { WHITE });
+            text(dc, br, &label, &f.sub, rf(rect.left + 36.0, rect.top, rect.right - 8.0, rect.bottom), WHITE);
+            add_hit(HitId::CaptureTool, rect, action);
+        }
     }
-    let mic = shell::setting("captura_grabar_microfono", "0") == "1";
-    let system = shell::setting("captura_grabar_audio_sistema", "0") == "1";
-    for (action, label, active, left) in [(20, "Microphone", mic, b.left + 12.0), (21, "System audio", system, b.left + 172.0)] {
-        let r = rf(left, b.top + 158.0, left + 150.0, b.top + 188.0);
-        hub_card(dc, br, r, active || hover(HitId::CaptureTool, action));
-        sym(dc, br, if action == 20 { "mic.fill" } else { "speaker.wave.2.fill" }, rf(r.left + 8.0, r.top + 7.0, r.left + 25.0, r.bottom - 7.0), if active { GREEN } else { GRAY });
-        text(dc, br, &tr(label), &f.small, rf(r.left + 30.0, r.top + 3.0, r.right - 5.0, r.bottom - 3.0), if active { WHITE } else { GRAY });
-        add_hit(HitId::CaptureTool, r, action);
+    let ocr = rf(right - 115.0, b.top + 3.0, right, b.top + 31.0);
+    text(dc, br, &notch_text("Extrair texto", "Extract text", "Extraer texto"), &f.sub, ocr,
+        if hover(HitId::CaptureTool,7) { WHITE } else { ui::accent() });
+    add_hit(HitId::CaptureTool,ocr,7);
+    let audio_y = b.top + 164.0;
+    let half = ((right - left - gap) / 2.0).max(1.0);
+    for (i, action, label, active, icon) in [
+        (0, 20, notch_text("Microfone", "Microphone", "Micrófono"), shell::setting("captura_grabar_microfono", "0") == "1", "mic.fill"),
+        (1, 21, notch_text("Áudio do sistema", "System audio", "Audio del sistema"), shell::setting("captura_grabar_audio_sistema", "0") == "1", "speaker.wave.2.fill"),
+    ] {
+        let rect = rf(left + i as f32 * (half + gap), audio_y, left + i as f32 * (half + gap) + half, audio_y + 34.0);
+        hub_card(dc, br, rect, active || hover(HitId::CaptureTool, action));
+        sym(dc, br, icon, around(rect.left + 18.0, audio_y + 17.0, 15.0, 15.0), if active { GREEN } else { GRAY });
+        let state = if active { notch_text("Ligado", "On", "Activado") } else { notch_text("Desligado", "Off", "Desactivado") };
+        text(dc, br, &label, &f.sub, rf(rect.left + 33.0, rect.top, rect.right - 88.0, rect.bottom), WHITE);
+        text(dc, br, &state, &f.small_r, rf(rect.right - 88.0, rect.top, rect.right - 10.0, rect.bottom), if active { GREEN } else { GRAY });
+        add_hit(HitId::CaptureTool, rect, action);
     }
 }
 
@@ -9823,7 +10458,7 @@ unsafe fn draw_capture_recording(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBr
         let elapsed_ms = recording.elapsed_ms + if recording.status == 1 { unsafe { GetTickCount64() }.saturating_sub(recording.changed_at) } else { 0 };
         let elapsed = elapsed_ms / 1000;
         text(dc, br, &format!("{}:{:02}", elapsed / 60, elapsed % 60), &f.small, rf(inner.left + 44.0, inner.top + 32.0, inner.left + 110.0, inner.bottom - 4.0), GRAY);
-        for (i, (action, label, icon)) in [(17, "Pause", "pause.fill"), (16, "Save", "stop.fill"), (18, "Discard", "xmark")].into_iter().enumerate() {
+        for (i, (action, label, icon)) in [(17, if recording.status == 2 { "Resume" } else { "Pause" }, "pause.fill"), (16, "Save", "stop.fill"), (18, "Discard", "xmark")].into_iter().enumerate() {
             let left = inner.right - 153.0 + i as f32 * 46.0;
             let r = rf(left, inner.top + 10.0, left + 40.0, inner.bottom - 10.0);
             hub_card(dc, br, r, hover(HitId::CaptureTool, action));
@@ -9869,6 +10504,8 @@ unsafe fn draw_boring_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         TAB_CLIP => px_copiados(dc, br, ca),
         TAB_STATS => px_pc(dc, br, ca),
         TAB_FLOW => draw_flow_grande(dc, br, ca),
+        TAB_CLAUDE => draw_claude(dc, br, ca, ca.top),
+        TAB_QUOTA => draw_ia_quota(dc, br, ca, ca.top),
         TAB_T3 => draw_t3_grande(dc, br, ca),
         TAB_CAPTURE => draw_capture_panel(dc, br, ca),
         TAB_IA => match ia().sub {
@@ -10028,6 +10665,8 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
         TAB_SHELF => aba(draw_shelf, BODY_H),
         TAB_STATS => px_pc(dc, br, ca),
         TAB_FLOW => draw_flow_grande(dc, br, ca),
+        TAB_CLAUDE => draw_claude(dc, br, ca, ca.top),
+        TAB_QUOTA => draw_ia_quota(dc, br, ca, ca.top),
         TAB_T3 => draw_t3_grande(dc, br, ca),
         TAB_CAPTURE => draw_capture_panel(dc, br, ca),
         TAB_IA => match a.sub {
@@ -10220,6 +10859,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
         Mode::Ia => draw_ia(dc, br, b),
         Mode::FlowLive => draw_flow_live(dc, br, b),
         Mode::T3Prompt => draw_t3_prompt(dc, br, b),
+        Mode::Claude => draw_claude_fechada(dc,br,wing_l,wing_r,cy,closed_h),
         Mode::Media | Mode::Timer => {
             if m == Mode::Media {
                 // com o mascote: ele de fones ao lado da capa, balançando a cabeça (como no vídeo)
@@ -10297,6 +10937,22 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 Hud::Copy => {
                     sym(dc, br, if st.copy_files { "folder.fill" } else { "checkmark" }, rf(wing_l + 2.0, cy - 6.0, wing_l + 16.0, cy + 6.0), GREEN);
                     text(dc, br, &tr("Copiado"), &f.wing_r, rf(rr - 120.0, cy - 8.0, rr, cy + 8.0), WHITE);
+                }
+                Hud::Peripheral => {
+                    let (name, icon, level, details) = &st.peripheral;
+                    let y = b.bottom - 30.0;
+                    let x = b.left + 32.0;
+                    let accent = if *level < 0 { WHITE } else if *level <= 20 { RED } else { GREEN };
+                    br.SetColor(&col(accent.r,accent.g,accent.b,0.18));
+                    dc.FillEllipse(&ell(pt(x,y),20.0,20.0),br);
+                    sym(dc, br, if icon.is_empty() { "bluetooth" } else { icon },rf(x-11.0,y-11.0,x+11.0,y+11.0),accent);
+                    let left = x + 31.0;
+                    text(dc, br, name, &f.title, rf(left,y-19.0,rr-44.0,y+1.0),WHITE);
+                    let low = match comum::idioma::code() {"es"=>"Batería baja","pt"=>"Bateria baixa",_=>"Low battery"};
+                    let low = if *level > 20 { match idioma::code() { "es"=>"Conectado", "pt"=>"Conectado", _=>"Connected" } } else { low };
+                    let caption = if *level < 0 { match idioma::code() { "es"=>"Desconectado", "pt"=>"Desconectado", _=>"Disconnected" }.to_string() } else if details.is_empty() { format!("{low}  ·  {level}%") } else { details.clone() };
+                    text(dc, br, &caption, &f.sub, rf(left,y+1.0,rr-40.0,y+20.0),accent);
+                    if *level >= 0 { draw_boring_device_ring(dc,br,pt(rr-21.0,y),*level); }
                 }
                 Hud::Aviso => {
                     sym(dc, br, "checkmark", rf(wing_l + 2.0, cy - 6.0, wing_l + 16.0, cy + 6.0), GREEN);
@@ -10400,6 +11056,8 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 TAB_CLIP => draw_clip(dc, br, b, y0),
                 TAB_SHELF => draw_shelf(dc, br, b, y0),
                 TAB_FLOW => draw_flow(dc, br, b, y0),
+                TAB_CLAUDE => draw_claude(dc,br,b,y0),
+                TAB_QUOTA => draw_ia_quota(dc, br, b, y0),
                 TAB_T3 => draw_t3(dc, br, b, y0),
                 TAB_CAPTURE => draw_capture_panel(dc, br, rf(b.left + 12.0, y0, b.right - 12.0, b.bottom - 12.0)),
                 TAB_IA => draw_assist(dc, br, b, y0),
@@ -10419,6 +11077,20 @@ fn shape(p: RectF, rt: f32, rb: f32) -> Option<ID2D1Geometry> {
 }
 /// `aberto`: o notch sem a borda de cima (que fica colada no topo da tela), para o contorno (ilha_contorno)
 fn shape_ex(p: RectF, rt: f32, rb: f32, aberto: bool) -> Option<ID2D1Geometry> {
+    // Separate the open outline from the filled silhouette. Both are device independent.
+    type ShapeEntry = ([f32; 6], bool, ID2D1Geometry);
+    static SHAPES: Global<[Option<ShapeEntry>; 2]> = Global::new([None, None]);
+    let key = [p.left, p.top, p.right, p.bottom, rt, rb];
+    let is_notch = notch();
+    let slot = &mut SHAPES.get()[aberto as usize];
+    if let Some((bounds, style, geometry)) = slot {
+        if *bounds == key && *style == is_notch { return Some(geometry.clone()); }
+    }
+    let geometry = make_shape(p, rt, rb, aberto)?;
+    *slot = Some((key, is_notch, geometry.clone()));
+    Some(geometry)
+}
+fn make_shape(p: RectF, rt: f32, rb: f32, aberto: bool) -> Option<ID2D1Geometry> {
     unsafe {
         if !notch() {
             let r = rb.min((p.bottom - p.top) / 2.0).min((p.right - p.left) / 2.0);
@@ -10553,8 +11225,17 @@ fn paint() {
 }
 unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     LUZ.store(false, std::sync::atomic::Ordering::Relaxed);
+    *BORING_DRAWN_MUSIC_QUEUE.get() = None;
     let st = s();
-    let Ok(br) = dc.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0), None) else { return };
+    static INK: Global<Option<(ID2D1DeviceContext, ID2D1SolidColorBrush)>> = Global::new(None);
+    let ink = INK.get();
+    if !ink.as_ref().is_some_and(|(ctx, _)| ctx.as_raw() == dc.as_raw()) {
+        let Ok(brush) = dc.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0), None) else { return };
+        *ink = Some((dc.clone(), brush));
+    }
+    let Some((_, br)) = ink.as_ref() else { return };
+    let br = br.clone();
+    br.SetColor(&col(0.0, 0.0, 0.0, 1.0));
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
     let mut base = Default::default();
     dc.GetTransform(&mut base);
@@ -10737,6 +11418,29 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
         }
     }
 }
+// One timing sample per shell launch. Record no media or calendar content.
+fn sample_card_frame(start: f64, end: f64) {
+    static SAMPLE: Global<(f64, usize, f64, f64, [u32; 64])> = Global::new((0.0, 0, 0.0, 0.0, [0; 64]));
+    let (last, count, sum, render, intervals) = SAMPLE.get();
+    if *count >= 240 { return; }
+    let dt = start - *last;
+    *last = start;
+    if dt <= 0.0 || dt > 500.0 { return; }
+    *count += 1;
+    *sum += dt;
+    *render += end - start;
+    intervals[(dt.round() as usize).min(63)] += 1;
+    if *count == 240 {
+        let mut total = 0;
+        let p95 = intervals.iter().position(|v| { total += *v; total >= 228 }).unwrap_or(63);
+        log!("Music card: 240 frame intervals, {:.1} fps submitted, p95 {} ms, mean draw {:.2} ms", 240000.0 / *sum, p95, *render / 240.0);
+    }
+}
+
+pub fn foto_repinta() {
+    if s().foto.is_some() { paint(); }
+}
+
 fn frame() {
     let st = s();
     let now = anim::now();
@@ -10780,10 +11484,15 @@ fn frame() {
     moving |= st.vid.step(dt, if anim::reduce_motion() { 0.2 } else { 0.32 }, 1.0, 0.004);
     moving |= now - st.mode_at < if ia().grande { 900.0 } else { 320.0 } || now - st.tab_at < if ia().grande { 900.0 } else { 230.0 };
     moving |= st.mode == Mode::Peek && st.peek.ola && now - st.mode_at < 1500.0;
-    if matches!(st.mode, Mode::Open | Mode::Media) {
-        step_bars();
+    let music_frames = expanded_music_frames();
+    if (music_frames && st.m.playing) || st.eq_timer_ms != 0 {
+        step_bars(now, if music_frames { 0 } else { media_bar_interval() });
     }
     paint();
+    if music_frames && !st.hub_music && st.foto.is_none() {
+        sample_card_frame(now, anim::now());
+    }
+    moving |= music_frames;
     moving |= px_movendo() || vz_ocupado(); // as molas do painel (hover, rolagem, rodas) se mexendo depois deste quadro
     if !moving {
         st.running = false;
@@ -10876,6 +11585,17 @@ fn scroll_t3_tasks(delta: i32) {
         paint();
     }
 }
+fn scroll_t3_activity(delta: i32) {
+    let st = s();
+    let Some(thread) = st.t3.threads.get(st.t3_sel.min(st.t3.threads.len().saturating_sub(1))) else { return };
+    let last = thread.activity_feed.len().saturating_sub(3);
+    let next = (st.t3_activity_scroll as i32 + delta).clamp(0, last as i32) as usize;
+    if next != st.t3_activity_scroll {
+        st.t3_activity_scroll = next;
+        st.t3_activity_selected = None;
+        paint();
+    }
+}
 fn click_hit(h: Hit, p: Ponto) {
     if h.id == HitId::CaptureTool && s().mode == Mode::CaptureTools {
         capture_tool_click(h.arg);
@@ -10946,13 +11666,56 @@ fn click_hit(h: Hit, p: Ponto) {
         HitId::T3Thread if h.arg >= 100 => {
             let idx = (h.arg - 100) as usize;
             if s().t3_sel == idx {
+                let id = s().t3.threads.get(idx).map(|thread| thread.thread_id.clone()).unwrap_or_default();
                 close();
-                t3code::focus_app();
+                if id.is_empty() { t3code::focus_app(); } else { t3code::focus_thread(&id); }
             } else {
                 s().t3_sel = idx;
+                s().t3_selected_id = s().t3.threads.get(idx).map(|thread| thread.thread_id.clone()).unwrap_or_default();
                 s().t3_task_scroll = 0;
                 s().t3_task_selected = None;
+                s().t3_activity_scroll = 0;
+                s().t3_activity_selected = None;
                 paint();
+            }
+        }
+        HitId::T3View => {
+            s().t3_view = h.arg.clamp(0, 2) as usize;
+            update();
+            paint();
+        }
+        HitId::T3ActivityRow => {
+            let idx = h.arg.max(0) as usize;
+            let th = s().t3.threads.get(s().t3_sel.min(s().t3.threads.len().saturating_sub(1)));
+            if th.is_some_and(|thread| idx < thread.activity_feed.len()) {
+                s().t3_activity_selected = Some(idx);
+                let rows = 3;
+                if idx < s().t3_activity_scroll { s().t3_activity_scroll = idx; }
+                else if idx >= s().t3_activity_scroll + rows { s().t3_activity_scroll = idx + 1 - rows; }
+                paint();
+            }
+        }
+        HitId::T3ActivityPage => scroll_t3_activity(h.arg * 3),
+        HitId::T3CopyDetail => {
+            let st = s();
+            if let Some(th) = st.t3.threads.get(st.t3_sel.min(st.t3.threads.len().saturating_sub(1))) {
+                let detail = match (st.t3_view, h.arg) {
+                    (1, _) => st.t3_activity_selected.and_then(|idx| th.activity_feed.get(idx)).map(|e| format!("{}\n{}", e.verb, e.detail)),
+                    (2, _) => st.t3_task_selected.and_then(|idx| th.plan_steps.get(idx)).map(|step| step.text.clone()).or_else(|| th.plan_steps.iter().find(|step| step.status == "in_progress").map(|step| step.text.clone())),
+                    _ => th.activity_feed.last().map(|e| format!("{}\n{}", e.verb, e.detail)),
+                };
+                if let Some(detail) = detail.filter(|detail| !detail.trim().is_empty()) { copy_text(&detail); }
+            }
+        }
+        HitId::T3CurrentStep => {
+            let idx = h.arg.max(0) as usize;
+            let st = s();
+            if let Some(th) = st.t3.threads.get(st.t3_sel.min(st.t3.threads.len().saturating_sub(1))) {
+                if idx < th.plan_steps.len() {
+                    st.t3_task_selected = Some(idx);
+                    st.t3_task_scroll = idx.saturating_sub(1);
+                    paint();
+                }
             }
         }
         HitId::T3TaskRow => {
@@ -10967,35 +11730,44 @@ fn click_hit(h: Hit, p: Ponto) {
                 } else if idx >= st.t3_task_scroll + rows {
                     st.t3_task_scroll = idx + 1 - rows;
                 }
+                paint();
             }
         }
         HitId::T3TaskPage => scroll_t3_tasks(h.arg * s().t3_task_rows.max(1) as i32),
         HitId::T3Thread | HitId::T3Focus => {
+            let id = s().t3.threads.get(s().t3_sel.min(s().t3.threads.len().saturating_sub(1))).map(|thread| thread.thread_id.clone()).unwrap_or_default();
             close();
-            t3code::focus_app();
+            if id.is_empty() { t3code::focus_app(); } else { t3code::focus_thread(&id); }
         }
         HitId::T3Wing => {
             set_tab(TAB_T3);
             st.open_on = true;
             update();
         }
+        HitId::IaQuotaRefresh => {
+            crate::ia_uso::refresh_now();
+        }
         HitId::BoringCalendarDay => {
-            BORING_DAY.store(h.arg.clamp(-7, 14), Ordering::Relaxed);
+            BORING_AGENDA_UPCOMING.store(h.arg == 100, Ordering::Relaxed);
+            if h.arg != 100 { BORING_DAY.store(h.arg.clamp(-7, 14), Ordering::Relaxed); }
             BORING_AGENDA_SCROLL.store(0, Ordering::Relaxed);
         }
         HitId::BoringCalendarList => {}
         HitId::BoringReminderComplete => {
             if st.foto.is_none() {
-                let item = BORING_AGENDA_CACHE.lock().unwrap().as_ref().and_then(|(_, _, items, _)| items.iter().find(|i| i.reminder && i.id == h.arg).cloned());
-                if let Some(item) = item {
-                    shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), comum::nomes::EXE_REMINDERS), &format!("--notch-complete {} --notch-due {}", item.id, item.due), "", SW_HIDE);
-                    *BORING_AGENDA_CACHE.lock().unwrap() = None;
+                let due = BORING_DRAWN_AGENDA.get().as_ref().and_then(|agenda| {
+                    agenda.items.iter().find(|item| item.reminder && item.id == h.arg).map(|item| item.due)
+                });
+                if let Some(due) = due {
+                    shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), comum::nomes::EXE_REMINDERS), &format!("--notch-complete {} --notch-due {due}", h.arg), "", SW_HIDE);
+                    BORING_AGENDA_CACHE.lock().unwrap().invalidate();
                 }
             }
         }
         HitId::BoringMeetingJoin => {
             if st.foto.is_none() {
-                if let Some(url) = crate::assistente::notch_meeting_links().remove(&h.arg) {
+                let url = BORING_DRAWN_AGENDA.get().as_ref().and_then(|agenda| agenda.links.get(&h.arg).cloned());
+                if let Some(url) = url {
                     close();
                     shell::abrir(Some("open"), &url, "", "", SW_SHOWNORMAL);
                 }
@@ -11012,9 +11784,30 @@ fn click_hit(h: Hit, p: Ponto) {
             }
         }
         HitId::BoringHudVolume | HitId::BoringHudBrightness => boring_hud_set(h.id, p),
-        HitId::BoringMediaVolume => show_hud(Hud::Vol, 4000),
+        HitId::BoringMediaVolume => {
+            st.hub_music = true;
+            st.tab = TAB_HOME;
+            st.panel_scroll = 0.0;
+            update();
+        }
+        HitId::BoringMusicQueue => {
+            BORING_MUSIC_QUEUE.fetch_xor(true, Ordering::Relaxed);
+            update();
+        }
+        HitId::BoringQueueTrack => {
+            let pressed = st.pressed_queue_video_id.take();
+            let track = BORING_DRAWN_MUSIC_QUEUE.get().as_deref().and_then(|queue| queue.get(h.arg as usize));
+            if let Some(track) = track.filter(|track| pressed.as_deref() == Some(track.id.as_str()) && st.foto.is_none()) {
+                simpmusic::play_item(track);
+            }
+        }
+        HitId::BoringMusicCompact => {
+            st.music_compact_on = st.m.has;
+            close();
+        }
+        HitId::LyricJump => boring_seek_to(h.arg as f64 / 1000.0),
         HitId::BoringMediaSkip => {
-            if notch() { boring_seek_to(boring_media_pos() + h.arg as f64); return; }
+            if notch() || simpmusic::clock(&st.m.aumid, None).is_some() { boring_seek_to(boring_media_pos() + h.arg as f64); return; }
             if st.m.len > 0.0 {
                 let pos = st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 };
                 st.m.pos = (pos + h.arg as f64).clamp(0.0, st.m.len);
@@ -11075,15 +11868,8 @@ fn click_hit(h: Hit, p: Ponto) {
             }
         }
         HitId::Gear => {
-            // no painel, a engrenagem abre os Ajustes da Ilha dentro dele; fora, os Ajustes do Sistema
-            if ia().grande && st.mode == Mode::Open {
-                if let Some(i) = SECOES.iter().position(|x| x.3 == SUB_AJUSTES && x.2 == TAB_IA) {
-                    ir_secao(i);
-                }
-            } else {
-                close();
-                shell::open_settings("ilha");
-            }
+            close();
+            shell::open_settings("ilha");
         }
         HitId::Play => {
             st.m.playing = !st.m.playing; // já mostra o novo estado; o evento confirma
@@ -11436,6 +12222,27 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             return LRESULT(0);
         }
+        WM_IL_VOLUME_READY => {
+            let result = VOLUME_RESULT.lock().unwrap().take();
+            if let Some(value) = result.filter(|v| v.aumid == st.m.aumid && v.at == av().at) {
+                *av() = value;
+                if st.shown && st.mode == Mode::Open && !st.running && !crate::leve::tela_apagada() { paint(); }
+            }
+            return LRESULT(0);
+        }
+        WM_IL_POWER => {
+            update_timers();
+            if st.shown && !st.running && !crate::leve::tela_apagada() {
+                paint();
+            }
+            return LRESULT(0);
+        }
+        WM_IL_AGENDA => {
+            if st.shown && st.mode == Mode::Open && st.tab == TAB_HOME && notch() && !st.hub_music && !st.running {
+                paint();
+            }
+            return LRESULT(0);
+        }
         WM_IL_LETRA => {
             if st.letra_on {
                 update();
@@ -11455,6 +12262,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 return LRESULT(0);
             }
             let _ = KillTimer(h, TM_GONE);
+            if !md.has || md.aumid != st.m.aumid {
+                st.music_compact_on = false;
+            }
             st.m = md;
             // #342: faixa nova, letra nova. A busca online só é feita com a letra ligada.
             if st.letra_on && st.m.has {
@@ -11519,8 +12329,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             return LRESULT(0);
         }
+        WM_IL_CLAUDE => { claude_chegou(); return LRESULT(0); }
+        WM_IL_IA_USO => { ia_uso_chegou(); return LRESULT(0); }
         WM_IL_T3 => {
+            let previous_id = if st.t3_selected_id.is_empty() { st.t3.threads.get(st.t3_sel).map(|thread| thread.thread_id.clone()).unwrap_or_default() } else { st.t3_selected_id.clone() };
             st.t3 = t3code::snapshot();
+            if let Some(idx) = st.t3.threads.iter().position(|thread| thread.thread_id == previous_id) {
+                st.t3_sel = idx;
+            } else {
+                st.t3_sel = st.t3_sel.min(st.t3.threads.len().saturating_sub(1));
+            }
+            st.t3_selected_id = st.t3.threads.get(st.t3_sel).map(|thread| thread.thread_id.clone()).unwrap_or_default();
             let mut chosen: Option<t3code::T3Notice> = None;
             while let Some(n) = t3code::pop_notice() {
                 let prio = |k: t3code::NoticeKind| match k {
@@ -11855,6 +12674,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         if !st.running { paint(); }
                     }
                 }
+                TM_CLAUDE => { if claude_anima() { paint(); } return LRESULT(0); }
                 TM_T3 => {
                     if st.shown && !st.running {
                         paint();
@@ -11898,16 +12718,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     }
                 }
                 TM_EQ => {
-                    step_bars();
-                    if !st.running {
+                    if st.eq_timer_ms != 0 && !st.running && !crate::leve::tela_apagada() {
+                        step_bars(anim::now(), media_bar_interval());
                         paint();
+                        set_media_timer(media_timer_interval());
                     }
-                    update_timers();
                 }
                 TM_HOVER => {
                     let _ = KillTimer(h, TM_HOVER);
                     if st.press_hit != HitId::None { return LRESULT(0); }
                     if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia | Mode::FlowLive | Mode::T3Prompt | Mode::CaptureTools) {
+                        if st.mode == Mode::Claude { st.tab = TAB_CLAUDE; }
                         if st.mode == Mode::Timer {
                             st.tab = TAB_TIMER;
                         }
@@ -12167,7 +12988,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     }
                 }
                 TM_TICK => {
+                    if st.t_run && crate::isla_bridge::enabled() && st.t_total > 0.0 {
+                        let left = timer_left();
+                        crate::isla_bridge::push_timer(&tr("Timer"),&clock(left/1000.0),(left/st.t_total) as f32,st.t_paused);
+                    }
                     if st.t_run && !st.t_paused && timer_left() <= 0.0 {
+                        crate::isla_bridge::dismiss_timer();
                         st.t_run = false;
                         let _ = KillTimer(h, TM_TICK);
                         shell::sound(&px_som_timer()); // o som escolhido no Timer do painel
@@ -12322,16 +13148,34 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 let _ = comum::windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut q);
                 if let Some(hit) = hit_at(pt(q.x as f32 / sc(), q.y as f32 / sc())) {
                     let step = ((wp.0 >> 16) as u16 as i16) as i32 / 120;
+                    if matches!(hit.id, HitId::Seek | HitId::AppVol) {
+                        static WHEEL: Global<(HitId, f64, i32)> = Global::new((HitId::None, 0.0, 0));
+                        let wheel = WHEEL.get();
+                        let now = anim::now();
+                        if wheel.0 != hit.id || now - wheel.1 > 400.0 { *wheel = (hit.id, now, 0); }
+                        wheel.1 = now;
+                        let ticks = wheel_ticks(&mut wheel.2, (wp.0 >> 16) as i16);
+                        if ticks != 0 {
+                            let fine = wp.0 & 4 != 0; // MK_SHIFT
+                            if hit.id == HitId::Seek {
+                                boring_seek_to(boring_media_pos() + ticks as f64 * if fine { 1.0 } else { 5.0 });
+                            } else if av().tem && !av().geral && av().aumid == st.m.aumid {
+                                app_vol_poe(av().v + ticks as f32 * if fine { 0.01 } else { 0.05 });
+                            }
+                            if !st.running { paint(); }
+                        }
+                        return LRESULT(0);
+                    }
                     if hit.id == HitId::BoringCalendarDay {
                         let day = BORING_DAY.load(Ordering::Relaxed);
+                        BORING_AGENDA_UPCOMING.store(false, Ordering::Relaxed);
                         BORING_DAY.store((day - step).clamp(-7, 14), Ordering::Relaxed);
                         BORING_AGENDA_SCROLL.store(0, Ordering::Relaxed);
                         paint();
                         return LRESULT(0);
                     }
                     if matches!(hit.id, HitId::BoringCalendarList | HitId::BoringReminderComplete | HitId::BoringCalendarOpen | HitId::BoringMeetingJoin) {
-                        let day = BORING_DAY.load(Ordering::Relaxed);
-                        let limit = boring_agenda(day).len().saturating_sub(3) as i32;
+                        let limit = BORING_DRAWN_AGENDA.get().as_ref().map_or(0, |agenda| agenda.items.len().saturating_sub(3)) as i32;
                         let cur = BORING_AGENDA_SCROLL.load(Ordering::Relaxed);
                         BORING_AGENDA_SCROLL.store((cur - step).clamp(0, limit), Ordering::Relaxed);
                         paint();
@@ -12348,6 +13192,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     let mut q = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
                     let _ = comum::windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut q);
                     let p = pt(q.x as f32 / sc(), q.y as f32 / sc());
+                    if st.t3_view == 1 && hit_at(p).is_some_and(|hit| matches!(hit.id, HitId::T3ActivityRow | HitId::T3ActivityPage)) {
+                        scroll_t3_activity(delta);
+                        return LRESULT(0);
+                    }
                     if hit_at(p).is_some_and(|hit| matches!(hit.id, HitId::T3TaskList | HitId::T3TaskRow | HitId::T3TaskPage)) {
                         scroll_t3_tasks(delta);
                         return LRESULT(0);
@@ -12435,7 +13283,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 if let Some(hit) = st.hits.iter().find(|h| h.id == HitId::Seek).copied() {
                     let frac = ((p.x - hit.r.left) / (hit.r.right - hit.r.left).max(1.0)).clamp(0.0, 1.0) as f64;
                     BORING_SEEK_PREVIEW.store((frac * 10000.0).round() as i32, Ordering::Relaxed);
-                    paint();
+                    start_frames();
                 }
                 return LRESULT(0);
             }
@@ -12504,6 +13352,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             let ht = if matches!(st.mode, Mode::Open | Mode::Ia | Mode::T3Prompt | Mode::CaptureTools) || (notch() && matches!(st.mode, Mode::Hud | Mode::Media)) { hit_at(lp(l)) } else { None };
             st.press_hit = ht.map(|x| x.id).unwrap_or(HitId::None);
             st.press_arg = ht.map(|x| x.arg).unwrap_or(-1);
+            st.pressed_queue_video_id = ht.filter(|hit| hit.id == HitId::BoringQueueTrack)
+                .and_then(|hit| BORING_DRAWN_MUSIC_QUEUE.get().as_deref()?.get(hit.arg as usize))
+                .map(|track| track.id.clone());
             st.press_pt = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
             if notch() && st.mode == Mode::Open && st.tab == TAB_HOME && st.press_hit == HitId::Seek {
                 if let Some(hit) = ht {
@@ -12569,6 +13420,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         }
                     }
                 }
+                st.pressed_queue_video_id = None;
                 return LRESULT(0);
             }
             if matches!(st.mode, Mode::Ia | Mode::T3Prompt | Mode::CaptureTools) {
@@ -12588,6 +13440,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     c();
                 }
             } else if st.mode != Mode::Open {
+                if st.mode == Mode::Claude { st.tab = TAB_CLAUDE; }
                 if hit_at(p).is_some_and(|x| x.id == HitId::T3Wing) {
                     st.tab = TAB_T3;
                 }
@@ -12665,9 +13518,9 @@ fn make_fonts() {
     let letra_tf = fmt(11.5, SB, C, false);
     unsafe {
         let _ = comum::cjk::quebrar(&letra_tf, DWRITE_WORD_WRAPPING_WRAP);
-        let sign = ui::dw().CreateEllipsisTrimmingSign(&letra_tf).ok();
-        let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_WORD, delimiter: 0, delimiterCount: 0 };
-        let _ = letra_tf.SetTrimming(&t, sign.as_ref());
+        // Lyric lines wrap into the available height instead of replacing their ending with an ellipsis.
+        let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_NONE, delimiter: 0, delimiterCount: 0 };
+        let _ = letra_tf.SetTrimming(&t, None);
     }
     s().fonts = Some(Fonts {
         title: fmt(12.5, SB, L, false),
@@ -12931,6 +13784,9 @@ pub fn reload() {
     }
     let was = st.on;
     st.on = shell::setting("ilha", "0") == "1";
+    st.claude_on = shell::setting("ilha_claude","0") == "1";
+    claude_liga();
+    if !shell::foto() { crate::isla_bridge::probe(); }
     vidro().on = shell::setting("ilha_vidro", "0") == "1"; // issue #468
     if vidro().on {
         if let Ok(hi) = unsafe { comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None) } {
@@ -13185,8 +14041,8 @@ fn apply_full(cheia: Option<HWND>) {
 }
 fn hide_now() {
     let st = s();
+    set_media_timer(0);
     unsafe {
-        let _ = KillTimer(st.wnd, TM_EQ);
         let _ = KillTimer(st.wnd, TM_HOVER);
         let _ = KillTimer(st.wnd, TM_LEAVE);
         let _ = KillTimer(st.wnd, TM_SOME);
@@ -13310,7 +14166,7 @@ pub fn privacidade_mudou() {
 }
 /// tomada/bateria, tela apagada/acesa (leve.rs): os timers do visualizador e da IA no ritmo novo
 pub fn energia_mudou() {
-    post(WM_TIMER, TM_EQ, 0);
+    post(WM_IL_POWER, 0, 0);
 }
 /// a Captura de Tela salvou ou copiou
 pub fn captura(copiada: bool) {
@@ -13323,6 +14179,12 @@ pub fn captura(copiada: bool) {
     show_hud(Hud::Shot, 1600);
 }
 /// aviso curto na Ilha, no mesmo formato do "Copiado"
+pub fn peripheral_alert(name: &str, icon: &str, level: i32, details: &str) {
+    let st = s();
+    if st.wnd.0.is_null() || !st.on || st.full { return; }
+    st.peripheral = (name.into(), icon.into(), level, details.into());
+    show_hud(Hud::Peripheral, 5000);
+}
 pub fn aviso(texto: &str) {
     let st = s();
     if st.wnd.0.is_null() || !st.on || st.full || st.peek_on || st.mode == Mode::Open {
@@ -13384,7 +14246,7 @@ pub fn letra_texto() -> String {
         return String::new();
     }
     let len = if st.m.len > 1.0 { st.m.len } else { crate::letra::duracao() };
-    let pos = (st.m.pos + if st.m.playing { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len.max(0.0));
+    let pos = boring_media_pos().min(len.max(0.0));
     crate::letra::texto(pos)
 }
 /// microfone/câmera em uso (1 microfone, 2 câmera) para a barra de menus; a 1ª chamada começa a vigiar o registro
@@ -13434,6 +14296,13 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
     let musica = || Media { has: true, playing: true, can_seek: true, can_shuffle: true, can_repeat: true, title: tr("Música de exemplo"), artist: tr("Artista"), tint: col(1.0, 0.55, 0.45, 1.0), pos: 74.0, len: 213.0, at: anim::now(), ..Default::default() };
     match modo {
         "musica" => st.m = musica(),
+        "hub-agenda" => {
+            st.open_on = true;
+            st.tab = TAB_HOME;
+            st.hub_style = true;
+            BORING_AGENDA_UPCOMING.store(true, Ordering::Relaxed);
+            BORING_DAY.store(0, Ordering::Relaxed);
+        }
         "boring-music" | "boring-music-lyrics" => {
             st.m = musica();
             st.open_on = true;
@@ -13461,9 +14330,23 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
                 st.tab = TAB_FLOW;
             }
         }
-        "boring-t3" => {
+        "hub-capture" | "hub-timer" | "hub-timer-running" => {
+            st.open_on = true;
+            st.hub_style = true;
+            st.tab = if modo == "hub-capture" { TAB_CAPTURE } else { TAB_TIMER };
+            if modo == "hub-timer-running" {
+                st.t_run = true;
+                st.t_total = 600000.0;
+                st.t_end = anim::now() + 420000.0;
+                st.t_paused = false;
+            }
+        }
+        "boring-t3" | "hub-t3" => {
             st.open_on = true;
             st.tab = TAB_T3;
+            if modo == "hub-t3" {
+                st.hub_style = true;
+            }
             st.t3.server_alive = true;
             st.t3.active_runs = 1;
             st.t3.threads = vec![t3code::ActiveThread {
@@ -13475,6 +14358,35 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
                 plan_steps: vec![t3code::PlanStep { status: "completed".into(), text: "Inspect layout".into() }, t3code::PlanStep { status: "in_progress".into(), text: "Validate layout".into() }],
                 subagent_count: 0, pending_requests: 0, pending_kind: String::new(), is_delegated: false, is_recent: false,
             }];
+            if modo == "hub-t3" {
+                st.t3.threads.push(t3code::ActiveThread {
+                    thread_id: "example-tests".into(), title: "Improve the expanded T3 Code thread activity and task plan view".into(), project_name: "WacOS Shell".into(),
+                    provider: "openai".into(), model: "GPT-5".into(), run_status: "running".into(), started_hhmm: "12:04".into(),
+                    elapsed: "6m".into(), branch: "example-ui".into(), activity: "Implementing views".into(),
+                    last_action: "Update notch view".into(), activity_feed: vec![
+                        t3code::ActivityEntry { kind: "fileChange".into(), verb: "Updated".into(), detail: "ilha.rs · T3 views".into(), running: true },
+                        t3code::ActivityEntry { kind: "command".into(), verb: "Checked".into(), detail: "cargo check -p wacos-shell".into(), running: false },
+                    ],
+                    plan_done: 2, plan_total: 4, current_step: "Verify the responsive thread detail and copy action".into(),
+                    plan_steps: vec![
+                        t3code::PlanStep { status: "completed".into(), text: "Add navigable thread views".into() },
+                        t3code::PlanStep { status: "completed".into(), text: "Keep the selected thread stable".into() },
+                        t3code::PlanStep { status: "in_progress".into(), text: "Verify responsive detail and copy actions".into() },
+                        t3code::PlanStep { status: "pending".into(), text: "Review the final notch capture".into() },
+                    ],
+                    subagent_count: 0, pending_requests: 0, pending_kind: String::new(), is_delegated: false, is_recent: false,
+                });
+                st.t3.threads.push(t3code::ActiveThread {
+                    thread_id: "example-build".into(), title: "Check the Rust shell after the calendar integration changes".into(), project_name: "WacOS".into(),
+                    provider: "anthropic".into(), model: "Claude".into(), run_status: "waiting".into(), started_hhmm: "12:10".into(),
+                    elapsed: "1m".into(), branch: String::new(), activity: "Waiting".into(), last_action: String::new(), activity_feed: Vec::new(),
+                    plan_done: 0, plan_total: 0, current_step: String::new(), plan_steps: Vec::new(), subagent_count: 0,
+                    pending_requests: 0, pending_kind: String::new(), is_delegated: false, is_recent: false,
+                });
+                st.t3.active_runs = 2;
+                st.t3_sel = 1;
+                st.t3_selected_id = "example-tests".into();
+            }
         }
         "boring-clip" => {
             st.open_on = true;
@@ -13510,6 +14422,11 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
                 st.st.net.push_back(120e3 * (1.0 + (x * 1.7).sin()));
             }
             (st.st.cpu_now, st.st.mem_now, st.st.down, st.st.up) = (0.31, 0.56, 180e3, 24e3);
+        }
+        "peripheral" => {
+            st.peripheral = ("AirPods Pro".into(), "tabler.device-airpods".into(), 15, "L 15%   R 19%   Case 55%".into());
+            st.hud = Hud::Peripheral;
+            st.hud_on = true;
         }
         "volume" => {
             st.vol = 0.6;
@@ -13559,3 +14476,38 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
 
 // ---- o painel: chat, memória, timer, copiados, Meu PC, Início, edição do campo e molas
 include!("ilha_painel.rs");
+
+pub fn ponto_no_topo(p: POINT) -> bool {
+    let st = s();
+    if !st.on || !st.shown || st.wnd.0.is_null() || st.foto.is_some() || st.mode == Mode::Hidden {
+        return false;
+    }
+    if matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia) {
+        return true;
+    }
+    unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(st.wnd, &mut wr).is_err() {
+            return false;
+        }
+        let k = sc();
+        let b = box_of(st.mode);
+        let left = wr.left + (b.left * k).floor() as i32;
+        let right = wr.left + (b.right * k).ceil() as i32;
+        let bottom = wr.top + (b.bottom * k).ceil() as i32;
+        let margin = (8.0 * k).round() as i32;
+        point_in_top_span(p.x, p.y, left, right, wr.top, bottom, margin)
+    }
+}
+
+pub fn letra_ativa() -> bool {
+    let st = s();
+    st.letra_on && st.m.has && crate::letra::tem()
+}
+
+fn point_in_top_span(px: i32, py: i32, left: i32, right: i32, top: i32, bottom: i32, margin: i32) -> bool {
+    px >= left - margin && px <= right + margin && py >= top - 2 && py <= bottom
+}
+
+include!("ilha_claude_ui.rs");
+include!("ilha_ia_uso_ui.rs");

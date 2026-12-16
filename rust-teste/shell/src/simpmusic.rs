@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -466,4 +466,225 @@ pub fn play_item(item: &SimpItem) {
         SimpKind::Song => format!("simpmusic://watch?v={}", item.id),
     };
     shell::abrir(Some("open"), &url, "", "", SW_SHOWNORMAL);
+}
+
+#[derive(Clone, Default)]
+struct NativeTrack {
+    title: String,
+    artist: String,
+    checked: u64,
+    duration: f64,
+    lines: Vec<(f64, String)>,
+    queue: Arc<[SimpItem]>,
+}
+static NATIVE_TRACK: OnceLock<Mutex<NativeTrack>> = OnceLock::new();
+fn native_track() -> &'static Mutex<NativeTrack> { NATIVE_TRACK.get_or_init(|| Mutex::new(NativeTrack::default())) }
+
+fn parse_native_lines(raw: &str) -> Vec<(f64, String)> {
+    if raw.len() > 2 * 1024 * 1024 { return Vec::new(); }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else { return Vec::new() };
+    let Some(lines) = value.as_array() else { return Vec::new() };
+    let mut out: Vec<_> = lines.iter().take(5000).filter_map(|line| {
+        let time = line["startTimeMs"].as_str().and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| line["startTimeMs"].as_f64())? / 1000.0;
+        let words = line["words"].as_str()?.trim();
+        (time.is_finite() && time >= 0.0 && !words.is_empty()).then(|| (time, words.to_owned()))
+    }).collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if out.len() > 1 && out.first().map(|line| line.0) == out.last().map(|line| line.0) { return Vec::new(); }
+    out
+}
+
+fn valid_video_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+fn parse_saved_queue(raw: &str, current_id: &str) -> Option<Arc<[SimpItem]>> {
+    if raw.len() > 2 * 1024 * 1024 || !valid_video_id(current_id) {
+        return None;
+    }
+    let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let tracks = value.as_array()?;
+    let index = tracks.iter().position(|track| track["videoId"].as_str() == Some(current_id))?;
+    Some(tracks.iter().skip(index + 1).take(6).filter_map(|track| {
+        let id = track["videoId"].as_str().filter(|id| valid_video_id(id))?;
+        let title = track["title"].as_str().map(str::trim).filter(|title| !title.is_empty())?;
+        Some(SimpItem {
+            kind: SimpKind::Song,
+            id: id.into(),
+            title: title.into(),
+            subtitle: String::new(),
+            thumb_url: String::new(),
+        })
+    }).collect())
+}
+
+/// Called only by the media worker. Read the player's own lyrics and duration without changing its database.
+pub fn refresh_native_track(title: &str, artist: &str, enabled: bool) -> f64 {
+    let now = unsafe { comum::windows::Win32::System::SystemInformation::GetTickCount64() };
+    {
+        let mut cached = native_track().lock().unwrap();
+        if !enabled { *cached = NativeTrack::default(); return 0.0; }
+        if cached.title == title && cached.artist == artist && now.saturating_sub(cached.checked) < 5000 { return cached.duration; }
+    }
+    let mut next = NativeTrack { title: title.into(), artist: artist.into(), checked: now, ..Default::default() };
+    if let Some(db) = sqlite_api().and_then(|api| db_path().and_then(|path| Db::open_ro(api, &path))) {
+        let title_sql = title.replace('\'', "''");
+        if let Some(query) = db.prepare(&format!("SELECT COALESCE(s.artistName,''), COALESCE(s.durationSeconds,0), COALESCE(l.lines,''), s.videoId FROM song s LEFT JOIN lyrics l ON l.videoId=s.videoId AND l.error=0 WHERE s.title='{title_sql}' LIMIT 8")) {
+            while query.step_row() {
+                let artists = clean_artist(&query.col_str(0));
+                if !artist.is_empty() && !artists.eq_ignore_ascii_case(artist) { continue; }
+                next.duration = query.col_str(1).parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+                next.lines = parse_native_lines(&query.col_str(2));
+                let video_id = query.col_str(3);
+                if let Some(queues) = db.prepare("SELECT listTrack FROM queue ORDER BY queueId DESC LIMIT 4") {
+                    while queues.step_row() {
+                        if let Some(queue) = parse_saved_queue(&queues.col_str(0), &video_id) {
+                            next.queue = queue;
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    let duration = next.duration;
+    *native_track().lock().unwrap() = next;
+    duration
+}
+
+pub fn saved_queue_after_current(title: &str, artist: &str) -> Option<Arc<[SimpItem]>> {
+    let cached = native_track().lock().unwrap();
+    (cached.title == title && cached.artist == artist).then(|| Arc::clone(&cached.queue))
+}
+
+/// Rendering reads a small cached window. It never opens the database on the UI thread.
+pub fn lyric_window(title: &str, artist: &str, position: f64) -> Vec<(f64, String, i32)> {
+    let cached = native_track().lock().unwrap();
+    if cached.title != title || cached.artist != artist { return Vec::new(); }
+    let active = (cached.lines.partition_point(|line| line.0 <= position) as i32 - 1).max(0);
+    cached.lines.iter().enumerate().skip(active.saturating_sub(2) as usize).take(7)
+        .map(|(index, (time, words))| (*time, words.clone(), index as i32 - active)).collect()
+}
+
+#[cfg(test)]
+mod native_lyrics_tests {
+    use super::*;
+    #[test]
+    fn native_lyrics_use_millisecond_timestamps_and_reject_invalid_lines() {
+        let lines = parse_native_lines(r#"[{"startTimeMs":"2500","words":"second"},{"startTimeMs":1000,"words":"first"},{"startTimeMs":"NaN","words":"invalid"},{"startTimeMs":"3000","words":" "}]"#);
+        assert_eq!(lines, vec![(1.0, "first".into()), (2.5, "second".into())]);
+    }
+
+    #[test]
+    fn saved_queue_keeps_valid_video_ids_after_the_current_track() {
+        let queue = parse_saved_queue(r#"[
+            {"videoId":"Before_0000","title":"Earlier"},
+            {"videoId":"Current_000","title":"Current"},
+            {"videoId":"bad&list=AB","title":"Invalid"},
+            {"videoId":"Next-000001","title":"Next"},
+            {"videoId":"Next-000002","title":"Next"}
+        ]"#, "Current_000").unwrap();
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].title, queue[1].title);
+        assert_eq!(queue[0].id, "Next-000001");
+        assert_eq!(queue[1].id, "Next-000002");
+        assert_eq!(queue[0].kind, SimpKind::Song);
+    }
+}
+
+// The optional SimpMusic companion owns the mapping. Only fixed-size time values
+// cross this boundary, never executable names, file paths or media content.
+pub struct Clock {
+    view: comum::windows::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+}
+
+impl Drop for Clock {
+    fn drop(&mut self) {
+        unsafe { let _ = comum::windows::Win32::System::Memory::UnmapViewOfFile(self.view); }
+    }
+}
+
+fn unpack_clock(stamp: u64, sample: u64, now: u32) -> Option<(f64, f64)> {
+    let duration = sample >> 32;
+    let pos = sample as u32 as u64;
+    if stamp >> 32 == 0 || now.wrapping_sub(stamp as u32) > 750 ||
+        !(1..=86_400_000).contains(&duration) || pos > duration { return None; }
+    Some((pos as f64 / 1000.0, duration as f64 / 1000.0))
+}
+
+impl Clock {
+    fn open() -> Option<Self> {
+        use comum::windows::Win32::System::Memory::*;
+        unsafe {
+            let handle = OpenFileMappingW(FILE_MAP_WRITE.0, false, w!("Local\\WacOSSimpMusicClock1")).ok()?;
+            let view = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, 32);
+            let _ = comum::windows::Win32::Foundation::CloseHandle(handle);
+            (!view.Value.is_null()).then(|| Self { view })
+        }
+    }
+
+    fn word(&self, index: usize) -> &std::sync::atomic::AtomicU64 {
+        unsafe { &*self.view.Value.cast::<std::sync::atomic::AtomicU64>().add(index) }
+    }
+
+    fn sample(&self) -> Option<(u64, f64, f64)> {
+        let stamp = self.word(1).load(Ordering::Acquire);
+        let sample = self.word(0).load(Ordering::Acquire);
+        if stamp != self.word(1).load(Ordering::Acquire) { return None; }
+        let now = unsafe { comum::windows::Win32::System::SystemInformation::GetTickCount() };
+        unpack_clock(stamp, sample, now).map(|(p, d)| (stamp, p, d))
+    }
+}
+
+pub fn clock(app: &str, seek: Option<f64>) -> Option<(f64, f64)> {
+    if !app.eq_ignore_ascii_case("SimpMusic.exe") { return None; }
+    thread_local! {
+        static CACHE: std::cell::RefCell<(Option<Clock>, Option<std::time::Instant>)> = const { std::cell::RefCell::new((None, None)) };
+    }
+    CACHE.with(|cache| {
+        let mut entry = cache.borrow_mut();
+        if entry.0.is_none() {
+            if entry.1.is_some_and(|t| t.elapsed().as_secs() < 2) { return None; }
+            *entry = (Clock::open(), Some(std::time::Instant::now()));
+        }
+        let clock = entry.0.as_ref()?;
+        let Some((stamp, pos, len)) = clock.sample() else { entry.0 = None; return None; };
+        if let Some(target) = seek {
+            if !target.is_finite() || target < 0.0 { return None; }
+            let ms = (target.min(len) * 1000.0).round() as u64;
+            clock.word(2).store((stamp & 0xffff_ffff_0000_0000) | ms, Ordering::Release);
+        }
+        Some((pos, len))
+    })
+}
+
+#[test]
+fn companion_clock_handles_zero_wrap_stale_and_invalid_samples() {
+    let stamp = (42u64 << 32) | (u32::MAX - 5) as u64;
+    let sample = 180000u64 << 32;
+    assert_eq!(unpack_clock(stamp, sample, 10), Some((0.0, 180.0)));
+    assert_eq!(unpack_clock(stamp, sample | 61250, 10), Some((61.25, 180.0)));
+    assert_eq!(unpack_clock(stamp, sample, 900), None);
+    assert_eq!(unpack_clock(stamp, sample | 180001, 10), None);
+}
+
+
+#[test]
+#[ignore = "Requires the local SimpMusic clock and a paused track"]
+fn live_simp_clock_seek_roundtrip() {
+    let app = "SimpMusic.exe";
+    let (original, len) = clock(app, None).unwrap();
+    assert!(clock("other.exe", Some(5.0)).is_none());
+    let target = if original < len / 2.0 { len * 0.65 } else { len * 0.25 };
+    clock(app, Some(target)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(850));
+    let observed = clock(app, None);
+    clock(app, Some(original)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(850));
+    let restored = clock(app, None).unwrap().0;
+    println!("original={original} target={target} observed={observed:?} restored={restored}");
+    assert!((observed.unwrap().0 - target).abs() < 0.1);
+    assert!((restored - original).abs() < 0.1);
 }

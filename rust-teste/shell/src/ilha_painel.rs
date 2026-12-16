@@ -1062,7 +1062,7 @@ unsafe fn botao_redondo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: P
     add_hit(id, around(c.x, c.y, r * 2.0, r * 2.0), 0);
 }
 unsafe fn px_timer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
-    let minimum = if s().t_run { 204.0 } else { 300.0 };
+    let minimum = if s().t_run { 244.0 } else { 340.0 };
     let height = (ca.bottom - ca.top).max(0.0);
     if height < minimum {
         if height <= 0.0 {
@@ -1082,13 +1082,14 @@ unsafe fn px_timer_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: 
     let st = s();
     let f = fonts();
     let p = px();
-    let wacos = painel_wacos_aberto();
+    text(dc, br, &notch_text("Timer", "Timer", "Temporizador"), &f.val, rf(ca.left + 4.0, ca.top, ca.right, ca.top + 27.0), WHITE);
+    let ca = rf(ca.left, ca.top + 38.0, ca.right, ca.bottom);
+    let wacos = painel_wacos_aberto() || notch();
     px_giro_le();
-    let verde = if wacos { acento_wacos() } else { hexcor(0x30d158, 1.0) };
     let laranja = if wacos { acento_wacos() } else { hexcor(0xff9f0a, 1.0) };
     // o som do fim, embaixo
     let som = px_som_timer();
-    let sr = rf(ca.left, ca.bottom - 30.0, ca.left + 230.0, ca.bottom - 2.0);
+    let sr = rf(ca.left, ca.bottom - 30.0, ca.right, ca.bottom - 2.0);
     let q = hq(HitId::TSom, 0);
     chip(dc, br, sr, 14.0, q);
     sym(dc, br, "bell.badge.fill", around(sr.left + 17.0, (sr.top + sr.bottom) / 2.0, 13.0, 13.0), laranja);
@@ -1157,11 +1158,10 @@ unsafe fn px_timer_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: 
         let total = px_sel_secs();
         let by = cy + rh * 2.5 + 30.0;
         let bc = pt(x0 + 1.5 * cw + gap, by);
-        botao_redondo(dc, br, bc, 30.0, if total > 0 { alfa(verde, 0.28) } else { col(1.0, 1.0, 1.0, 0.08) }, &tr("Iniciar"), if total > 0 { clarear(verde, 0.3) } else { GRAY2 }, HitId::TIniciar);
-        // o total logo abaixo do botão, centrado (antes ficava solto ao lado)
-        if total > 0 {
-            text(dc, br, &dur_txt(total), &f.small_c, rf(bc.x - 80.0, by + 34.0, bc.x + 80.0, by + 48.0), GRAY);
-        }
+        let start = rf(bc.x - 68.0, by - 18.0, bc.x + 68.0, by + 18.0);
+        chip(dc, br, start, 10.0, if total > 0 { hq(HitId::TIniciar, 0) } else { 0.0 });
+        text(dc, br, &tr("Iniciar"), &f.sub_c, start, if total > 0 { WHITE } else { GRAY2 });
+        if total > 0 { add_hit(HitId::TIniciar, start, 0); }
         // os recentes à direita
         {
             text(dc, br, &tr("Recentes"), &f.small, rf(rx, ca.top, ca.right, ca.top + 14.0), GRAY);
@@ -1226,20 +1226,24 @@ unsafe fn px_timer_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: 
         sym(dc, br, "bell.badge.fill", around(c.x - largura_texto(&sub, &f.sub) / 2.0 - 9.0, c.y + 30.0, 11.0, 11.0), GRAY);
     }
     text(dc, br, &sub, &f.sub_c, rf(c.x - raio + 14.0, c.y + 22.0, c.x + raio + 14.0, c.y + 38.0), if pausado { laranja } else { GRAY });
-    // os botões à direita: cancelar (cinza), pausar/retomar (laranja/verde) e +1 min
-    let bx = c.x + raio + 70.0;
-    let by = c.y - 10.0;
-    botao_redondo(dc, br, pt(bx, by), 32.0, col(1.0, 1.0, 1.0, 0.13), &tr("Cancelar"), WHITE, HitId::TStop);
-    let (fp, tp) = if pausado { (alfa(verde, 0.28), clarear(verde, 0.3)) } else { (alfa(laranja, 0.25), clarear(laranja, 0.25)) };
-    botao_redondo(dc, br, pt(bx + 82.0, by), 32.0, fp, &tr(if pausado { "Retomar" } else { "Pausar" }), tp, HitId::TPause);
-    let r1 = rf(bx - 30.0, by + 48.0, bx + 30.0, by + 74.0);
-    chip(dc, br, r1, 13.0, hq(HitId::TPlus, 0));
-    text(dc, br, "+1 min", &f.chip, r1, WHITE);
-    add_hit(HitId::TPlus, r1, 0);
-    let r2 = rf(bx + 52.0, by + 48.0, bx + 112.0, by + 74.0);
-    chip(dc, br, r2, 13.0, hq(HitId::TMinus, 0));
-    text(dc, br, "−1 min", &f.chip, r2, if left > 61000.0 { WHITE } else { GRAY });
-    add_hit(HitId::TMinus, r2, 0);
+    // Keep controls in a bounded two-column grid beside the countdown.
+    let bx = c.x + raio + 24.0;
+    let gap = 8.0;
+    let button_w = ((ca.right - bx - gap) / 2.0).max(1.0);
+    let top = c.y - 28.0;
+    for (i, id, label, enabled) in [
+        (0, HitId::TPause, tr(if pausado { "Retomar" } else { "Pausar" }), true),
+        (1, HitId::TStop, tr("Cancelar"), true),
+        (2, HitId::TPlus, "+1 min".into(), true),
+        (3, HitId::TMinus, "−1 min".into(), left > 61000.0),
+    ] {
+        let x = bx + (i % 2) as f32 * (button_w + gap);
+        let y = top + (i / 2) as f32 * 46.0;
+        let rect = rf(x, y, x + button_w, y + 38.0);
+        chip(dc, br, rect, 10.0, if enabled { hq(id, 0) } else { 0.0 });
+        text(dc, br, &label, &f.sub_c, rect, if enabled { WHITE } else { GRAY2 });
+        if enabled { add_hit(id, rect, 0); }
+    }
 }
 /// a roda: clique numa linha acima/abaixo anda até ela
 fn px_roda_clique(h: Hit, p: Ponto) {
@@ -2918,28 +2922,15 @@ unsafe fn ficha(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, si
     add_hit(id, r, arg);
 }
 unsafe fn px_ajustes(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: RectF) {
-    // (02/12/2026) a página rola: o bloco "Entender a fala" entrou embaixo
-    let vista = ca.bottom - ca.top;
-    let rol = AJ_ROL.get();
-    rol.0 = rol.0.clamp(0.0, rol.1);
-    let off = mola_px(K_VOL + 77, rol.0);
-    dc.PushAxisAlignedClip(&rf(ca.left - 4.0, ca.top, ca.right + 4.0, ca.bottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    let old_hit_clip = *HIT_CLIP.get();
-    let clip = xf_rect(ca);
-    *HIT_CLIP.get() = Some(old_hit_clip.map(|old| clip_hit_rect(old, clip)).unwrap_or(clip));
-    let topo = ca.top - off;
-    px_ajustes_corpo(dc, br, rf(ca.left, topo, ca.right, ca.bottom - off), topo);
-    *HIT_CLIP.get() = old_hit_clip;
-    dc.PopAxisAlignedClip();
-    let total = AJ_ROL.get().2;
-    let max = (total - vista).max(0.0);
-    AJ_ROL.get().1 = max;
-    if max > 0.5 {
-        let th = (vista * vista / (vista + max)).max(18.0);
-        let ty = ca.top + (vista - th) * (off / max).clamp(0.0, 1.0);
-        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.22)));
-        dc.FillRoundedRectangle(&comum::rr(rf(ca.right + 1.0, ty, ca.right + 4.0, ty + th), 1.5, 1.5), br);
-    }
+    let f = fonts();
+    let title = notch_text("Ajustes da Ilha", "Notch settings", "Ajustes del notch");
+    let detail = notch_text("Todas as preferências estão nos Ajustes do Sistema.", "All preferences are in System Settings.", "Todas las preferencias están en Ajustes del Sistema.");
+    text(dc, br, &title, &f.val, rf(ca.left + 12.0, ca.top + 16.0, ca.right - 12.0, ca.top + 44.0), WHITE);
+    text(dc, br, &detail, &f.sub, rf(ca.left + 12.0, ca.top + 48.0, ca.right - 12.0, ca.top + 76.0), GRAY);
+    let button = rf(ca.left + 12.0, ca.top + 92.0, ca.left + 220.0, ca.top + 130.0);
+    chip(dc, br, button, 10.0, hq(HitId::AjMais, 0));
+    text(dc, br, &notch_text("Abrir Ajustes", "Open Settings", "Abrir Ajustes"), &f.sub_c, button, WHITE);
+    add_hit(HitId::AjMais, button, 0);
 }
 /// (alvo da rolagem, máximo, altura do conteúdo)
 static AJ_ROL: Global<(f32, f32, f32)> = Global::new((0.0, 0.0, 0.0));

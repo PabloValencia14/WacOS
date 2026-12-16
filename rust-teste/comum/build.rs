@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-const LINGUAS: [&str; 13] = ["en", "es", "fr", "de", "it", "ja", "zh", "ko", "ru", "pl", "tr", "vi", "ar"];
+const LINGUAS: [&str; 15] = ["pt", "en", "es", "fr", "de", "it", "ja", "zh", "ko", "ru", "pl", "tr", "vi", "ar", "zh_tw"];
 
 /// Lê um literal L"..." do C a partir de `i` (aponta para o L). Devolve (texto, posição depois das aspas).
 fn literal(b: &[char], mut i: usize) -> (String, usize) {
@@ -102,11 +102,10 @@ fn main() {
     for l in LINGUAS {
         let p = raiz.join(format!("idioma_{l}.inc"));
         println!("cargo:rerun-if-changed={}", p.display());
-        // A árvore legada não inclui o árabe. Nesse caso, o dicionário Rust
-        // é obrigatório e as chaves ausentes usam o fallback normal em execução.
-        let (mut v, base_ar_ausente) = match std::fs::read_to_string(&p) {
+        // Portuguese and Arabic can be supplied solely by the Rust catalog.
+        let (mut v, missing_base) = match std::fs::read_to_string(&p) {
             Ok(t) => (pares(t.trim_start_matches('\u{feff}')), false),
-            Err(e) if l == "ar" && e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
+            Err(e) if matches!(l, "ar" | "pt" | "zh_tw") && e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
             Err(e) => panic!("{}: {e}", p.display()),
         };
         // complemento: traduções que entraram no main do C++ depois do ponto do porte (rust-teste/comum/idioma)
@@ -117,11 +116,11 @@ fn main() {
         let complemento = pasta.join(format!("idioma_{l}.inc"));
         for extra in [&complemento, &pasta.join(format!("ajustes-windows_{l}.inc")), &pasta.join(format!("instalador_{l}.inc"))] {
             println!("cargo:rerun-if-changed={}", extra.display());
-            let obrigatorio = base_ar_ausente && extra == &complemento;
+            let obrigatorio = missing_base && extra == &complemento;
             match std::fs::read_to_string(extra) {
                 Ok(x) => {
                     let novos = pares(x.trim_start_matches('\u{feff}'));
-                    assert!(!obrigatorio || !novos.is_empty(), "{}: dicionário árabe vazio", extra.display());
+                    assert!(!obrigatorio || !novos.is_empty(), "{}: empty localization dictionary", extra.display());
                     v.retain(|(a, _)| !novos.iter().any(|(n, _)| n == a));
                     v.extend(novos);
                 }

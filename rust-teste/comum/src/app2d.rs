@@ -365,8 +365,12 @@ pub extern "system" fn unified_sub(h: HWND, m: u32, w: WPARAM, l: LPARAM, _: usi
 
 /// botão redondo de vidro da barra do macOS 27 (no Sequoia, só o fundo leve com o ponteiro em cima, como no macOS 15)
 pub fn glass_button(r: RectF, dark: bool, hot: bool) {
+    glass_button_radius(r, dark, hot, (r.bottom - r.top) / 2.0);
+}
+
+pub fn glass_button_radius(r: RectF, dark: bool, hot: bool, radius: f32) {
     unsafe {
-        let rad = (r.bottom - r.top) / 2.0;
+        let rad = radius;
         if !crate::tema::vidro() {
             if hot {
                 br().SetColor(&if dark { col(1.0, 1.0, 1.0, 0.10) } else { col(0.0, 0.0, 0.0, 0.06) });
@@ -374,20 +378,19 @@ pub fn glass_button(r: RectF, dark: bool, hot: bool) {
             }
             return;
         }
-        for k in (1..=3).rev() {
-            let k = k as f32;
-            br().SetColor(&col(0.0, 0.0, 0.0, if dark { 0.10 } else { 0.035 }));
-            rt().FillRoundedRectangle(&rr(rf(r.left - k * 0.5, r.top + k * 0.6, r.right + k * 0.5, r.bottom + k * 1.1), rad + k, rad + k), br());
-        }
-        let v = if hot { 0.95 } else { 0.985 };
-        let mut c = if dark { col(0.24, 0.24, 0.245, 1.0) } else { col(v, v, v, 1.0) };
-        if dark && hot {
-            c = col(0.29, 0.29, 0.295, 1.0);
-        }
+        // A single short shadow keeps the translucent body free from stacked dark fills.
+        br().SetColor(&col(0.0, 0.0, 0.0, if dark { 0.12 } else { 0.06 }));
+        rt().FillRoundedRectangle(&rr(rf(r.left, r.top + 1.0, r.right, r.bottom + 1.0), rad, rad), br());
+        let c = if dark {
+            col(0.32, 0.33, 0.35, if hot { 0.78 } else { 0.54 })
+        } else {
+            col(1.0, 1.0, 1.0, if hot { 0.86 } else { 0.68 })
+        };
         br().SetColor(&c);
         rt().FillRoundedRectangle(&rr(r, rad, rad), br());
         br().SetColor(&if dark { col(1.0, 1.0, 1.0, 0.13) } else { col(0.0, 0.0, 0.0, 0.09) });
         rt().DrawRoundedRectangle(&rr(rf(r.left + 0.25, r.top + 0.25, r.right - 0.25, r.bottom - 0.25), rad - 0.25, rad - 0.25), br(), 0.5, None);
+        crate::vidro::borda(rt(), r, rad, 0.85, dark, if hot { 0.92 } else { 0.72 }, true, 1.0, -1.0, -1.0);
     }
 }
 pub fn glass_field(r: RectF, dark: bool) {
@@ -401,10 +404,11 @@ pub fn glass_field(r: RectF, dark: bool) {
         let rad = (r.bottom - r.top) / 2.0;
         br().SetColor(&col(0.0, 0.0, 0.0, if dark { 0.12 } else { 0.03 }));
         rt().FillRoundedRectangle(&rr(rf(r.left, r.top + 1.0, r.right, r.bottom + 1.5), rad, rad), br());
-        br().SetColor(&if dark { col(1.0, 1.0, 1.0, 0.08) } else { col(0.975, 0.98, 0.985, 1.0) });
+        br().SetColor(&if dark { col(1.0, 1.0, 1.0, 0.08) } else { col(0.975, 0.98, 0.985, 0.70) });
         rt().FillRoundedRectangle(&rr(r, rad, rad), br());
         br().SetColor(&if dark { col(1.0, 1.0, 1.0, 0.12) } else { col(0.0, 0.0, 0.0, 0.08) });
         rt().DrawRoundedRectangle(&rr(rf(r.left + 0.25, r.top + 0.25, r.right - 0.25, r.bottom - 0.25), rad - 0.25, rad - 0.25), br(), 0.5, None);
+        crate::vidro::borda(rt(), r, rad, 0.85, dark, 0.54, true, 1.0, -1.0, -1.0);
     }
 }
 
@@ -1155,17 +1159,31 @@ fn trocou_tema() {
     }
 }
 
-/// Carrega um PNG como bitmap do Direct2D no rt atual
+/// Load an image file as a bitmap for the current Direct2D render target.
 pub fn load_bitmap(caminho: &std::path::Path) -> Option<ID2D1Bitmap> {
     unsafe {
         let w_ = wic()?;
         let p = wz(&caminho.to_string_lossy());
         let dec = w_.CreateDecoderFromFilename(pc(&p), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
-        let fr = dec.GetFrame(0).ok()?;
-        let cv = w_.CreateFormatConverter().ok()?;
-        cv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-        rt().CreateBitmapFromWicBitmap(&cv, None).ok()
+        decoded_bitmap(rt(), &w_, &dec)
     }
+}
+
+/// Decode an embedded image directly from memory.
+pub fn load_bitmap_bytes(target: &ID2D1RenderTarget, bytes: &[u8]) -> Option<ID2D1Bitmap> {
+    unsafe {
+        let w_ = wic()?;
+        let stream = SHCreateMemStream(Some(bytes))?;
+        let dec = w_.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        decoded_bitmap(target, &w_, &dec)
+    }
+}
+
+unsafe fn decoded_bitmap(target: &ID2D1RenderTarget, w_: &IWICImagingFactory, dec: &IWICBitmapDecoder) -> Option<ID2D1Bitmap> {
+    let fr = dec.GetFrame(0).ok()?;
+    let cv = w_.CreateFormatConverter().ok()?;
+    cv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+    target.CreateBitmapFromWicBitmap(&cv, None).ok()
 }
 
 /// O tratamento comum das mensagens (WM_PAINT chama `paint`)

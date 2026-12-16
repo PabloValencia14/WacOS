@@ -6,7 +6,8 @@ pub fn apply_region(i: &mut Info) {
     unsafe {
         // barra própria (Chromium/Electron): nunca recorta (a região não corta o conteúdo da GPU e desligava o quadro do
         // DWM). Os cantos são os do DWM (modo leve).
-        if i.custom {
+        // idem Chromium com a barra do Windows (Stremio Enhanced): sem o quadro do DWM, a borda invisível aparecia pintada
+        if i.custom || class_name(h) == "Chrome_WidgetWin_1" {
             if i.rgn.cx != 0 {
                 i.rgn = SIZE::default();
                 let _ = SetWindowRgn(h, None, true);
@@ -146,6 +147,7 @@ pub fn show_preview(i: &mut Info, mut t: RECT) {
             if i.preview.0.is_null() {
                 return;
             }
+            limpa_fundo_auxiliar(i.preview);
         }
         let (ww, hh) = (t.right - t.left, t.bottom - t.top);
         if ww <= 0 || hh <= 0 {
@@ -463,12 +465,17 @@ pub fn levar_menu_da_seta(i: &mut Info) -> bool {
         achou: HWND,
         faixa: RECT,
         sc: f32,
+        nativo: bool,
     }
     unsafe extern "system" fn cb(w_: HWND, l: LPARAM) -> BOOL {
         // pânico aqui não pode derrubar o programa onde a DLL está (vira o valor neutro)
         crate::guarda(FALSE, || {
             let f = &mut *(l.0 as *mut F);
             if w_ == f.owner || w_ == f.ov || !IsWindowVisible(w_).as_bool() {
+                return TRUE;
+            }
+            // o ˅ do próprio app (Brave): cada menu é ajustado uma vez só
+            if f.nativo && !GetPropW(w_, w!("MacMenuAjustado")).is_invalid() {
                 return TRUE;
             }
             let mut p = 0u32;
@@ -491,13 +498,22 @@ pub fn levar_menu_da_seta(i: &mut Info) -> bool {
             FALSE
         })
     }
-    let mut f = F { owner: i.owner, ov: i.overlay, achou: HWND::default(), faixa: r, sc };
+    let nativo = i.seta_w == 0;
+    let mut f = F { owner: i.owner, ov: i.overlay, achou: HWND::default(), faixa: r, sc, nativo };
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut f as *mut _ as isize));
         if f.achou.0.is_null() {
             return false;
         }
         let q = win_rect(f.achou);
+        if nativo {
+            // o ˅ ficou onde o app o põe (Brave): o menu nasce colado nele e ~3 px para a direita da borda do botão.
+            // Desce 6 pt (um respiro embaixo do botão) e alinha a borda direita
+            let _ = SetPropW(f.achou, w!("MacMenuAjustado"), HANDLE(1 as *mut _));
+            let (dx, dy) = ((3.0 * sc).round() as i32, (6.0 * sc).round() as i32);
+            let _ = SetWindowPos(f.achou, None, q.left - dx, q.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            return true;
+        }
         let x = r.right - (8.0 * sc).round() as i32 - (q.right - q.left);
         if (q.left - x).abs() > 2 {
             let _ = SetWindowPos(f.achou, None, x, q.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);

@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::{c_void, CString};
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -15,7 +15,7 @@ use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Networking::WinHttp::*;
 use comum::windows::Win32::Storage::FileSystem::*;
 use comum::windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
-use comum::windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
 use comum::windows::Win32::System::Threading::{
     CreateEventW, GetExitCodeProcess, OpenProcess, ResetEvent, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -27,10 +27,6 @@ use comum::{pc, wz};
 
 use crate::{apps, log, shell};
 
-const SQLITE_OK: i32 = 0;
-const SQLITE_ROW: i32 = 100;
-const SQLITE_DONE: i32 = 101;
-const SQLITE_OPEN_READONLY: i32 = 0x0000_0001;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivityEntry {
@@ -167,187 +163,7 @@ fn post_update() {
     }
 }
 
-// ================= winsqlite3.dll dinâmica
-
-type FnOpenV2 = unsafe extern "C" fn(*const u8, *mut *mut c_void, i32, *const u8) -> i32;
-type FnCloseV2 = unsafe extern "C" fn(*mut c_void) -> i32;
-type FnBusyTimeout = unsafe extern "C" fn(*mut c_void, i32) -> i32;
-type FnPrepareV2 = unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut *mut c_void, *mut *const u8) -> i32;
-type FnStep = unsafe extern "C" fn(*mut c_void) -> i32;
-type FnReset = unsafe extern "C" fn(*mut c_void) -> i32;
-type FnFinalize = unsafe extern "C" fn(*mut c_void) -> i32;
-type FnBindInt64 = unsafe extern "C" fn(*mut c_void, i32, i64) -> i32;
-type FnBindText = unsafe extern "C" fn(*mut c_void, i32, *const u8, i32, isize) -> i32;
-type FnColText = unsafe extern "C" fn(*mut c_void, i32) -> *const u8;
-type FnColBytes = unsafe extern "C" fn(*mut c_void, i32) -> i32;
-type FnColInt64 = unsafe extern "C" fn(*mut c_void, i32) -> i64;
-
-struct SqliteApi {
-    _lib: usize,
-    open_v2: FnOpenV2,
-    close_v2: FnCloseV2,
-    busy_timeout: FnBusyTimeout,
-    prepare_v2: FnPrepareV2,
-    step: FnStep,
-    reset: FnReset,
-    finalize: FnFinalize,
-    bind_int64: FnBindInt64,
-    bind_text: FnBindText,
-    col_text: FnColText,
-    col_bytes: FnColBytes,
-    col_int64: FnColInt64,
-}
-
-static SQLITE: OnceLock<Option<SqliteApi>> = OnceLock::new();
-
-fn sqlite_api() -> Option<&'static SqliteApi> {
-    SQLITE
-        .get_or_init(|| unsafe {
-            let lib = LoadLibraryW(w!("winsqlite3.dll"))
-                .or_else(|_| LoadLibraryW(w!("C:\\Windows\\System32\\winsqlite3.dll")))
-                .ok()?;
-            let open_v2: FnOpenV2 = std::mem::transmute(GetProcAddress(lib, s!("sqlite3_open_v2"))?);
-            let close_v2: FnCloseV2 = std::mem::transmute(
-                GetProcAddress(lib, s!("sqlite3_close_v2"))
-                    .or_else(|| GetProcAddress(lib, s!("sqlite3_close")))?,
-            );
-            let busy_timeout: FnBusyTimeout =
-                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_busy_timeout"))?);
-            let prepare_v2: FnPrepareV2 =
-                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_prepare_v2"))?);
-            let step: FnStep = std::mem::transmute(GetProcAddress(lib, s!("sqlite3_step"))?);
-            let reset: FnReset = std::mem::transmute(GetProcAddress(lib, s!("sqlite3_reset"))?);
-            let finalize: FnFinalize =
-                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_finalize"))?);
-            let bind_int64: FnBindInt64 =
-                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_bind_int64"))?);
-            let bind_text: FnBindText =
-                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_bind_text"))?);
-            let col_text: FnColText =
-                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_column_text"))?);
-            let col_bytes: FnColBytes =
-                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_column_bytes"))?);
-            let col_int64: FnColInt64 =
-                std::mem::transmute(GetProcAddress(lib, s!("sqlite3_column_int64"))?);
-            Some(SqliteApi {
-                _lib: lib.0 as usize,
-                open_v2,
-                close_v2,
-                busy_timeout,
-                prepare_v2,
-                step,
-                reset,
-                finalize,
-                bind_int64,
-                bind_text,
-                col_text,
-                col_bytes,
-                col_int64,
-            })
-        })
-        .as_ref()
-}
-
-struct Db<'a> {
-    api: &'a SqliteApi,
-    raw: *mut c_void,
-}
-
-impl<'a> Db<'a> {
-    fn open_ro(api: &'a SqliteApi, path: &Path) -> Option<Self> {
-        let s = path.to_str()?;
-        let c = CString::new(s).ok()?;
-        let mut raw = std::ptr::null_mut();
-        let rc = unsafe { (api.open_v2)(c.as_ptr() as *const u8, &mut raw, SQLITE_OPEN_READONLY, std::ptr::null()) };
-        if rc != SQLITE_OK || raw.is_null() {
-            if !raw.is_null() {
-                unsafe { (api.close_v2)(raw) };
-            }
-            return None;
-        }
-        unsafe {
-            (api.busy_timeout)(raw, 200);
-        }
-        Some(Db { api, raw })
-    }
-
-    fn prepare(&self, sql: &str) -> Option<Stmt<'a>> {
-        let mut raw = std::ptr::null_mut();
-        let bytes = sql.as_bytes();
-        let rc = unsafe {
-            (self.api.prepare_v2)(
-                self.raw,
-                bytes.as_ptr(),
-                bytes.len() as i32,
-                &mut raw,
-                std::ptr::null_mut(),
-            )
-        };
-        if rc != SQLITE_OK || raw.is_null() {
-            return None;
-        }
-        Some(Stmt { api: self.api, raw })
-    }
-}
-
-impl Drop for Db<'_> {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe {
-                (self.api.close_v2)(self.raw);
-            }
-        }
-    }
-}
-
-struct Stmt<'a> {
-    api: &'a SqliteApi,
-    raw: *mut c_void,
-}
-
-impl Stmt<'_> {
-    fn bind_i64(&self, idx: i32, v: i64) -> bool {
-        unsafe { (self.api.bind_int64)(self.raw, idx, v) == SQLITE_OK }
-    }
-
-    fn bind_str(&self, idx: i32, v: &str) -> bool {
-        unsafe { (self.api.bind_text)(self.raw, idx, v.as_ptr(), v.len() as i32, -1) == SQLITE_OK }
-    }
-
-    fn step_row(&self) -> bool {
-        unsafe { (self.api.step)(self.raw) == SQLITE_ROW }
-    }
-
-    fn reset(&self) {
-        unsafe { (self.api.reset)(self.raw) };
-    }
-
-    fn col_i64(&self, col: i32) -> i64 {
-        unsafe { (self.api.col_int64)(self.raw, col) }
-    }
-
-    fn col_str(&self, col: i32) -> String {
-        unsafe {
-            let p = (self.api.col_text)(self.raw, col);
-            let n = (self.api.col_bytes)(self.raw, col);
-            if p.is_null() || n <= 0 {
-                return String::new();
-            }
-            let slice = std::slice::from_raw_parts(p, n as usize);
-            String::from_utf8_lossy(slice).into_owned()
-        }
-    }
-}
-
-impl Drop for Stmt<'_> {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe {
-                (self.api.finalize)(self.raw);
-            }
-        }
-    }
-}
+use crate::sqlite_ro::{Db,sqlite_api};
 
 // ================= JSON mínimo para server-runtime.json e payload_json
 
@@ -770,7 +586,7 @@ fn poll_once(dir: &Path, ps: &mut PollState) -> (Snapshot, Vec<T3Notice>) {
     let Some(begin) = db.prepare("BEGIN") else {
         return (snapshot(), Vec::new());
     };
-    if unsafe { (api.step)(begin.raw) } != SQLITE_DONE {
+    if !begin.execute() {
         return (snapshot(), Vec::new());
     }
     drop(begin);
@@ -1313,26 +1129,29 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, root_thread_id: 
                     t.plan_steps = steps;
                 }
             }
-            if let Some(st) = db.prepare(
-                "SELECT COALESCE(type, ''), COALESCE(status, ''), COALESCE(payload_json, '') \
-                 FROM orchestration_v2_projection_turn_items \
-                 WHERE thread_id = ?1 \
-                   AND type IN ('command_execution', 'file_change', 'dynamic_tool', 'file_search', 'web_search', 'mcp_tool_call', 'approval_request', 'user_input_request') \
-                 ORDER BY ordinal DESC LIMIT 4",
-            ) {
-                let _ = st.bind_str(1, tid);
-                let mut feed = Vec::new();
-                while st.step_row() {
-                    let k = st.col_str(0);
-                    let s_ = st.col_str(1);
-                    let p = st.col_str(2);
-                    if t.last_action.is_empty() {
-                        t.last_action = format_turn_item_action(&k, &s_, &p);
+            if let Some(run_id) = active_run_ids.get(tid) {
+                if let Some(st) = db.prepare(
+                    "SELECT DISTINCT turn_item_id, ordinal, COALESCE(type, ''), COALESCE(status, ''), COALESCE(payload_json, '') \
+                     FROM orchestration_v2_projection_turn_items \
+                     WHERE thread_id = ?1 AND run_id = ?2 \
+                       AND type IN ('command_execution', 'file_change', 'dynamic_tool', 'file_search', 'web_search', 'mcp_tool_call', 'approval_request', 'user_input_request') \
+                     ORDER BY ordinal DESC LIMIT 12",
+                ) {
+                    let _ = st.bind_str(1, tid);
+                    let _ = st.bind_str(2, run_id);
+                    let mut feed = Vec::new();
+                    while st.step_row() {
+                        let k = st.col_str(2);
+                        let s_ = st.col_str(3);
+                        let p = st.col_str(4);
+                        if t.last_action.is_empty() {
+                            t.last_action = format_turn_item_action(&k, &s_, &p);
+                        }
+                        feed.push(turn_item_entry(&k, &s_, &p));
                     }
-                    feed.push(turn_item_entry(&k, &s_, &p));
+                    feed.reverse();
+                    t.activity_feed = feed;
                 }
-                feed.reverse();
-                t.activity_feed = feed;
             }
         }
     }
@@ -1707,6 +1526,28 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn safe_uri_segment(value: &str, max_len: usize) -> Option<String> {
+    if value.is_empty()
+        || value.len() > max_len
+        || value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '?' | '#'))
+    {
+        return None;
+    }
+
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push_str(&format!("{byte:02X}"));
+        }
+    }
+    Some(encoded)
+}
+
 fn runtime_endpoint() -> (String, u16) {
     let Some(home) = std::env::var_os("USERPROFILE") else {
         return ("127.0.0.1".into(), 3773);
@@ -2000,6 +1841,19 @@ fn dispatch_rpc_websocket(
     ticket: &str,
     rpc_envelope: String,
 ) -> Option<bool> {
+    let reply = query_rpc_websocket(host, port, ticket, rpc_envelope)?;
+    let success = json_object_raw_field(&reply, "exit")
+        .and_then(|exit| json_object_field(exit, "_tag"))
+        .as_deref() == Some("Success");
+    Some(success)
+}
+
+fn query_rpc_websocket(
+    host: &str,
+    port: u16,
+    ticket: &str,
+    rpc_envelope: String,
+) -> Option<String> {
     use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
 
@@ -2145,10 +1999,10 @@ fn dispatch_rpc_websocket(
             if json_object_field(reply, "_tag").as_deref() == Some("Exit")
                 && json_object_field(reply, "requestId").as_deref() == Some("1")
             {
-                let success = json_object_raw_field(reply, "exit")
-                    .and_then(|exit| json_object_field(exit, "_tag"))
-                    .as_deref() == Some("Success");
-                return Some(success && Instant::now() < deadline);
+                if Instant::now() < deadline {
+                    return Some(reply.to_string());
+                }
+                return None;
             }
         }
         response.clear();
@@ -2266,6 +2120,29 @@ pub fn respond_user_input(thread_id: &str, request_id: &str, question_id: &str, 
     dispatch_command(body, done);
 }
 
+pub fn focus_thread(thread_id: &str) {
+    if shell::foto() { return; }
+    let Some(thread_segment) = safe_uri_segment(thread_id, 512) else {
+        focus_app();
+        return;
+    };
+    let Some(environment_id) = userdata_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("environment-id")).ok())
+    else {
+        focus_app();
+        return;
+    };
+    let Some(environment_segment) = safe_uri_segment(environment_id.trim(), 128) else {
+        focus_app();
+        return;
+    };
+
+    shell::abrir_simples(
+        &format!("t3code://threads/{environment_segment}/{thread_segment}"),
+        "",
+    );
+}
+
 pub fn focus_app() {
     if shell::foto() {
         return;
@@ -2297,5 +2174,149 @@ pub fn focus_app() {
     if let Some(exe) = find_t3_exe() {
         log!("t3code: abrindo {exe}");
         shell::abrir_simples(&exe, "");
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct T3LimitWindow {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub used_percent: f64,
+    pub resets_at: i64,
+    pub window_mins: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct T3ProviderLimit {
+    pub instance_id: String,
+    pub driver: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub status: String,
+    pub plan: Option<String>,
+    pub windows: Vec<T3LimitWindow>,
+    pub unsupported: bool,
+}
+
+fn query_rpc_sync(rpc_envelope: String) -> Option<String> {
+    let (host, port) = runtime_endpoint();
+    if !is_loopback_host(&host) {
+        return None;
+    }
+    let mut token = session_token()?;
+    let session = WinHttpHandle::from_raw(unsafe {
+        WinHttpOpen(
+            w!("WacOS-T3Code/1.0"),
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    })?;
+    if unsafe { WinHttpSetTimeouts(session.0, 3000, 3000, 4000, 6000) }.is_err() {
+        return None;
+    }
+    let wide_host = wz(&host);
+    let connection = WinHttpHandle::from_raw(unsafe {
+        WinHttpConnect(session.0, pc(&wide_host), port, 0)
+    })?;
+    let ticket = match request_websocket_ticket(connection.0, &token) {
+        Ok(ticket) => ticket,
+        Err(TicketError::Unauthorized) => {
+            discard_session_token(&token);
+            token = session_token()?;
+            request_websocket_ticket(connection.0, &token).ok()?
+        }
+        Err(TicketError::Failure) => return None,
+    };
+    query_rpc_websocket(&host, port, &ticket, rpc_envelope)
+}
+
+pub fn parse_server_config_limits(raw_reply: &str) -> Option<Vec<T3ProviderLimit>> {
+    let root: serde_json::Value = serde_json::from_str(raw_reply).ok()?;
+    let exit = root.get("exit")?;
+    if exit.get("_tag").and_then(|v| v.as_str()) != Some("Success") {
+        return None;
+    }
+    let providers = exit.get("value")?.get("providers")?.as_array()?;
+    let mut out = Vec::new();
+    for p in providers {
+        let instance_id = p.get("instanceId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let driver = p.get("driver").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let display_name = p.get("displayName").and_then(|v| v.as_str()).unwrap_or(&instance_id).to_string();
+        let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let status = p.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let plan = p.get("auth")
+            .and_then(|a| a.get("label"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let ul = p.get("usageLimits");
+        let unsupported = ul
+            .and_then(|u| u.get("unavailable"))
+            .and_then(|u| u.get("reason"))
+            .and_then(|v| v.as_str())
+            == Some("unsupported");
+        let mut windows = Vec::new();
+        if let Some(arr) = ul.and_then(|u| u.get("windows")).and_then(|w| w.as_array()) {
+            for w in arr {
+                let id = w.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let kind = w.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let label = w.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let used_percent = w.get("usedPercent").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 100.0);
+                let resets_at = w.get("resetsAt").and_then(|v| v.as_str()).and_then(crate::ia_uso::iso).unwrap_or(0);
+                let window_mins = w.get("windowDurationMins").and_then(|v| v.as_i64()).unwrap_or(0);
+                windows.push(T3LimitWindow { id, kind, label, used_percent, resets_at, window_mins });
+            }
+        }
+        if enabled || !windows.is_empty() {
+            out.push(T3ProviderLimit {
+                instance_id,
+                driver,
+                display_name,
+                enabled,
+                status,
+                plan,
+                windows,
+                unsupported,
+            });
+        }
+    }
+    Some(out)
+}
+
+pub fn fetch_provider_limits(refresh_first: bool) -> Option<Vec<T3ProviderLimit>> {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
+    let dir = home.join(".t3").join("userdata");
+    if !check_server_alive(&dir) {
+        return None;
+    }
+    if refresh_first {
+        let _ = query_rpc_sync(
+            "{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"server.refreshProviders\",\"payload\":{},\"headers\":[]}".to_string(),
+        );
+    }
+    let reply = query_rpc_sync(
+        "{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"server.getConfig\",\"payload\":{},\"headers\":[]}".to_string(),
+    )?;
+    parse_server_config_limits(&reply)
+}
+
+#[cfg(test)]
+mod focus_thread_tests {
+    use super::safe_uri_segment;
+
+    #[test]
+    fn uri_segments_escape_reserved_characters_and_utf8() {
+        assert_eq!(safe_uri_segment("thread:abc def", 512).as_deref(), Some("thread%3Aabc%20def"));
+        assert_eq!(safe_uri_segment("á", 8).as_deref(), Some("%C3%A1"));
+    }
+
+    #[test]
+    fn uri_segments_reject_empty_oversized_and_path_delimiters() {
+        assert_eq!(safe_uri_segment("", 128), None);
+        assert_eq!(safe_uri_segment("../thread", 512), None);
+        assert_eq!(safe_uri_segment("x".repeat(129).as_str(), 128), None);
+        assert_eq!(safe_uri_segment("thread\n1", 512), None);
     }
 }

@@ -45,7 +45,8 @@ pub fn load_tag_items() {
         // discos fixos, removíveis e de rede, na ordem das letras
         let drives = unsafe { comum::windows::Win32::Storage::FileSystem::GetLogicalDrives() };
         for d in 0..26 {
-            if drives & (1 << d) == 0 {
+            let hidden = is_drive_hidden((b'A' + d) as char);
+            if hidden || drives & (1 << d) == 0 {
                 continue;
             }
             let root = format!("{}:\\", (b'A' + d as u8) as char);
@@ -54,7 +55,7 @@ pub fn load_tag_items() {
             if ![2, 3, 4, 5].contains(&t) {
                 continue; // removível, fixo, rede, CD
             }
-            let Some(mut e) = entry_from_path(&root) else { continue };
+            let Some(mut e) = entry_with_drive_type(&root, t) else { continue };
             e.name = display_name(&root);
             e.label = e.name.clone();
             e.path = root;
@@ -331,6 +332,22 @@ pub fn open(i: i32) {
             return;
         }
     }
+    // programas e instaladores: pergunta antes (Abrir / Abrir como Administrador / Cancelar)
+    let alvo = if x == "lnk" { thumbs::link_target(&e.path) } else { String::new() };
+    let ext_exe = if alvo.is_empty() { x.clone() } else { thumbs::ext(&alvo) };
+    if ["exe", "msi", "bat", "cmd", "com", "ps1"].contains(&ext_exe.as_str()) {
+        match crate::conflito::pergunta_executavel(s().hwnd, &e.label) {
+            crate::conflito::Exec::Abrir => {}
+            crate::conflito::Exec::Admin => {
+                let (v, p, d) = (wz("runas"), wz(&e.path), wz(&s().folder));
+                unsafe {
+                    ShellExecuteW(s().hwnd, pc(&v), pc(&p), PCWSTR::null(), pc(&d), SW_SHOWNORMAL);
+                }
+                return;
+            }
+            crate::conflito::Exec::Cancelar => return,
+        }
+    }
     let (p, d) = (wz(&e.path), wz(&s().folder));
     unsafe {
         ShellExecuteW(s().hwnd, PCWSTR::null(), pc(&p), PCWSTR::null(), pc(&d), SW_SHOWNORMAL);
@@ -411,8 +428,11 @@ pub fn end_rename(commit: bool) {
     let mut nn = s().rename.string().trim().to_string();
     if commit && i < s().items.len() && !nn.is_empty() && nn != s().items[i].label {
         let e = s().items[i].clone();
-        if e.label != e.name {
-            nn += &e.name[e.label.len()..]; // devolve o ".lnk"
+        // devolve o ".lnk" (ou a extensão escondida), mas só quando o nome mostrado é o começo do nome de verdade: numa
+        // pasta com nome traduzido ("Músicas" para "Music") o corte pelo tamanho caía fora do nome (o Finder fechava) ou
+        // grudava um pedaço dele no nome novo
+        if let Some(fim) = e.name.strip_prefix(e.label.as_str()) {
+            nn += fim;
         }
         if nn.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
             flash(&tr("Um nome não pode conter \\ / : * ? \" < > |"));

@@ -10,10 +10,12 @@ use std::sync::Mutex;
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Dwm::*;
+use comum::windows::Win32::Graphics::Gdi::{MonitorFromRect, HMONITOR, MONITOR_DEFAULTTONEAREST};
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::progresso;
+use crate::ui::frame_timing::VBlankClock;
 use crate::{anim, apps, dock, liquid, log, shell};
 
 const DUR_SEQUOIA: f64 = 180.0;
@@ -24,6 +26,7 @@ const T_SAFE: usize = 2;
 #[derive(Clone, Copy)]
 struct Item {
     h: isize,
+    monitor: isize,
     th: isize,
     bar: isize,
     bar_rect: RECT,
@@ -33,40 +36,33 @@ struct Item {
     done: bool,
     remove_at: u32,
 }
-static ITEMS: Mutex<Vec<Item>> = Mutex::new(Vec::new());
+struct Animations {
+    items: Vec<Item>,
+    workers: Vec<isize>,
+}
+static ANIMATIONS: Mutex<Animations> = Mutex::new(Animations { items: Vec::new(), workers: Vec::new() });
 static OV: AtomicIsize = AtomicIsize::new(0);
 static ORG: Mutex<(i32, i32)> = Mutex::new((0, 0));
 static TAHOE: AtomicBool = AtomicBool::new(false);
-static THREAD: AtomicBool = AtomicBool::new(false);
 
 /// ms, vezes a velocidade das animações (Ajustes > Mesa e Dock)
 fn dur() -> f64 {
-    (if TAHOE.load(Ordering::Relaxed) { 170.0 } else { DUR_SEQUOIA }) * anim::velocidade() as f64
+    (if TAHOE.load(Ordering::Relaxed) { 195.0 } else { 180.0 }) * anim::velocidade() as f64
 }
 fn ov() -> HWND {
     HWND(OV.load(Ordering::Relaxed) as *mut _)
 }
 fn frame(it: &Item, u: f32) {
-    let tahoe = TAHOE.load(Ordering::Relaxed);
-    let e = 1.0 - (1.0 - u.clamp(0.0, 1.0)).powi(3);
-    let s = if tahoe {
-        if u >= 1.0 {
-            1.0
-        } else {
-            0.985 + 0.015 * anim::spring(u.max(0.0) * 0.17, 0.20, 0.54)
-        }
-    } else {
-        0.94 + 0.06 * e
-    };
     let org = *ORG.lock().unwrap();
     let (w, hh) = ((it.vis.right - it.vis.left) as f32, (it.vis.bottom - it.vis.top) as f32);
+    let (s, fade) = crate::appearance::opening(u, w.max(hh));
     let (cx, cy) = ((it.vis.left + it.vis.right) as f32 / 2.0 - org.0 as f32, (it.vis.top + it.vis.bottom) as f32 / 2.0 - org.1 as f32);
     let r = |v: f32| v.round() as i32;
     let mut p = DWM_THUMBNAIL_PROPERTIES {
         dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
         rcDestination: RECT { left: r(cx - w * s / 2.0), top: r(cy - hh * s / 2.0), right: r(cx + w * s / 2.0), bottom: r(cy + hh * s / 2.0) },
         rcSource: it.src,
-        opacity: (255.0 * (u / if tahoe { 0.5 } else { 0.7 }).clamp(0.0, 1.0)).round() as u8, // aparece um pouco antes de crescer todo
+        opacity: (255.0 * fade).round() as u8, // fade ease-in-out suave antes de assentar
         fVisible: true.into(),
         ..Default::default()
     };
@@ -88,17 +84,15 @@ fn frame(it: &Item, u: f32) {
         }
     }
 }
-/// um quadro por atualização da tela (DwmFlush), fora da thread principal: liso mesmo com o Shell ocupado
-fn worker() {
+/// Share one worker per output so a slower monitor cannot delay a faster one.
+fn worker(monitor: isize) {
+    let mut timing = VBlankClock::new();
     loop {
-        unsafe {
-            let _ = DwmFlush();
-        }
-        let mut items = ITEMS.lock().unwrap();
-        let mut any = false;
+        timing.wait(HMONITOR(monitor as *mut _));
+        let mut animations = ANIMATIONS.lock().unwrap();
         let now = anim::now();
-        for it in items.iter_mut().filter(|i| !i.done) {
-            any = true;
+        let mut running = false;
+        for it in animations.items.iter_mut().filter(|i| !i.done && i.monitor == monitor) {
             let u = ((now - it.t0) / dur()) as f32;
             frame(it, u);
             if u >= 1.0 {
@@ -106,10 +100,12 @@ fn worker() {
                 unsafe {
                     let _ = PostMessageW(ov(), WM_AB_DONE, WPARAM(it.h as usize), LPARAM(0));
                 }
+            } else {
+                running = true;
             }
         }
-        if !any {
-            THREAD.store(false, Ordering::Relaxed);
+        if !running {
+            animations.workers.retain(|&active| active != monitor);
             return;
         }
     }
@@ -136,14 +132,15 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_AB_DONE => {
             show(HWND(w_.0 as *mut _));
-            for it in ITEMS.lock().unwrap().iter_mut().filter(|i| i.h == w_.0 as isize) {
+            for it in ANIMATIONS.lock().unwrap().items.iter_mut().filter(|i| i.h == w_.0 as isize) {
                 it.remove_at = GetTickCount().wrapping_add(50); // ~3 quadros: a janela já está na tela
             }
             SetTimer(h, T_REMOVE, 25, None);
             return LRESULT(0);
         }
         WM_TIMER => {
-            let mut items = ITEMS.lock().unwrap();
+            let mut animations = ANIMATIONS.lock().unwrap();
+            let items = &mut animations.items;
             if w_.0 == T_REMOVE {
                 let now = GetTickCount();
                 items.retain(|it| {
@@ -222,7 +219,7 @@ pub fn open(h: HWND, bar: HWND) {
             show(h);
             return;
         }
-        if ITEMS.lock().unwrap().iter().any(|i| i.h == h.0 as isize) {
+        if ANIMATIONS.lock().unwrap().items.iter().any(|i| i.h == h.0 as isize) {
             return; // já animando
         }
         // a camada cobre a tela virtual inteira, logo abaixo do Dock (nada passa por cima dele)
@@ -237,15 +234,25 @@ pub fn open(h: HWND, bar: HWND) {
             show(h);
             return;
         };
-        let mut it = Item { h: h.0 as isize, th: th as isize, bar: 0, bar_rect: RECT::default(), vis, src: RECT { left: vis.left - wr.left, top: vis.top - wr.top, right: vis.right - wr.left, bottom: vis.bottom - wr.top }, t0: anim::now(), done: false, remove_at: 0 };
+        let monitor = MonitorFromRect(&vis, MONITOR_DEFAULTTONEAREST).0 as isize;
+        let mut it = Item { h: h.0 as isize, monitor, th: th as isize, bar: 0, bar_rect: RECT::default(), vis, src: RECT { left: vis.left - wr.left, top: vis.top - wr.top, right: vis.right - wr.left, bottom: vis.bottom - wr.top }, t0: anim::now(), done: false, remove_at: 0 };
         if !bar.0.is_null() && IsWindow(bar).as_bool() && GetWindowRect(bar, &mut it.bar_rect).is_ok() {
             it.bar = DwmRegisterThumbnail(ov(), bar).map(|b| b as isize).unwrap_or(0);
         }
         frame(&it, 0.0);
         log!("abrir: {}x{}", vis.right - vis.left, vis.bottom - vis.top);
-        ITEMS.lock().unwrap().push(it);
-        if !THREAD.swap(true, Ordering::Relaxed) {
-            std::thread::spawn(worker);
+        let start_worker = {
+            let mut animations = ANIMATIONS.lock().unwrap();
+            animations.items.push(it);
+            if animations.workers.contains(&monitor) {
+                false
+            } else {
+                animations.workers.push(monitor);
+                true
+            }
+        };
+        if start_worker {
+            std::thread::spawn(move || worker(monitor));
         }
         SetTimer(ov(), T_SAFE, 300, None);
     }

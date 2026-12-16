@@ -14,12 +14,14 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::*;
+use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 type GResult<T> = Result<T, String>;
 const SCOPE: &str = "https://www.googleapis.com/auth/calendar.readonly";
+const TASKS_SCOPE: &str = "https://www.googleapis.com/auth/tasks.readonly";
 const MAX_FILE: usize = 16 * 1024 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 pub const GOOGLE_CAL_MAX: i32 = -10_000;
@@ -47,6 +49,18 @@ pub struct Snapshot {
     pub synced: u64,
     pub calendars: Vec<Calendar>,
     pub events: Vec<Event>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GoogleTask {
+    pub title: String,
+    /// Google Tasks due date in YYYY-MM-DD format.
+    pub due_date: String,
+    pub id: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct TasksSnapshot {
+    synced: u64,
+    tasks: Vec<GoogleTask>,
 }
 #[derive(Serialize, Deserialize)]
 struct Credentials {
@@ -85,7 +99,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> GResult<()> {
         f.write_all(bytes).map_err(|_| "Cannot write Google Calendar storage")?;
         f.sync_all().map_err(|_| "Cannot flush Google Calendar storage")?;
         drop(f);
-        std::fs::rename(&temp, path).map_err(|_| "Cannot replace Google Calendar storage")?;
+        let from = wz(&temp.to_string_lossy());
+        let to = wz(&path.to_string_lossy());
+        unsafe { MoveFileExW(pc(&from), pc(&to), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) }
+            .map_err(|_| "Cannot replace Google Calendar storage")?;
         Ok(())
     })();
     if result.is_err() { let _ = std::fs::remove_file(temp); }
@@ -124,8 +141,11 @@ fn store<T: Serialize>(name: &str, value: &T) -> GResult<()> {
 struct AccountLock(HANDLE);
 impl AccountLock {
     fn acquire() -> GResult<Self> {
+        Self::acquire_for("GoogleCalendar")
+    }
+    fn acquire_for(namespace: &str) -> GResult<Self> {
         let digest = Sha256::digest(directory()?.to_string_lossy().as_bytes());
-        let name = wz(&format!("Local\\WacOS.GoogleCalendar.{}", base64url(&digest[..12])));
+        let name = wz(&format!("Local\\WacOS.{namespace}.{}", base64url(&digest[..12])));
         unsafe {
             let handle = CreateMutexW(None, false, pc(&name)).map_err(|_| "Cannot lock Google Calendar storage")?;
             let result = WaitForSingleObject(handle, 0);
@@ -139,6 +159,20 @@ impl Drop for AccountLock {
 }
 
 pub fn connected() -> bool { path("account.dpapi").is_ok_and(|p| p.is_file()) }
+
+/// A per-user OAuth Desktop client takes precedence over the machine-wide installer copy.
+pub fn provisioned_client_path() -> Option<PathBuf> {
+    let personal = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty())
+        .map(PathBuf::from).map(|p| p.join("WacOS").join("GoogleCalendar").join("oauth-client.json"));
+    let machine = std::env::var_os("ProgramData").filter(|p| !p.is_empty())
+        .map(PathBuf::from).map(|p| p.join("WacOS").join("GoogleCalendar").join("oauth-client.json"));
+    personal.into_iter().chain(machine).find(|p| p.is_file())
+}
+
+/// Checks only whether either provisioned path is a regular file; never reads it.
+pub fn has_provisioned_client() -> bool {
+    provisioned_client_path().is_some_and(|p| p.is_file())
+}
 type SnapshotCache = Option<(SystemTime, u64, std::sync::Arc<Snapshot>)>;
 static SNAPSHOT_CACHE: std::sync::Mutex<SnapshotCache> = std::sync::Mutex::new(None);
 
@@ -245,7 +279,7 @@ fn reply(stream: &mut TcpStream, valid: bool) {
     let status = if valid { "200 OK" } else { "400 Bad Request" };
     let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
 }
-fn authorize(client: &Credentials) -> GResult<(String, String, String)> {
+fn authorize_scope(client: &Credentials, scope: &str) -> GResult<(String, String, String)> {
     let verifier = random_token()?;
     let state = random_token()?;
     let challenge = base64url(&Sha256::digest(verifier.as_bytes()));
@@ -254,7 +288,7 @@ fn authorize(client: &Credentials) -> GResult<(String, String, String)> {
     let redirect = format!("http://127.0.0.1:{}/", listener.local_addr().map_err(|_| "Cannot inspect the local OAuth callback")?.port());
     let params = form(&[
         ("client_id", &client.client_id), ("redirect_uri", &redirect), ("response_type", "code"),
-        ("scope", SCOPE), ("state", &state), ("code_challenge", &challenge),
+        ("scope", scope), ("state", &state), ("code_challenge", &challenge),
         ("code_challenge_method", "S256"), ("access_type", "offline"), ("prompt", "consent"),
     ]);
     browser(&format!("https://accounts.google.com/o/oauth2/v2/auth?{params}"))?;
@@ -283,6 +317,9 @@ fn authorize(client: &Credentials) -> GResult<(String, String, String)> {
         }
     }
     Err("Google authorization timed out".into())
+}
+fn authorize(client: &Credentials) -> GResult<(String, String, String)> {
+    authorize_scope(client, SCOPE)
 }
 
 // Fixed HTTPS hosts, no redirects and bounded responses. Never log response bodies or tokens.
@@ -321,14 +358,32 @@ fn http(host: &str, method: &str, resource: &str, headers: &str, body: &[u8]) ->
         result
     }
 }
+fn has_google_error_reason(bytes: &[u8], expected: &[&str]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else { return false; };
+    let error = &value["error"];
+    let legacy = error["errors"].as_array().into_iter().flatten();
+    let rpc = error["details"].as_array().into_iter().flatten();
+    legacy.chain(rpc).filter_map(|entry| entry["reason"].as_str()).any(|reason| expected.contains(&reason))
+}
+
+fn http_error(status: u32, bytes: &[u8]) -> String {
+    match status {
+        400 | 401 => "Google rejected authorization; reconnect the account".into(),
+        403 if has_google_error_reason(bytes, &["SERVICE_DISABLED", "serviceDisabled", "accessNotConfigured"]) =>
+            "Google API is disabled for this OAuth client (SERVICE_DISABLED/accessNotConfigured). Enable the Calendar or Tasks API in its Google Cloud project and retry after the change propagates.".into(),
+        403 if has_google_error_reason(bytes, &["ACCESS_TOKEN_SCOPE_INSUFFICIENT", "insufficientPermissions"]) =>
+            "The Google OAuth token lacks the requested read-only permission (calendar.readonly or tasks.readonly). Reconnect and grant that scope.".into(),
+        403 if has_google_error_reason(bytes, &["quotaExceeded", "userRateLimitExceeded", "rateLimitExceeded", "dailyLimitExceeded", "rateLimitExceededUnreg"]) =>
+            "Google API quota was exceeded. Retry later or review the API quota.".into(),
+        403 => "Google access denied (HTTP 403); the structured error reason is not recognized. Check account consent and API access.".into(),
+        429 => "Google request limit reached".into(),
+        _ => format!("Google Calendar HTTP error {status}"),
+    }
+}
+
 fn json_response(status: u32, bytes: &[u8]) -> GResult<Value> {
     if !(200..300).contains(&status) {
-        return Err(match status {
-            400 | 401 => "Google rejected authorization; reconnect the account".into(),
-            403 => "Google Calendar API access denied; check API activation and consent".into(),
-            429 => "Google Calendar request limit reached".into(),
-            _ => format!("Google Calendar HTTP error {status}"),
-        });
+        return Err(http_error(status, bytes));
     }
     serde_json::from_slice(bytes).map_err(|_| "Invalid Google JSON response".into())
 }
@@ -484,16 +539,72 @@ fn download(access: &str) -> GResult<Snapshot> {
     snapshot.synced = unix_seconds();
     Ok(snapshot)
 }
+
+fn task_pages(resource: &str, access: &str, budget: &mut usize, result: &mut Vec<Value>) -> GResult<()> {
+    let mut page = String::new();
+    loop {
+        if *budget == 0 { return Err("Google Tasks exceeds the sync page limit".into()); }
+        *budget -= 1;
+        let url = if page.is_empty() { resource.to_string() } else { format!("{resource}&pageToken={}", encode(&page)) };
+        let value = google_get(&url, access)?;
+        if !value.is_object() || value.get("items").is_some_and(|items| !items.is_array()) {
+            return Err("Invalid Google Tasks page".into());
+        }
+        if let Some(items) = value["items"].as_array() {
+            if result.len() + items.len() > 10_000 { return Err("Google Tasks exceeds the 10000 item limit".into()); }
+            result.extend(items.iter().cloned());
+        }
+        let next = value["nextPageToken"].as_str().unwrap_or("");
+        if next.is_empty() { return Ok(()); }
+        if next == page || next.len() > 4096 { return Err("Invalid Google Tasks pagination".into()); }
+        page = next.to_string();
+    }
+}
+
+fn task_from_value(task: &Value) -> Option<GoogleTask> {
+    if task["status"].as_str() == Some("completed") { return None; }
+    let id = task["id"].as_str().filter(|id| !id.is_empty() && id.len() <= 512)?;
+    let due = task["due"].as_str().and_then(|due| due.get(..10)).filter(|date| date_parts(date).is_some())?;
+    Some(GoogleTask { title: limited(task["title"].as_str().unwrap_or(""), 240), due_date: due.to_owned(), id: id.to_owned() })
+}
+
+fn download_tasks(access: &str) -> GResult<TasksSnapshot> {
+    let mut budget = 200usize;
+    let mut lists = Vec::new();
+    task_pages("/tasks/v1/users/@me/lists?maxResults=100", access, &mut budget, &mut lists)?;
+    if lists.len() > 100 { return Err("Google Tasks exceeds the 100 task list limit".into()); }
+    let mut tasks = Vec::new();
+    let mut seen = HashSet::new();
+    for list in lists {
+        let Some(list_id) = list["id"].as_str().filter(|id| !id.is_empty() && id.len() <= 512) else { continue; };
+        let mut remote = Vec::new();
+        let resource = format!("/tasks/v1/lists/{}/tasks?showCompleted=false&showDeleted=false&showHidden=false&maxResults=100", encode(list_id));
+        task_pages(&resource, access, &mut budget, &mut remote)?;
+        for task in remote {
+            let Some(parsed) = task_from_value(&task) else { continue; };
+            if !seen.insert((list_id.to_owned(), parsed.id.clone())) { continue; }
+            tasks.push(parsed);
+            if tasks.len() > 10_000 { return Err("Google Tasks exceeds the 10000 task limit".into()); }
+        }
+    }
+    tasks.sort_by(|a, b| a.due_date.cmp(&b.due_date).then_with(|| a.title.cmp(&b.title)).then_with(|| a.id.cmp(&b.id)));
+    Ok(TasksSnapshot { synced: unix_seconds(), tasks })
+}
+
 pub fn connect(client_file: &Path) -> GResult<Snapshot> {
+    connect_from_bytes(&read_file(client_file)?)
+}
+
+/// Connect using the OAuth Desktop client configured by the installer.
+pub fn connect_provisioned() -> GResult<Snapshot> {
+    let client_file = provisioned_client_path().ok_or("Google Calendar sign-in is not configured by this installation")?;
+    connect_from_bytes(&read_file(&client_file)?)
+}
+
+fn connect_from_bytes(bytes: &[u8]) -> GResult<Snapshot> {
     let _lock = AccountLock::acquire()?;
     if connected() { return Err("Disconnect the current Google account before connecting another".into()); }
-    let data: Value = serde_json::from_slice(&read_file(client_file)?).map_err(|_| "Invalid Google OAuth client JSON")?;
-    let installed = &data["installed"];
-    let mut client = Credentials {
-        client_id: installed["client_id"].as_str().filter(|s| s.ends_with(".apps.googleusercontent.com") && s.len() <= 512).ok_or("Choose a Google OAuth Desktop app client JSON")?.into(),
-        client_secret: installed["client_secret"].as_str().filter(|s| !s.is_empty() && s.len() <= 512).ok_or("Google OAuth client secret missing")?.into(),
-        refresh_token: String::new(),
-    };
+    let mut client = parse_client(bytes)?;
     let (code, verifier, redirect) = authorize(&client)?;
     let v = token(&[("client_id", &client.client_id), ("client_secret", &client.client_secret), ("code", &code), ("code_verifier", &verifier), ("redirect_uri", &redirect), ("grant_type", "authorization_code")])?;
     let access = access_token(&v)?;
@@ -505,6 +616,16 @@ pub fn connect(client_file: &Path) -> GResult<Snapshot> {
     let snapshot = download(&access)?;
     store("events.dpapi", &snapshot)?;
     Ok(snapshot)
+}
+
+fn parse_client(bytes: &[u8]) -> GResult<Credentials> {
+    let data: Value = serde_json::from_slice(bytes).map_err(|_| "Invalid Google OAuth client JSON")?;
+    let installed = &data["installed"];
+    Ok(Credentials {
+        client_id: installed["client_id"].as_str().filter(|s| s.ends_with(".apps.googleusercontent.com") && s.len() <= 512).ok_or("Choose a Google OAuth Desktop app client JSON")?.into(),
+        client_secret: installed["client_secret"].as_str().filter(|s| !s.is_empty() && s.len() <= 512).ok_or("Google OAuth client secret missing")?.into(),
+        refresh_token: String::new(),
+    })
 }
 pub fn refresh() -> GResult<Snapshot> {
     let _lock = AccountLock::acquire()?;
@@ -521,13 +642,16 @@ pub fn refresh() -> GResult<Snapshot> {
     Ok(snapshot)
 }
 pub fn disconnect() -> GResult<()> {
+    let _grant_lock = AccountLock::acquire_for("GoogleOAuthGrant")?;
     let _lock = AccountLock::acquire()?;
     let credentials = load::<Credentials>("account.dpapi").ok();
     // Local sign-out must succeed even if the network is down.
     remove("account.dpapi")?;
     remove("events.dpapi")?;
     remove("hidden.dpapi")?;
-    if let Some(client) = credentials {
+    // Google may revoke every scope for this user/client when one refresh token is revoked.
+    // Keep the shared grant while Tasks is connected; local Calendar data is still removed.
+    if let Some(client) = credentials.filter(|_| !tasks_connected()) {
         let result = http("oauth2.googleapis.com", "POST", "/revoke", "Content-Type: application/x-www-form-urlencoded\r\n", form(&[("token", &client.refresh_token)]).as_bytes());
         if !matches!(result, Ok((200, _))) {
             return Err("Disconnected locally. Revoke WacOS access in your Google account if the server could not be reached.".into());
@@ -535,6 +659,96 @@ pub fn disconnect() -> GResult<()> {
     }
     Ok(())
 }
+
+pub fn tasks_connected() -> bool { path("tasks-account.dpapi").is_ok_and(|p| p.is_file()) }
+
+type TasksCache = Option<(SystemTime, u64, std::sync::Arc<TasksSnapshot>)>;
+static TASKS_CACHE: std::sync::Mutex<TasksCache> = std::sync::Mutex::new(None);
+
+fn tasks_snapshot() -> Option<std::sync::Arc<TasksSnapshot>> {
+    let mut cache = TASKS_CACHE.lock().unwrap();
+    if !tasks_connected() { *cache = None; return None; }
+    let file = path("tasks.dpapi").ok()?;
+    let metadata = std::fs::metadata(&file).ok()?;
+    let modified = metadata.modified().ok()?;
+    if let Some((at, len, data)) = cache.as_ref() {
+        if *at == modified && *len == metadata.len() { return Some(data.clone()); }
+    }
+    let data = std::sync::Arc::new(load::<TasksSnapshot>("tasks.dpapi").ok()?);
+    *cache = Some((modified, metadata.len(), data.clone()));
+    Some(data)
+}
+
+/// Local-only read for the notch. It never waits on the network or on Calendar synchronization.
+pub fn upcoming_tasks() -> Vec<GoogleTask> {
+    tasks_snapshot().map(|snapshot| snapshot.tasks.clone()).unwrap_or_default()
+}
+
+fn connect_tasks_from_bytes(bytes: &[u8]) -> GResult<Vec<GoogleTask>> {
+    let _grant_lock = AccountLock::acquire_for("GoogleOAuthGrant")?;
+    let _lock = AccountLock::acquire_for("GoogleTasks")?;
+    if tasks_connected() { return Err("Disconnect Google Tasks before connecting another account".into()); }
+    let mut client = parse_client(bytes)?;
+    let (code, verifier, redirect) = authorize_scope(&client, TASKS_SCOPE)?;
+    let value = token(&[("client_id", &client.client_id), ("client_secret", &client.client_secret), ("code", &code), ("code_verifier", &verifier), ("redirect_uri", &redirect), ("grant_type", "authorization_code")])?;
+    let access = access_token(&value)?;
+    client.refresh_token = value["refresh_token"].as_str().filter(|s| !s.is_empty() && s.len() <= 4096).ok_or("Google did not provide offline access for Google Tasks")?.into();
+    // Validate the Tasks scope and download completely before writing either Tasks file.
+    let snapshot = download_tasks(&access)?;
+    store("tasks.dpapi", &snapshot)?;
+    if let Err(error) = store("tasks-account.dpapi", &client) {
+        let _ = remove("tasks.dpapi");
+        return Err(error);
+    }
+    *TASKS_CACHE.lock().unwrap() = None;
+    let persisted = tasks_snapshot();
+    if !persisted.as_ref().is_some_and(|saved| saved.synced > 0 && saved.tasks == snapshot.tasks) {
+        let _ = remove("tasks-account.dpapi");
+        let _ = remove("tasks.dpapi");
+        *TASKS_CACHE.lock().unwrap() = None;
+        return Err("Google Tasks cache could not be verified after synchronization".into());
+    }
+    Ok(persisted.expect("verified above").tasks.clone())
+}
+
+/// Ask for Tasks read-only consent using the installation's existing OAuth Desktop client.
+/// Calendar credentials and cached events are never read or overwritten here.
+pub fn connect_tasks_provisioned() -> GResult<Vec<GoogleTask>> {
+    let client_file = provisioned_client_path().ok_or("Google Tasks sign-in is not configured by this installation")?;
+    connect_tasks_from_bytes(&read_file(&client_file)?)
+}
+
+pub fn refresh_tasks() -> GResult<Vec<GoogleTask>> {
+    let _lock = AccountLock::acquire_for("GoogleTasks")?;
+    let mut client: Credentials = load("tasks-account.dpapi")?;
+    let value = token(&[("client_id", &client.client_id), ("client_secret", &client.client_secret), ("refresh_token", &client.refresh_token), ("grant_type", "refresh_token")])?;
+    let access = access_token(&value)?;
+    if let Some(rotated) = value["refresh_token"].as_str().filter(|s| !s.is_empty() && s.len() <= 4096) {
+        client.refresh_token = rotated.into();
+        store("tasks-account.dpapi", &client)?;
+    }
+    let snapshot = download_tasks(&access)?;
+    store("tasks.dpapi", &snapshot)?;
+    *TASKS_CACHE.lock().unwrap() = None;
+    Ok(snapshot.tasks)
+}
+
+/// Local disconnect keeps Calendar authorization intact; revoking a shared Google OAuth grant could remove its scopes.
+pub fn disconnect_tasks() -> GResult<()> {
+    let _lock = AccountLock::acquire_for("GoogleTasks")?;
+    remove("tasks-account.dpapi")?;
+    remove("tasks.dpapi")?;
+    *TASKS_CACHE.lock().unwrap() = None;
+    Ok(())
+}
+
+pub fn refresh_tasks_if_due() {
+    if !tasks_connected() { return; }
+    let due = path("tasks.dpapi").ok().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok()).map_or(true, |age| age >= Duration::from_secs(900));
+    if due { let _ = refresh_tasks(); }
+}
+
 pub fn start_background() {
     use std::sync::atomic::{AtomicBool, Ordering};
     static STARTED: AtomicBool = AtomicBool::new(false);
@@ -543,6 +757,13 @@ pub fn start_background() {
         refresh_if_due();
         std::thread::sleep(Duration::from_secs(300));
     });
+    static TASKS_STARTED: AtomicBool = AtomicBool::new(false);
+    if !TASKS_STARTED.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(|| loop {
+            refresh_tasks_if_due();
+            std::thread::sleep(Duration::from_secs(300));
+        });
+    }
 }
 
 pub fn refresh_if_due() {
@@ -555,6 +776,35 @@ pub fn refresh_if_due() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn classifies_403_from_structured_google_reasons_only() {
+        let disabled = br#"{"error":{"errors":[{"reason":"accessNotConfigured"}],"message":"secret response text"}}"#;
+        let scope = br#"{"error":{"details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"#;
+        let quota = br#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#;
+        assert!(http_error(403, disabled).contains("API is disabled"));
+        assert!(!http_error(403, disabled).contains("secret response text"));
+        assert!(http_error(403, scope).contains("lacks the requested read-only permission"));
+        assert!(http_error(403, quota).contains("quota was exceeded"));
+        assert!(http_error(403, br#"{"error":{"message":"accessNotConfigured"}}"#).contains("reason is not recognized"));
+        assert!(http_error(403, br#"{"error":{"errors":[{"reason":"someNewReason"}]}}"#).contains("reason is not recognized"));
+    }
+    #[test] fn parses_installed_desktop_client_without_tokens() {
+        let client = parse_client(br#"{"installed":{"client_id":"example.apps.googleusercontent.com","client_secret":"desktop-secret"}}"#).unwrap();
+        assert_eq!(client.client_id, "example.apps.googleusercontent.com");
+        assert_eq!(client.refresh_token, "");
+    }
+    #[test] fn rejects_web_client_config() {
+        assert!(parse_client(br#"{"web":{"client_id":"example.apps.googleusercontent.com","client_secret":"x"}}"#).is_err());
+    }
+    #[test] fn google_tasks_cache_contains_only_incomplete_tasks_with_valid_due_dates() {
+        let incomplete = serde_json::json!({"id":"t1", "title":"Submit report", "due":"2026-02-28T00:00:00.000Z", "status":"needsAction"});
+        let completed = serde_json::json!({"id":"t2", "title":"Done", "due":"2026-02-28T00:00:00.000Z", "status":"completed"});
+        let no_due = serde_json::json!({"id":"t3", "title":"Someday", "status":"needsAction"});
+        let invalid_due = serde_json::json!({"id":"t4", "title":"Invalid", "due":"2026-02-30T00:00:00.000Z", "status":"needsAction"});
+        assert_eq!(task_from_value(&incomplete), Some(GoogleTask { title: "Submit report".into(), due_date: "2026-02-28".into(), id: "t1".into() }));
+        assert_eq!(task_from_value(&completed), None);
+        assert_eq!(task_from_value(&no_due), None);
+        assert_eq!(task_from_value(&invalid_due), None);
+    }
     #[test] fn pkce_rfc7636() {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         assert_eq!(base64url(&Sha256::digest(verifier.as_bytes())), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");

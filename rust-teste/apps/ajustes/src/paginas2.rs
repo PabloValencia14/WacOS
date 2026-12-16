@@ -146,6 +146,9 @@ pub fn transparencia_efeitos() -> Page {
     // vidro real: a tela por baixo, com refração de verdade na borda (como o Tahoe); desligado, o vidro fosco
     let mut real = toggle("Vidro real (refração)", is1("vidro_real", "1"), flag_set_rb("vidro_real"), "O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.");
     real.enabled = liquid && !reduce && !leve_on;
+    // o vidro real desenhado por um shader do Direct3D 11 (backdrop_gpu.rs no Shell); falhou, volta sozinho ao de sempre
+    let mut gpu = toggle("Vidro pela GPU (DirectX)", is1("vidro_gpu", "0"), flag_set_rb("vidro_gpu"), "Desenha o vidro real com um shader do Direct3D: a lente é calculada em cada ponto da borda, as cores se separam na beirada e o brilho ganha reflexo. Se a placa de vídeo recusar, volta sozinho ao vidro de sempre.");
+    gpu.enabled = liquid && !reduce && !leve_on && setting("vidro_real", "1") == "1";
     let mut refr = slider("Refração nas bordas", 0.0, 1.0, || num("liquid_refracao", "0.6"), set_num2("liquid_refracao"), "Nenhum", "Forte");
     refr.enabled = liquid && !reduce;
     refr.has_def = true;
@@ -211,12 +214,12 @@ pub fn transparencia_efeitos() -> Page {
         }
     }
     if liquid && !reduce && leve_on {
-        p.groups.push(g(vec![mat, lg, real, note("O Modo leve está ligado e deixa o vidro fosco. Para usar o vidro real, mude o Modo leve para Desligado, em Desempenho, mais abaixo."), refr, fio, redo], "Vidro", sub));
+        p.groups.push(g(vec![mat, lg, real, gpu, note("O Modo leve está ligado e deixa o vidro fosco. Para usar o vidro real, mude o Modo leve para Desligado, em Desempenho, mais abaixo."), refr, fio, redo], "Vidro", sub));
     } else if reduce {
         // issue #140: as opções de vidro ficam cinza; aqui diz por quê
-        p.groups.push(g(vec![mat, lg, note("\"Reduzir transparência\" está ligado, mais abaixo: ele deixa o vidro quase opaco e trava o Liquid Glass e o vidro real. Desligue para mudar estas opções."), real, refr, fio, redo], "Vidro", sub));
+        p.groups.push(g(vec![mat, lg, note("\"Reduzir transparência\" está ligado, mais abaixo: ele deixa o vidro quase opaco e trava o Liquid Glass e o vidro real. Desligue para mudar estas opções."), real, gpu, refr, fio, redo], "Vidro", sub));
     } else {
-        p.groups.push(g(vec![mat, lg, real, refr, fio, redo], "Vidro", sub));
+        p.groups.push(g(vec![mat, lg, real, gpu, refr, fio, redo], "Vidro", sub));
     }
     let red = toggle("Reduzir transparência", is1("reduzir_transparencia", "0"), flag_set_rb("reduzir_transparencia"), "Deixa o vidro quase opaco (e desliga o Liquid Glass).");
     let mut tint = slider("Transparência do vidro", 0.0, 1.0, || num("vidro_tinta", "0.5"), set_num2("vidro_tinta"), "Transparente", "Opaco");
@@ -390,6 +393,7 @@ pub fn inteligencia() -> Page {
             }
         }
     }
+    rows.push(toggle("Sons da Siri e do Spotlight", is1("siri_sons", "0"), flag_set("siri_sons"), "Toca efeitos sonoros ao abrir ou usar a Siri e o Spotlight (usa sons\\siri\\*.wav se presentes)."));
     p.groups.push(g(rows, "Siri", &nota));
     {
         // issue #38: instruções personalizadas (o que a Siri sabe sobre você e como responder), num .txt editável
@@ -422,6 +426,19 @@ fn show_hide(label: &str, key: &'static str, def: &'static str, icon: u16, color
     r.icon_color = color;
     r
 }
+/// o Foco na barra, como no Mac: sempre, só quando ativo ou nunca
+fn foco_na_barra() -> Row {
+    const V: [&str; 3] = ["1", "ativo", "0"];
+    let mut r = popup(
+        "Foco",
+        &["Mostrar na Barra de Menus", "Mostrar Quando Ativo", "Não Mostrar na Barra de Menus"],
+        || V.iter().position(|v| *v == setting("barra_foco", "1")).unwrap_or(0) as i32,
+        |i| set_setting("barra_foco", V[(i as usize).min(2)]),
+    );
+    r.icon = 0xE708;
+    r.icon_color = C_PURPLE;
+    r
+}
 fn with_icon(mut r: Row, icon: u16, color: u32) -> Row {
     r.icon = icon;
     r.icon_color = color;
@@ -450,8 +467,10 @@ pub fn central_controle() -> Page {
         show_hide("Som", "barra_som", "0", 0xE767, C_PURPLE),
         show_hide("Spotlight", "barra_spotlight", "1", 0xE721, C_GRAY),
         show_hide("Siri", "barra_siri", "1", 0xE720, C_PURPLE),
+        foco_na_barra(),
         // a sigla do idioma do teclado (TR, EN...) na barra: o Shell já lia barra_teclado, só faltava a opção aqui
         show_hide("Teclado", "barra_teclado", "1", 0xE765, C_GRAY),
+        show_hide("Teclado de toque do Windows", "barra_teclado_toque", "0", 0xE765, C_GRAY),
     ], "Módulos da Central de Controle", "Estes módulos ficam na Central de Controle. Você pode escolher quando eles também aparecem na barra de menus."));
     // pedido do Discord (alipp): um controle de brilho para cada tela no detalhe da Tela; desligado por padrão
     p.groups.push(g(vec![with_icon(toggle("Brilho de cada tela", is1("cc_brilho_por_monitor", "0"), flag_set("cc_brilho_por_monitor"), "Com mais de uma tela, o módulo Tela da Central de Controle mostra um controle de brilho para cada uma (as que aceitam DDC/CI e a tela do notebook)."), 0xE706, C_BLUE)], "Tela", ""));
@@ -570,27 +589,9 @@ fn barra_menus() -> Page {
     p.groups.push(g(barra, "Barra de Menus", ""));
     p.groups.push(g0(vec![clock, formato, segundos, temp]));
     p.groups.push(g(vec![tray, tray_style, tray_gray, bar_color, kb_label, bar_glass], "", "Ícones que os aplicativos põem na área de notificação do Windows."));
-    p.groups.push(g(vec![uso("CPU", "barra_cpu", 0xE950), uso("GPU", "barra_gpu", 0xE7F4), uso("Memória", "barra_memoria", 0xE964), uso("Disco", "barra_disco", 0xEDA2)], "Uso do Sistema", "Mostra o uso em porcentagem na barra de menus, atualizado a cada segundo. O disco é o espaço ocupado no disco do Windows. Clique para abrir o Monitor de Atividade."));
+    p.groups.push(g(vec![uso("CPU", "barra_cpu", 0xE950), uso("GPU", "barra_gpu", 0xE7F4), uso("Memória", "barra_memoria", 0xE964), uso("Disco", "barra_disco", 0xEDA2), uso("Rede", "barra_rede", 0xE968)], "Uso do Sistema", "Mostra o uso em porcentagem na barra de menus, atualizado a cada segundo. O disco é o tempo em que o disco está ocupado, como no Gerenciador de Tarefas. A rede mostra a velocidade de entrada (↓) e de saída (↑). Clique para abrir o Monitor de Atividade."));
     // o tempo na barra de menus (pedido do Discord; desligado por padrão), com os dados do widget Tempo
     p.groups.push(g(vec![with_icon(toggle("Tempo", is1("barra_clima", "0"), flag_set("barra_clima"), ""), 0xE753, C_BLUE), with_icon(toggle("Ícones coloridos no painel", not0("clima_painel_cor", "1"), flag_set("clima_painel_cor"), ""), 0xE790, C_GRAY)], "Tempo na Barra de Menus", "Mostra o tempo e a temperatura de agora na barra de menus, no local do app Tempo. Clique para abrir o Tempo."));
-    // uso do Claude Code e do Codex, lido dos logs deles no PC; desligado por padrão. As outras opções só valem com ele
-    let ia_on = setting("barra_ia", "0") == "1";
-    let ia_estilo = with_icon(popup("Rótulo na barra de menus", &["Texto e porcentagem", "Só as porcentagens", "Só o ícone"], || match setting("barra_ia_estilo", "nomes").as_str() {
-        "porcentagens" => 1,
-        "icone" => 2,
-        _ => 0,
-    }, |i| set_setting("barra_ia_estilo", match i {
-        1 => "porcentagens",
-        2 => "icone",
-        _ => "nomes",
-    })), 0xE8C1, C_GRAY);
-    let ia_5h = with_icon(toggle("Mostrar a cota de 5 horas", not0("barra_ia_5h", "1"), flag_set("barra_ia_5h"), ""), 0xE916, C_GRAY);
-    let ia_semana = with_icon(toggle("Mostrar a cota semanal", not0("barra_ia_semana", "1"), flag_set("barra_ia_semana"), ""), 0xE787, C_GRAY);
-    let mut ia_rows = vec![with_icon(toggle("Uso de IA", is1("barra_ia", "0"), flag_set_rb("barra_ia"), ""), 0xE945, C_PURPLE), ia_estilo, ia_5h, ia_semana];
-    for r in ia_rows.iter_mut().skip(1) {
-        r.enabled = ia_on;
-    }
-    p.groups.push(g(ia_rows, "Uso de IA na Barra de Menus", "Mostra quanto o Claude Code e o Codex estão gastando: tokens por segundo, as últimas 24 horas, as sessões e os limites. Lido só dos arquivos deles neste PC; nada é enviado pela rede. O Codex informa os próprios limites; o Claude Code não, então o Claude aparece só com os tokens."));
     p
 }
 
@@ -731,13 +732,70 @@ pub fn ilha_dinamica() -> Page {
         // a capa pela internet (01/12/2026: o Spotify às vezes não manda a capa para o Windows)
         ilha.push(toggle("Buscar a capa na internet", is1("ilha_capa_busca", "1"), flag_set_rb("ilha_capa_busca"), "Quando o app não manda a capa da música, a ilha procura pelo nome da faixa e do artista na busca do iTunes."));
         ilha.push(toggle("Avisar “Copiado” ao copiar", is1("ilha_copiado", "1"), flag_set_rb("ilha_copiado"), "Um aviso rápido na ilha quando você copia um texto, uma imagem ou arquivos."));
+        // o Claude Code trabalhando e o uso dele (tokens e custo estimado), lidos só dos arquivos locais do Claude Code
+        ilha.push(toggle("Mostrar o Claude na ilha", is1("ilha_claude", "0"), flag_set_rb("ilha_claude"), "Enquanto o Claude Code (no terminal ou no app Claude) trabalha, a ilha mostra a estrela do Claude girando. Aberta, a aba Claude mostra os tokens da sessão, da janela de 5 horas e do dia, com o custo estimado pelo preço da API. Só lê os arquivos do Claude Code neste PC; nada sai daqui."));
+        ilha.push(toggle("AI Quotas in the island", not0("ilha_ia_uso", "1"), flag_set_rb("ilha_ia_uso"), "Shows Antigravity, Codex, Claude, and OpenCode quotas and usage in the notch (from T3 Code and local logs)."));
         ilha.push(toggle("Mascote na ilha", is1("ilha_mascote", "0"), flag_set_rb("ilha_mascote"), "Um bichinho que mora na ilha: pisca e olha em volta quando ela está parada e, com o assistente de voz, ouve, pensa e fala junto com a resposta."));
+        ilha.push(toggle("Integrar com iSla (Live Activities)", is1("ilha_isla_ponte", "0"), flag_set_rb("ilha_isla_ponte"), "Envia timers, downloads e notificações da ilha para o iSla via IPC local (127.0.0.1:47821, protocolo aberto MIT). Desligado por padrão."));
+        if setting("ilha_isla_ponte", "0") == "1" {
+            ilha.push(toggle("Ceder o topo quando o iSla estiver ativo", is1("ilha_isla_ceder", "0"), flag_set_rb("ilha_isla_ceder"), "Oculta a Ilha Dinâmica do WacOS automaticamente enquanto o iSla estiver respondendo, evitando sobreposição."));
+        }
     }
     // issue #40: com a ilha desligada (ou "Só quando houver algo"), aparece na Estante ao arrastar um arquivo até o topo
     if !on || setting("ilha_estilo", "notch") == "notificacao" {
         ilha.push(toggle("Mostrar ao arrastar arquivos", is1("ilha_arrastar", "1"), flag_set_rb("ilha_arrastar"), "Arraste um arquivo até o topo da tela e a ilha aparece aberta na Estante, mesmo quando ela não fica à mostra."));
     }
-    p.groups.push(g(ilha, "Ilha Dinâmica", ""));
+    if on {
+        ilha.push(toggle("Animated background", is1("ilha_fundo_animado", "1"), flag_set_rb("ilha_fundo_animado"), ""));
+        ilha.push(slider("Notch sound volume", 0.0, 100.0, || num("ilha_sons_volume", "80"), |v| set_setting("ilha_sons_volume", &format!("{}", v.round() as i32)), "0%", "100%"));
+        ilha.push(slider("Assistant voice volume", 0.0, 100.0, || num("ilha_ia_volume", "100"), |v| set_setting("ilha_ia_volume", &format!("{}", v.round() as i32)), "0%", "100%"));
+        ilha.push(toggle("Flow integration", is1("ilha_flow", "1"), flag_set_rb("ilha_flow"), ""));
+        ilha.push(toggle("T3 Code integration", is1("ilha_t3", "1"), flag_set_rb("ilha_t3"), ""));
+    }
+    let mut groups: [Vec<Row>; 7] = std::array::from_fn(|_| Vec::new());
+    for mut row in ilha {
+        let has = |labels: &[&str]| labels.iter().any(|label| row.label == *label || row.label == tr(label));
+        let group = if has(&["Ilha Dinâmica", "Estilo", "Tamanho ao abrir", "Design do painel", "Tema do painel", "Contorno claro", "Fundo de vidro", "Animated background", "Mascote na ilha"]) { 0 }
+        else if has(&["Distância do topo", "Tamanho da ilha", "Monitor", "Mostrar com a barra de menus oculta"]) { 1 }
+        else if has(&["Abrir ao passar o ponteiro", "Gestos do notch", "Fechar o notch com gesto para cima", "Distância do gesto", "Mostrar ao arrastar arquivos"]) { 2 }
+        else if has(&["Mostrar controles de avanço e retrocesso de 15 segundos", "Mostrar botão de letras", "Mostrar botão de volume", "Mostrar seletor de saída de áudio", "Buscar a capa na internet"]) { 4 }
+        else if has(&["Google Calendar", "Flow integration", "T3 Code integration"]) { 5 }
+        else if has(&["Mostrar notificações na ilha", "Sons da Ilha", "Mostrar o volume na ilha", "Avisar “Copiado” ao copiar", "Notch sound volume", "Assistant voice volume"]) { 6 }
+        else { 3 };
+        if comum::idioma::code() == "es" {
+            if row.label == "Mascote na ilha" || row.label == tr("Mascote na ilha") {
+                row.label = "Mascota de la isla".into();
+                row.detail = "Se anima en reposo y durante las respuestas del asistente.".into();
+            }
+        }
+        groups[group].push(row);
+    }
+    let labels = ["Appearance", "Position and size", "Interaction", "Idle content and devices", "Music", "Integrations", "Notifications and sound"];
+    for (rows, label) in groups.into_iter().zip(labels) {
+        if !rows.is_empty() { p.groups.push(g(rows, label, "")); }
+    }
+    if on {
+        let mut pages = Vec::new();
+        for name in ["Conversa", "Memória", "Tarefas", "Lembretes", "Hábitos", "Rotinas", "Timer", "Copiados", "Estante", "Meu PC", "Controles", "Personalizar", "Vozes", "Temas", "Guia", "Flow", "T3 Code"] {
+            pages.push(toggle(name, move || !setting("ilha_ocultas", "").split('|').any(|item| item == name), move |show| {
+                let value = setting("ilha_ocultas", "");
+                let mut items: Vec<&str> = value.split('|').filter(|item| !item.is_empty() && *item != name).collect();
+                if !show { items.push(name); }
+                set_setting("ilha_ocultas", &items.join("|"));
+            }, ""));
+        }
+        p.groups.push(g(pages, "Visible pages", ""));
+        let mut controls = Vec::new();
+        for (key, name) in [("wifi", "Wi-Fi"), ("bt", "Bluetooth"), ("foco", "Foco"), ("escuro", "Modo Escuro"), ("tela", "Tela"), ("som", "Som"), ("musica", "Tocando Agora")] {
+            controls.push(toggle(name, move || !setting("ilha_cc_ocultos", "").split(',').any(|item| item == key), move |show| {
+                let value = setting("ilha_cc_ocultos", "");
+                let mut keys: Vec<&str> = value.split(',').filter(|item| !item.is_empty() && *item != key).collect();
+                if !show { keys.push(key); }
+                set_setting("ilha_cc_ocultos", &keys.join(","));
+            }, ""));
+        }
+        p.groups.push(g(controls, "Visible controls", ""));
+    }
     // a aparência do mascote (também em Personalizar, no painel da ilha): as mudanças aparecem na hora no topo da tela
     if setting("ilha_mascote", "0") == "1" && (on || setting("ilha_ia", "0") == "1") {
         const TIPOS: [&str; 10] = ["feijao", "jarvis", "gato", "cachorro", "coelho", "panda", "raposa", "crocodilo", "peixe", "sapo"];

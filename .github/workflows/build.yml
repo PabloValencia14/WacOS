@@ -55,6 +55,9 @@ jobs:
       - name: Test core library
         run: cargo test --locked -p wacos-comum
 
+      - name: Test shell
+        run: cargo test --locked -p wacos-shell
+
       - name: Build DLLs (64-bit)
         run: cargo build --locked --profile dll -p wacos-janelas -p wacos-dialogo
 

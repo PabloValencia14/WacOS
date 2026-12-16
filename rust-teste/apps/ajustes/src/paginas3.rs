@@ -119,8 +119,6 @@ pub fn personalizar_dock() -> Page {
         ind,
         // issue #444: o ponto do Mac é pequeno demais para alguns
         popup("Tamanho do indicador", &["Normal", "Grande"], || (setting("dock_indicador_tamanho", "normal") == "grande") as i32, |i| set_setting("dock_indicador_tamanho", if i == 1 { "grande" } else { "normal" })),
-        flag("Mostrar indicadores de aplicativos abertos", "indicadores", "1", ""),
-        flag("Animar aplicativos ao abrir", "animar_abertura", "1", ""),
         flag("Pular quando chega uma notificação", "pulo_notificacao", "1", ""),
         // opt-in: curva de ampliação suave (smoothstep com espaçamento pela integral exata) e saltos que terminam no chão
         flag("Física do Dock como no Mac", "dock_fisica", "0", "Ampliação mais suave e saltos que sempre terminam no chão."),
@@ -236,6 +234,19 @@ pub fn personalizar_dock() -> Page {
     }))])));
     p
 }
+pub fn personalizar_palco() -> Page {
+    let mut p = Page::default();
+    p.groups.push(g(vec![
+        flag(&tr_pick("Mostrar apps recentes", "Show Recent Applications"), "palco_recentes", "1", &tr_pick("Desligado: a faixa oculta automaticamente e desliza ao encostar na borda da tela.", "Off: auto-hides the strip and slides it in when your pointer hits the screen edge.")),
+        flag(&tr_pick("Mostrar itens na Mesa", "Show Desktop Items"), "palco_mesa_icones", "1", &tr_pick("Desligado: oculta os ícones da mesa enquanto o Organizador Visual está ativo (reaparecem ao clicar no papel de parede).", "Off: hides desktop icons while Stage Manager is active (they reappear when clicking the wallpaper).")),
+    ], &tr_pick("Faixa e Área de Trabalho", "Strip & Desktop"), ""));
+    p.groups.push(g(vec![
+        popup_v(&tr_pick("Mostrar janelas de um aplicativo", "Show windows from an application"), vec![tr_pick("Todas de Uma Vez", "All at Once"), tr_pick("Uma de Cada Vez", "One at a Time")], || if setting("palco_janelas", "todas") == "uma" { 1 } else { 0 }, |i| set_setting("palco_janelas", if i == 1 { "uma" } else { "todas" })),
+        popup_v(&tr_pick("Visual e animações", "Visuals & animations"), vec![tr_pick("macOS 3D e voo (GPU)", "macOS 3D & Fly (GPU)"), tr_pick("Clássico 2D (DWM)", "Classic 2D (DWM)")], || if setting("palco_visual", "classico") == "classico" { 1 } else { 0 }, |i| set_setting("palco_visual", if i == 1 { "classico" } else { "macos" })),
+        note(&tr_pick("Arraste um cartão para o palco (ou use Shift+Clique) para agrupar apps; clique com o botão direito num cartão para separar grupos.", "Drag a card onto the stage (or Shift+Click) to group apps; right-click any card to split groups.")),
+    ], &tr_pick("Janelas e Visual", "Windows & Visuals"), ""));
+    p
+}
 pub fn personalizar_mesa() -> Page {
     let mut p = Page::default();
     let tam = def(slider("Tamanho dos ícones", 16.0, 128.0, || num_setting("mesa_icone_tamanho", 64.0), set_num("mesa_icone_tamanho"), "Pequeno", "Grande"), 64.0);
@@ -248,6 +259,7 @@ pub fn personalizar_mesa() -> Page {
         txt,
         flag1("Alinhar à grade", "mesa_grade", "0"),
         toggle("Usar Pilhas", || setting("mesa_pilhas", "0") == "1", |on| set_setting("mesa_pilhas", if on { "1" } else { "0" }), "Agrupa os arquivos da mesa por tipo."),
+        flag("Nome escuro em papel de parede claro", "mesa_nome_escuro", "1", "Desligado, o nome fica sempre branco com sombra, como no Mac."),
     ], "Ícones da Mesa", ""));
     // GitHub #10: como no Finder do Mac (Ajustes > Geral > Mostrar estes itens na mesa)
     p.groups.push(g(vec![
@@ -353,9 +365,18 @@ pub fn mesa_dock() -> Page {
     barra.enabled = matches!(setting("ocultar", "0").as_str(), "1" | "inteligente");
     // issue #8: a janela minimizada vai para o ícone do app
     let min_icon = flag1("Minimizar janelas no ícone do aplicativo", "dock_minimizar_no_icone", "0");
+    // pedido: fechar o app com o botão do meio do rato, desligado por padrão
+    let meio_fecha = flag("Fechar o app com o botão do meio", "dock_meio_fecha", "0", "Desligado, o botão do meio abre uma janela nova do app.");
     // Discord (Mahdi): "Minimizar janelas usando" do Mac: o gênio ou a escala (a janela encolhe sem deformar)
     let mut min_efeito = popup("Minimizar janelas usando", &["Efeito gênio", "Efeito escala"], || if setting("minimizar_efeito", "genio") == "escala" { 1 } else { 0 }, |i| set_setting("minimizar_efeito", if i == 1 { "escala" } else { "genio" }));
     min_efeito.enabled = setting("genio", "1") == "1";
+    // como o macOS: o que o duplo clique na barra de título faz (titulo_duplo; o padrão é o zoom de sempre)
+    let titulo_duplo = popup("Clicar duas vezes na barra de título de uma janela para", &["Preencher", "Zoom", "Minimizar", "Não Fazer Nada"], || match setting("titulo_duplo", "zoom").as_str() {
+        "preencher" => 0,
+        "minimizar" => 2,
+        "nada" => 3,
+        _ => 1,
+    }, |i| set_setting("titulo_duplo", ["preencher", "zoom", "minimizar", "nada"][i.min(3) as usize]));
     // Discord (Mahdi): a duração do gênio/escala e de abrir, fechar e ampliar janelas (em %: 100 = normal, 200 = o dobro)
     let mut velocidade = def(slider("Velocidade das animações", 50.0, 200.0, || num_setting("anim_velocidade", 100.0), set_num("anim_velocidade"), "Rápida", "Lenta"), 100.0);
     velocidade.enabled = setting("reduzir_movimento", "0") != "1";
@@ -381,7 +402,7 @@ pub fn mesa_dock() -> Page {
     let pers = link("Personalizar o Dock…", || push_page("Personalizar o Dock", personalizar_dock), 0, 0);
     let mut linhas = vec![dock];
     if dock_on {
-        linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito, min_icon, anim, velocidade, ind, previa, previa_tam, previa_atraso, limites, dl, mesa_btn, pers]);
+        linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito, titulo_duplo, min_icon, meio_fecha, anim, velocidade, ind, previa, previa_tam, previa_atraso, limites, dl, mesa_btn, pers]);
     }
     p.groups.push(g(linhas, "Dock", ""));
     // como no macOS 15/26 (Mesa e Dock > Área de Trabalho e Organizador Visual)
@@ -437,11 +458,14 @@ pub fn mesa_dock() -> Page {
         }, ""),
         flag1("Manter os cantos arredondados ao maximizar", comum::ampliacao::CANTOS_AO_MAXIMIZAR, "0"),
         // issue #4: como no Mac, o Finder fica no Alt+Tab mesmo sem janela
-        flag("Mostrar o Finder no Alt+Tab mesmo sem janelas", "seletor_finder", "1", ""),
+        flag("Mostrar o Finder no Alt+Tab mesmo sem janelas", "seletor_finder", "0", ""),
         uri("Navegador padrão", "ms-settings:defaultapps", 0, 0),
     ], "Janelas", ""));
     // Organizador Visual (Stage Manager)
-    p.groups.push(g(vec![flag1("Organizador Visual", "organizador", "0")], "", "Os outros apps ficam numa faixa à esquerda; clique numa miniatura para trazer o app."));
+    p.groups.push(g(vec![
+        flag1("Organizador Visual", "organizador", "0"),
+        link(&tr_pick("Personalizar Organizador Visual…", "Customize Stage Manager…"), || push_page(&tr_pick("Organizador Visual", "Stage Manager"), personalizar_palco), 0, 0),
+    ], "Organizador Visual", "Os outros apps ficam numa faixa lateral; clique ou arraste uma miniatura para trazer ou agrupar apps."));
     // Cantos Ativos (como no Mac): uma ação por canto da tela; o Shell lê canto_se/sd/ie/id
     const VALS: [&str; 11] = ["nada", "mission", "janelas", "mesa", "launchpad", "notificacoes", "central", "spotlight", "bloquear", "tela", "nota"];
     const NAMES: [&str; 11] = ["Nada", "Mission Control", "Janelas do Aplicativo", "Mesa", "Launchpad", "Central de Notificações", "Central de Controle", "Spotlight", "Bloquear Tela", "Descansar a Tela", "Nota Rápida"];
@@ -708,8 +732,108 @@ pub fn spotlight() -> Page {
     p.groups.push(g(vec![atalho], "Teclado", "Com Alt+Espaço ou Ctrl+Espaço, o Win+Espaço volta a trocar o idioma do teclado no Windows."));
     // o Spotlight do Mac tem "Ajudar a melhorar a busca" e as sugestões da web; no WacOS, as do Google (spotlight_google)
     p.groups.push(g0(vec![toggle("Sugestões da web", || setting("spotlight_google", "1") == "1", |on| set_setting("spotlight_google", if on { "1" } else { "0" }), "O que você digita vai para o Google para sugerir pesquisas")]));
+    p.groups.push(g(
+        palavras_chave(),
+        &tr_pick("Atalhos de Palavra-Chave", "Keyword Shortcuts"),
+        &tr_pick("Digite a palavra no Spotlight e aperte Tab: \"kl\" + Tab + \"chrome\" lista os processos do Chrome para encerrar. Escolha a ação de cada palavra.", "Type the word in Spotlight and press Tab: \"kl\" + Tab + \"chrome\" lists the Chrome processes to kill. Pick the action for each word."),
+    ));
     p.groups.push(g(vec![uri("Permissões de Pesquisa", "ms-settings:search-permissions", 0xE721, C_GRAY), uri("Pesquisa no Windows (Indexação)", "ms-settings:cortana-windowssearch", 0xE8B7, C_BLUE)], "Resultados da Pesquisa", "O Spotlight usa o índice de pesquisa do Windows para achar arquivos."));
     p
+}
+
+// os atalhos de palavra-chave do Spotlight (comum::palavras): uma linha por palavra, com a ação num menu
+fn atalhos_kw() -> Vec<palavras::Atalho> {
+    palavras::ler(&setting(palavras::CHAVE, palavras::PADRAO))
+}
+fn grava_kw(l: &[palavras::Atalho]) {
+    set_setting(palavras::CHAVE, &palavras::gravar(l));
+    rebuild();
+}
+/// "Pesquisar num site": pede o endereço, com {q} onde entra o texto digitado
+fn pede_url_kw(palavra: String, atual: String) {
+    let pre = if atual.is_empty() { "https://www.example.com/search?q={q}".to_string() } else { atual };
+    crate::ask_text(
+        &format!("{} \u{201C}{}\u{201D}", tr_pick("Site do atalho", "Website for"), palavra),
+        &tr_pick("Endereço da pesquisa do site. {q} vira o texto digitado no Spotlight.", "The site's search address. {q} becomes the text typed in Spotlight."),
+        &tr_pick("OK", "OK"),
+        false,
+        Rc::new(move |u: String| {
+            let u = u.trim().to_string();
+            if u.is_empty() {
+                return;
+            }
+            let mut l = atalhos_kw();
+            if let Some(a) = l.iter_mut().find(|a| a.palavra == palavra) {
+                a.acao = palavras::Acao::Url;
+                a.arg = u;
+            }
+            grava_kw(&l);
+        }),
+        &pre,
+    );
+}
+fn palavras_chave() -> Vec<Row> {
+    let mut opts: Vec<String> = palavras::ACOES.iter().map(|a| a.nome()).collect();
+    opts.push(tr_pick("Remover atalho", "Remove shortcut"));
+    let mut rows: Vec<Row> = atalhos_kw()
+        .into_iter()
+        .map(|at| {
+            let (pg, ps) = (at.palavra.clone(), at.palavra.clone());
+            let mut r = popup_v(
+                &at.palavra,
+                opts.clone(),
+                move || atalhos_kw().iter().find(|a| a.palavra == pg).and_then(|a| palavras::ACOES.iter().position(|x| *x == a.acao)).map(|i| i as i32).unwrap_or(0),
+                move |i| {
+                    let mut l = atalhos_kw();
+                    let Some(pos) = l.iter().position(|a| a.palavra == ps) else { return };
+                    match palavras::ACOES.get(i.max(0) as usize).copied() {
+                        None => {
+                            l.remove(pos);
+                            grava_kw(&l);
+                        }
+                        Some(palavras::Acao::Url) => pede_url_kw(ps.clone(), l[pos].arg.clone()),
+                        Some(a) => {
+                            l[pos].acao = a;
+                            l[pos].arg.clear();
+                            grava_kw(&l);
+                        }
+                    }
+                },
+            );
+            if at.acao == palavras::Acao::Url {
+                r.detail = at.arg.clone();
+            }
+            r
+        })
+        .collect();
+    rows.push(button(
+        &tr_pick("Novo atalho", "New shortcut"),
+        &tr_pick("Adicionar\u{2026}", "Add\u{2026}"),
+        || {
+            crate::ask_text(
+                &tr_pick("Nova palavra-chave", "New keyword"),
+                &tr_pick("Uma palavra curta, sem espaços (ex.: \"tr\"). Depois escolha a ação dela na lista.", "A short word with no spaces (e.g. \"tr\"). Then pick its action in the list."),
+                &tr_pick("Adicionar", "Add"),
+                false,
+                Rc::new(|t: String| {
+                    let w = t.trim().to_lowercase();
+                    let mut l = atalhos_kw();
+                    if !palavras::palavra_valida(&w) || l.iter().any(|a| a.palavra == w) {
+                        return;
+                    }
+                    l.push(palavras::Atalho { palavra: w, acao: palavras::Acao::Google, arg: String::new() });
+                    grava_kw(&l);
+                }),
+                "",
+            );
+        },
+        "",
+    ));
+    rows.push(button(&tr_pick("Atalhos padrão", "Default shortcuts"), &tr_pick("Restaurar", "Restore"), || {
+        set_setting(palavras::CHAVE, palavras::PADRAO);
+        rebuild();
+    }, "kl, gg, yt, wiki, run, ai"));
+    rows
 }
 
 // ================= Imagem de Fundo
@@ -736,6 +860,7 @@ fn add_photo() {
 struct Item {
     path: String,
     label: String,
+    dark: Option<String>, // par claro/escuro: path = versão clara, dark = escura (papel de parede dinâmico)
 }
 #[derive(Clone)]
 struct Sec {
@@ -758,6 +883,55 @@ fn list_images(dir: &str) -> Vec<String> {
     v.sort();
     v
 }
+// tira "light"/"dark"/"white" do nome: devolve (nome base, é_escuro) se o nome tem a marca
+fn variant_of(stem: &str) -> Option<(String, bool)> {
+    let low = stem.to_lowercase();
+    for (tok, dark) in [("dark", true), ("light", false), ("white", false)] {
+        if let Some(i) = low.find(tok) {
+            let base = format!("{}{}", &low[..i], &low[i + tok.len()..]);
+            let base: String = base.chars().filter(|c| c.is_alphanumeric()).collect();
+            return Some((base, dark));
+        }
+    }
+    None
+}
+// duas imagens do mesmo nome, uma clara e uma escura, viram um só quadro (papel de parede dinâmico)
+fn pair_up(items: Vec<Item>) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    let mut used = vec![false; items.len()];
+    for i in 0..items.len() {
+        if used[i] || items[i].path.starts_with('*') {
+            continue;
+        }
+        let v = variant_of(&file_stem(&items[i].path));
+        let mut item = items[i].clone();
+        if let Some((base, dark)) = v {
+            if let Some(j) = (0..items.len()).find(|&j| j != i && !used[j] && matches!(variant_of(&file_stem(&items[j].path)), Some((b, d)) if b == base && d != dark)) {
+                used[j] = true;
+                let (l, d) = if dark { (&items[j], &items[i]) } else { (&items[i], &items[j]) };
+                item = Item { path: l.path.clone(), label: file_stem(&l.path).to_string(), dark: Some(d.path.clone()) };
+                let lab = file_stem(&l.path);
+                let lw = lab.to_lowercase();
+                let t = ["light", "white"].iter().find_map(|k| lw.find(k).map(|i| (i, k.len())));
+                if let Some((i, n)) = t {
+                    let r = format!("{}{}", &lab[..i], &lab[i + n..]);
+                    let r = r.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+                    if !r.is_empty() {
+                        item.label = r;
+                    }
+                }
+            }
+        }
+        used[i] = true;
+        out.push(item);
+    }
+    for (i, it) in items.iter().enumerate() {
+        if it.path.starts_with('*') && !used[i] {
+            out.insert(0, it.clone());
+        }
+    }
+    out
+}
 fn build_secs() -> Vec<Sec> {
     // na pasta Pictures do perfil (fora do OneDrive); se não existir, na pasta Imagens do Windows
     let mut mac_dir = std::env::var("USERPROFILE").map(|p| format!("{p}\\Pictures\\Wallpapers macOS")).unwrap_or_default();
@@ -770,7 +944,7 @@ fn build_secs() -> Vec<Sec> {
     let (mut dyn_, mut rest) = (Vec::new(), Vec::new());
     for v in VERS {
         for (k, f) in list_images(&format!("{mac_dir}\\{v}")).into_iter().enumerate() {
-            let it = Item { path: f, label: v.into() };
+            let it = Item { path: f, label: v.into(), dark: None };
             if k == 0 {
                 dyn_.push(it);
             } else {
@@ -783,16 +957,16 @@ fn build_secs() -> Vec<Sec> {
         secs.push(Sec { title: "Papéis de Parede Dinâmicos".into(), items: Rc::new(dyn_) });
     }
     // suas fotos: as outras pastas de papel de parede (sem as do macOS); "Adicionar Foto…" é o primeiro quadro
-    let mut mine = vec![Item { path: "*adicionar*".into(), label: "Adicionar Foto…".into() }];
+    let mut mine = vec![Item { path: "*adicionar*".into(), label: "Adicionar Foto…".into(), dark: None }];
     let md = mac_dir.to_lowercase();
     for f in sys::wallpaper_choices() {
         if mac_dir.is_empty() || !f.to_lowercase().starts_with(&md) {
-            mine.push(Item { label: file_stem(&f), path: f });
+            mine.push(Item { label: file_stem(&f), path: f, dark: None });
         }
     }
-    secs.push(Sec { title: "Suas Fotos".into(), items: Rc::new(mine) });
+    secs.push(Sec { title: "Suas Fotos".into(), items: Rc::new(pair_up(mine)) });
     for c in ["Paisagem", "Cidades", "Debaixo d'Água", "Terra"] {
-        let a: Vec<Item> = list_images(&format!("{mac_dir}\\Aerials\\{c}")).into_iter().map(|f| Item { label: file_stem(&f), path: f }).collect();
+        let a: Vec<Item> = pair_up(list_images(&format!("{mac_dir}\\Aerials\\{c}")).into_iter().map(|f| Item { label: file_stem(&f), path: f, dark: None }).collect());
         if !a.is_empty() {
             secs.push(Sec { title: c.into(), items: Rc::new(a) });
         }
@@ -815,7 +989,7 @@ fn build_secs() -> Vec<Sec> {
                 _ => idioma::cap(w2),
             })
             .collect();
-        mac.push(Item { path: f, label: nice.join(" ") });
+        mac.push(Item { path: f, label: nice.join(" "), dark: None });
     }
     if !mac.is_empty() {
         secs.push(Sec { title: "Mac".into(), items: Rc::new(mac) });
@@ -878,6 +1052,7 @@ pub fn fundo() -> Page {
         }
     });
     p.groups.push(plain(head));
+    p.groups.push(g(vec![note("Dica: adicione 2 papéis de parede com o mesmo nome, um escuro e um claro (com \"dark\" e \"light\" ou \"white\" no nome, por exemplo praia-dark.jpg e praia-light.jpg). Eles viram um papel de parede dinâmico, que muda sozinho com o tema Claro ou Escuro.")], "", ""));
     if mons.len() > 1 {
         let mut opts = vec![tr("Todos os monitores")];
         for (i, m) in mons.iter().enumerate() {
@@ -936,8 +1111,15 @@ pub fn fundo() -> Page {
                 if let Some(b) = bitmap_from_file(&it.path, 256) {
                     draw_cover(c, &b, t, 6.0);
                 }
-                if it.path.eq_ignore_ascii_case(&cur2) {
+                if it.path.eq_ignore_ascii_case(&cur2) || it.dark.as_deref().map(|d| d.eq_ignore_ascii_case(&cur2)).unwrap_or(false) {
                     stroke_rr(c, inflate(t, 2.5), 8.0, c.accent, 2.5);
+                }
+                if it.dark.is_some() {
+                    // selo de dinâmico como no macOS: círculo meio cheio no canto de baixo à esquerda
+                    let (bx, by) = (t.left + 11.0, t.bottom - 11.0);
+                    fill_ellipse(c, pt(bx, by), 7.5, col(0.0, 0.0, 0.0, 0.45));
+                    stroke_rr(c, rf(bx - 5.0, by - 5.0, bx + 5.0, by + 5.0), 5.0, col(1.0, 1.0, 1.0, 0.95), 1.2);
+                    fill_rr(c, rf(bx - 5.0, by - 5.0, bx, by + 5.0), 2.5, col(1.0, 1.0, 1.0, 0.95));
                 }
                 text(c, &it.label, rf(t.left, t.bottom + 3.0, t.right, t.bottom + LABEL), &c.note_center, c.text);
             }
@@ -961,7 +1143,15 @@ pub fn fundo() -> Page {
                 add_photo();
                 return;
             }
-            sys::set_wallpaper(&items[i].path);
+            let it = &items[i];
+            if let Some(d) = &it.dark {
+                let claro = sys::theme_is_light();
+                sys::set_wallpaper(if claro { &it.path } else { d });
+                set_setting("fundo_dinamico", &format!("{}|{}", it.path, d));
+                set_setting("fundo_dyn_tema", if claro { "1" } else { "0" });
+            } else {
+                sys::set_wallpaper(&it.path);
+            }
             rebuild();
         });
         p.groups.push(Group { rows: vec![grid], boxed: false, ..Default::default() });
@@ -1059,7 +1249,145 @@ pub fn tempo_uso() -> Page {
     p
 }
 pub fn tela_bloqueada() -> Page {
-    crate::w_mac::tela_bloqueada() // o layout da Tela Bloqueada do macOS 27
+    let mut p = crate::w_mac::tela_bloqueada();
+    // Apply the selected macOS wallpaper to Windows' native lock screen. This uses the
+    // documented per-user LockScreen API and keeps Windows responsible for sign-in.
+    use crate::navigation::local;
+    let native_lock = vec![
+        button(local("Windows lock screen with macOS wallpaper", "Fondo de la pantalla de bloqueo", "Fundo da tela de bloqueio"), local("Choose Image…", "Elegir imagen…", "Escolher imagem…"), || {
+            if let Some(path) = app2d::pick_file(false, &[("Images", "*.jpg;*.jpeg;*.png;*.bmp;*.webp")], None, None) {
+                apply_native_lockscreen(path);
+            }
+        }, local("Applies the selected image through Windows. If Windows rejects the API request, its Lock Screen settings open for manual selection.", "Si Windows no puede aplicar la imagen, se abrirán sus ajustes de bloqueo.", "Se o Windows não aplicar a imagem, os ajustes de bloqueio serão abertos.")),
+        button(local("Use the current desktop wallpaper", "Usar el fondo del escritorio", "Usar o fundo da mesa"), local("Apply", "Aplicar", "Aplicar"), || {
+            let mut b = [0u16; 520];
+            unsafe { let _ = SystemParametersInfoW(SPI_GETDESKWALLPAPER, b.len() as u32, Some(b.as_mut_ptr() as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); }
+            let path = from_w(&b);
+            if !path.is_empty() && std::path::Path::new(&path).is_file() { apply_native_lockscreen(path); }
+        }, local("Uses the current WacOS desktop wallpaper, if it is an image file.", "Disponible para fondos de imagen.", "Disponível para imagens.")),
+    ];
+    p.groups.push(g(native_lock, local("Native Windows lock screen", "Fondo de bloqueo de Windows", "Fundo de bloqueio do Windows"), local("Windows retains the lock screen, Win+L behavior, and all sign-in methods. No system files are replaced.", "Conserva el inicio de sesión de Windows y el acceso con Win+L.", "Mantém o login do Windows e o atalho Win+L.")));
+    // build-63: a tela de bloqueio e de login do Mac (AuthUX), EXPERIMENTAL e desligada por padrão. Só aparece com a pasta
+    // tools\authux do pacote; ligar roda o instalar.ps1 dela como administrador (com as proteções do AuthUX), desligar o
+    // desinstalar.ps1, que devolve a tela do Windows
+    let pasta_authux = {
+        let b = crate::paginas::bin_dir();
+        let raiz = b.rsplit_once('\\').map(|x| x.0.to_string()).unwrap_or(b);
+        format!("{raiz}\\tools\\authux")
+    };
+    if std::path::Path::new(&format!("{pasta_authux}\\instalar.ps1")).exists() {
+        let pa = pasta_authux.clone();
+        let (description, compatibility, bitlocker) = match comum::idioma::code() {
+            "es" => (
+                "Sustituye las pantallas de bloqueo e inicio de sesión de Windows. Requiere permisos de administrador.",
+                "La compatibilidad depende de la compilación de Windows. El soporte para Windows 11 26H2, compilación 26340.10147 x64, es experimental. El inicio de sesión sigue sin verificarse y la instalación puede impedirte acceder. Una actualización de Windows puede romper la compatibilidad.",
+                "Si usas BitLocker, ten a mano la clave de recuperación antes de continuar.",
+            ),
+            "pt" => (
+                "Substitui as telas de bloqueio e de login do Windows. Requer permissão de administrador.",
+                "A compatibilidade depende da compilação do Windows. O suporte ao Windows 11 26H2, compilação 26340.10147 x64, é experimental. O login ainda não foi verificado e a instalação pode impedir o acesso. Uma atualização do Windows pode comprometer a compatibilidade.",
+                "Se você usa o BitLocker, tenha a chave de recuperação à mão antes de continuar.",
+            ),
+            _ => (
+                "Replaces the Windows lock and sign-in screens. Requires administrator permissions.",
+                "Compatibility depends on the Windows build. Support for Windows 11 26H2 build 26340.10147 x64 is experimental. Sign-in remains unverified and installing AuthUX can prevent you from signing in. A Windows update can break compatibility.",
+                "If you use BitLocker, have your recovery key ready before continuing.",
+            ),
+        };
+        let detail = format!("{description} {compatibility}");
+        let lock = toggle(
+            "Tela de bloqueio e de login do Mac (AuthUX)",
+            authux_instalado,
+            move |on| {
+                if on {
+                    // dois avisos antes de ativar (pedido do usuário): pode dar problema no login, e como desfazer
+                    let aviso1 = format!(
+                        "{}\n\n{compatibility}\n{bitlocker}\n\n{}",
+                        tr("ATENÇÃO: isto é experimental e pode dar problema na tela de login do Windows (tela preta, login travado, não aparecer a senha). Use por sua conta e risco."),
+                        atalhos_authux()
+                    );
+                    if app2d::message_box(&aviso1, &tr("Tela de bloqueio do Mac (experimental)"), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK {
+                        rebuild();
+                        return;
+                    }
+                    let aviso2 = tr("Último aviso: a tela de bloqueio e de login do Windows será trocada pela do Mac. Se algo der errado, você pode ficar sem conseguir entrar até usar um dos atalhos de saída. O Windows vai pedir permissão de administrador e um ponto de restauração é criado antes. Instalar mesmo assim?");
+                    if app2d::message_box(&aviso2, &tr("Instalar a tela de bloqueio do Mac?"), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK {
+                        rebuild();
+                        return;
+                    }
+                } else if app2d::message_box(&tr("A tela de bloqueio e de login do Windows volta. O Windows pede permissão de administrador."), &tr("Voltar à tela do Windows?"), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK {
+                    rebuild();
+                    return;
+                }
+                let script = format!("{pa}\\{}", if on { "instalar.ps1" } else { "desinstalar.ps1" });
+                // issue #543: o instalador recusava a versão do Windows (código 2) e a janela fechava sem dizer o porquê.
+                // Agora o código de saída é lido e, se não for 0, o fim do C:\AuthUX-backup\install.log aparece num aviso
+                std::thread::spawn(move || unsafe {
+                    use comum::windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+                    use comum::windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+                    let args = wz(&format!("-NoProfile -ExecutionPolicy Bypass -File \"{script}\""));
+                    let mut sei = SHELLEXECUTEINFOW { cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOCLOSEPROCESS, lpVerb: w!("runas"), lpFile: w!("powershell.exe"), lpParameters: pc(&args), nShow: SW_SHOWNORMAL.0, ..Default::default() };
+                    if ShellExecuteExW(&mut sei).is_err() || sei.hProcess.is_invalid() {
+                        return; // UAC recusado: nada mudou
+                    }
+                    WaitForSingleObject(sei.hProcess, INFINITE);
+                    let mut code = 0u32;
+                    let _ = GetExitCodeProcess(sei.hProcess, &mut code);
+                    let _ = CloseHandle(sei.hProcess);
+                    if code == 0 {
+                        return;
+                    }
+                    let log = std::fs::read("C:\\AuthUX-backup\\install.log").map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                    let fim: Vec<&str> = log.lines().rev().take(8).collect();
+                    let fim = fim.into_iter().rev().collect::<Vec<_>>().join("\n");
+                    let txt = format!("{} {code}\n\n{fim}", tr("A tela de bloqueio do Mac não foi instalada (nada foi mudado). Código de saída:"));
+                    let t = wz(&txt);
+                    let c = wz(&tr("Tela de bloqueio do Mac"));
+                    MessageBoxW(None, pc(&t), pc(&c), MB_OK | MB_ICONWARNING | MB_TOPMOST);
+                });
+            },
+            &detail,
+        );
+        // as saídas sempre à vista, para lembrar como desativar
+        // crédito aos autores do AuthUX (GPL-3.0), pedido do usuário
+        // o fundo da tela de bloqueio do Mac: o AuthUX lê C:\Windows\Web\Screen\macOS\personalizado.jpg (sem ele, o
+        // papel do tema). A pasta é do Windows: cada troca pede administrador
+        let editor = std::path::PathBuf::from(crate::paginas::bin_dir()).join("AuthUXAppearance.exe");
+        if editor.is_file() {
+            let lang = comum::idioma::code();
+            let (title, action) = match lang {
+                "es" => ("Fondo dinámico, reloj y animaciones", "Personalizar…"),
+                "pt" => ("Fundo dinâmico, relógio e animações", "Personalizar…"),
+                _ => ("Dynamic wallpaper, clock and motion", "Customize…"),
+            };
+            p.groups.push(g(vec![button(title, action, move || {
+                if std::process::Command::new(&editor).arg(lang).spawn().is_err() {
+                    unsafe { let _ = MessageBoxW(None, w!("AuthUXAppearance.exe"), w!("AuthUX"), MB_OK | MB_ICONERROR); }
+                }
+            }, "")], "AuthUX", ""));
+        }
+        let fundo = vec![
+            button("Fundo da tela de bloqueio", "Escolher Imagem…", || {
+                if let Some(f) = app2d::pick_file(false, &[("Imagens", "*.jpg;*.jpeg;*.png;*.bmp;*.webp")], None, None) {
+                    papel_bloqueio(Some(f));
+                }
+            }, "A imagem aparece na tela de bloqueio e de login do Mac (AuthUX). O Windows pede permissão de administrador."),
+            button("Usar o papel de parede da mesa", "Usar", || {
+                let mut b = [0u16; 520];
+                unsafe {
+                    let _ = SystemParametersInfoW(SPI_GETDESKWALLPAPER, b.len() as u32, Some(b.as_mut_ptr() as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+                }
+                let f = from_w(&b);
+                if !f.is_empty() && std::path::Path::new(&f).exists() {
+                    papel_bloqueio(Some(f));
+                }
+            }, ""),
+            button("Voltar ao fundo padrão", "Usar o Padrão", || papel_bloqueio(None), ""),
+        ];
+        p.groups.push(g(vec![lock, note(&atalhos_authux()), note(&tr("Feita sobre o AuthUX, projeto de código aberto da World Windows Federation e seus contribuidores (GPL-3.0), baseado no ConsoleLogon. O código-fonte vem junto de cada versão do WacOS no GitLab."))], "Tela de Bloqueio", ""));
+        p.groups.push(g(fundo, "", ""));
+    }
+    p
 }
 pub fn privacidade() -> Page {
     crate::w_priv::pagina() // cada permissão com a lista de apps, como no Mac
@@ -1144,7 +1472,7 @@ fn escolher_pasta_captura() -> Option<String> {
         Some(s)
     }
 }
-pub fn teclado() -> Page {
+fn capture_settings() -> Page {
     let mut p = Page::default();
     {
         // ordem do menu: Mesa, Documentos, Imagens › Capturas de Tela, Área de Transferência, Outro Local
@@ -1175,6 +1503,17 @@ pub fn teclado() -> Page {
             note("Desligado, Win+Shift+S, Win+Shift+3, 4 e 5 voltam para a ferramenta de captura do Windows."),
         ], "Capturas de Tela", ""));
     }
+    use crate::navigation::local;
+    p.groups.push(g(vec![
+        flag1(local("Microphone", "Micrófono", "Microfone"), "captura_grabar_microfono", "0"),
+        flag1(local("System audio", "Audio del sistema", "Áudio do sistema"), "captura_grabar_audio_sistema", "0"),
+    ], local("Recording audio", "Audio de la grabación", "Áudio da gravação"),
+       local("Used for recordings started from Dynamic Island.", "Se aplica a las grabaciones iniciadas desde la isla dinámica.", "Para gravações iniciadas na Ilha Dinâmica.")));
+    p
+}
+
+pub fn teclado() -> Page {
+    let mut p = Page::default();
     p.groups.push(g0(vec![
         slider("Repetição de tecla", 0.0, 31.0, || sys::key_repeat() as f32, |v| sys::set_key_repeat(v.round() as i32), "Lenta", "Rápida"),
         slider("Atraso até repetir", 0.0, 3.0, || (3 - sys::key_delay()) as f32, |v| sys::set_key_delay(3 - v.round() as i32), "Longo", "Curto"),
@@ -1184,6 +1523,8 @@ pub fn teclado() -> Page {
     p.groups.push(g(vec![
         flag1("Atalhos do Mac para apps", "atalhos_mac", "1"),
         flag("Alt+Tab: seletor de apps do Mac", "seletor_mac", "1", ""),
+        // pedido do usuário (11/12/2026): com mais de uma tela, o seletor pode ficar preso na tela principal
+        flag("Alt+Tab: seletor só na tela principal", "seletor_tela_principal", "0", "Ligado, o seletor abre sempre no meio da tela principal, mesmo com o ponteiro em outra tela. Desligado, abre na tela onde está o ponteiro, como sempre."),
         flag("Alt+Tab: seletor do Mac também em jogos", "seletor_jogo", "1", "Desligado, com um jogo na frente o Alt+Tab usa o seletor do Windows."),
         // GitLab #12: Alt+` passa pelas janelas do app da frente, como o Cmd+` do Mac
         flag("Alt+`: alternar entre as janelas do app", "alternar_janelas_app", "1", "Alt+Shift+` volta para a janela anterior. Janelas minimizadas ficam de fora."),
@@ -1384,7 +1725,35 @@ pub fn trackpad() -> Page {
     // pedido do Discord: três dedos trocam de app direto, sem a tela do Alt+Tab (shell/src/gestos.rs); desligado por padrão
     let mut tres = flag1("Três dedos como no Mac", "gesto_tres_dedos", "0");
     tres.detail = "Deslizar três dedos para os lados troca de app sem abrir a tela do Windows; para cima abre o Mission Control e para baixo o Exposé do app. Enquanto estiver ligado, o gesto de três dedos do Windows fica desligado (volta ao desligar).".into();
-    p.groups.push(g(vec![tres], "Gestos", ""));
+    // opt-in: deslize 1:1 entre Espaços (4 dedos) e apps (3 dedos) em shell/src/espaco_slide.rs; desligado por padrão
+    let mut slide = flag1("Deslizar entre Espaços e apps com o gesto", "espaco_slide", "0");
+    slide.detail = "O gesto de quatro dedos para os lados desliza entre os Espaços acompanhando os dedos, e o de três dedos (com \"Três dedos como no Mac\") desliza entre os apps. Desligado, a troca é instantânea como antes.".into();
+    p.groups.push(g(vec![
+        tres,
+        slide,
+        toggle(
+            &tr_pick("Gestos 1:1 no trackpad para o Mission Control", "1:1 touchpad gestures for Mission Control"),
+            || setting("gestos_trackpad", "0") == "1",
+            |on| set_setting("gestos_trackpad", if on { "1" } else { "0" }),
+            &tr_pick("Deslizar para cima acompanha os dedos; funciona apenas em trackpads de precisão.", "Swipe up follows your fingers; works on Windows Precision Touchpads."),
+        ),
+        popup_v(
+            &tr_pick("Dedos para deslizar", "Swipe fingers"),
+            vec![tr_pick("3 dedos", "3 fingers"), tr_pick("4 dedos", "4 fingers")],
+            || (setting("gestos_dedos", "3") == "4") as i32,
+            |i| set_setting("gestos_dedos", if i == 1 { "4" } else { "3" }),
+        ),
+        popup_v(
+            &tr_pick("Deslizar para baixo", "Swipe down action"),
+            vec![tr_pick("Exposé do App", "App Exposé"), tr_pick("Mostrar a Mesa", "Show Desktop"), tr_pick("Nada", "Off")],
+            || match setting("gestos_baixo", "janelas").as_str() {
+                "mesa" => 1,
+                "nada" => 2,
+                _ => 0,
+            },
+            |i| set_setting("gestos_baixo", ["janelas", "mesa", "nada"][i.clamp(0, 2) as usize]),
+        ),
+    ], "Gestos", ""));
     p
 }
 pub fn impressoras() -> Page {
@@ -1439,7 +1808,15 @@ pub fn experimental() -> Page {
         }
         rebuild();
     }, "O Windows arredonda os cantos de todas as janelas com o raio do tema, inclusive no Chrome e nos apps Electron, com a borda e a sombra acompanhando. Pede permissão de administrador uma vez.");
-    p.groups.push(g(vec![tit, propria, direita, cantos, crate::excluidas::linha()], "Janelas", ""));
+    // 10/12: as maximizadas também arredondadas (o ajudante tira o teste do DWM que zera o raio delas); só com os cantos ligados
+    let mut maxi = flag1("Arredondar também as janelas maximizadas", "cantos_maximizada", "1");
+    maxi.detail = "Como no Mac, a janela que ocupa a tela toda continua com os cantos arredondados.".into();
+    let mut linhas = vec![tit, propria, direita, cantos];
+    if setting("cantos_dwm", "0") == "1" {
+        linhas.push(maxi);
+    }
+    linhas.push(crate::excluidas::linha());
+    p.groups.push(g(linhas, "Janelas", ""));
     // o Configurações do Windows trazido para cá (w_*.rs): os links ms-settings: e a janela dele viram este Ajustes
     let mut no_lugar = flag1("Abrir este Ajustes no lugar das Configurações do Windows", "ajustes_no_lugar_windows", "0");
     no_lugar.detail = "Os links para as Configurações do Windows (de apps, do Spotlight, do menu da área de trabalho) abrem a página equivalente daqui. O que só o Windows muda continua abrindo nele pelo botão \"Abrir no Windows…\".".into();
@@ -1473,95 +1850,6 @@ pub fn experimental() -> Page {
         _ => "0",
     }));
     p.groups.push(g(vec![neve], "Efeitos", "Flocos caem pela barra de menus e um monte de neve fica na borda do Dock: passe o ponteiro para empurrá-lo. Para sozinho com um jogo ou um app em tela cheia."));
-    // build-63: a tela de bloqueio e de login do Mac (AuthUX), EXPERIMENTAL e desligada por padrão. Só aparece com a pasta
-    // tools\authux do pacote; ligar roda o instalar.ps1 dela como administrador (com as proteções do AuthUX), desligar o
-    // desinstalar.ps1, que devolve a tela do Windows
-    let pasta_authux = {
-        let b = crate::paginas::bin_dir();
-        let raiz = b.rsplit_once('\\').map(|x| x.0.to_string()).unwrap_or(b);
-        format!("{raiz}\\tools\\authux")
-    };
-    if std::path::Path::new(&format!("{pasta_authux}\\instalar.ps1")).exists() {
-        let pa = pasta_authux.clone();
-        let lock = toggle(
-            "Tela de bloqueio e de login do Mac (AuthUX)",
-            authux_instalado,
-            move |on| {
-                if on {
-                    // dois avisos antes de ativar (pedido do usuário): pode dar problema no login, e como desfazer
-                    let aviso1 = format!(
-                        "{}\n\n{}\n\n{}",
-                        tr("ATENÇÃO: isto é experimental e pode dar problema na tela de login do Windows (tela preta, login travado, não aparecer a senha). Use por sua conta e risco."),
-                        tr("Só funciona no Windows 11 24H2/25H2 (64 bits); uma atualização grande do Windows pode quebrar. Se o PC usa BitLocker, tenha a chave de recuperação à mão antes."),
-                        atalhos_authux()
-                    );
-                    if app2d::message_box(&aviso1, &tr("Tela de bloqueio do Mac (experimental)"), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK {
-                        rebuild();
-                        return;
-                    }
-                    let aviso2 = tr("Último aviso: a tela de bloqueio e de login do Windows será trocada pela do Mac. Se algo der errado, você pode ficar sem conseguir entrar até usar um dos atalhos de saída. O Windows vai pedir permissão de administrador e um ponto de restauração é criado antes. Instalar mesmo assim?");
-                    if app2d::message_box(&aviso2, &tr("Instalar a tela de bloqueio do Mac?"), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK {
-                        rebuild();
-                        return;
-                    }
-                } else if app2d::message_box(&tr("A tela de bloqueio e de login do Windows volta. O Windows pede permissão de administrador."), &tr("Voltar à tela do Windows?"), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK {
-                    rebuild();
-                    return;
-                }
-                let script = format!("{pa}\\{}", if on { "instalar.ps1" } else { "desinstalar.ps1" });
-                // issue #543: o instalador recusava a versão do Windows (código 2) e a janela fechava sem dizer o porquê.
-                // Agora o código de saída é lido e, se não for 0, o fim do C:\AuthUX-backup\install.log aparece num aviso
-                std::thread::spawn(move || unsafe {
-                    use comum::windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
-                    use comum::windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-                    let args = wz(&format!("-NoProfile -ExecutionPolicy Bypass -File \"{script}\""));
-                    let mut sei = SHELLEXECUTEINFOW { cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOCLOSEPROCESS, lpVerb: w!("runas"), lpFile: w!("powershell.exe"), lpParameters: pc(&args), nShow: SW_SHOWNORMAL.0, ..Default::default() };
-                    if ShellExecuteExW(&mut sei).is_err() || sei.hProcess.is_invalid() {
-                        return; // UAC recusado: nada mudou
-                    }
-                    WaitForSingleObject(sei.hProcess, INFINITE);
-                    let mut code = 0u32;
-                    let _ = GetExitCodeProcess(sei.hProcess, &mut code);
-                    let _ = CloseHandle(sei.hProcess);
-                    if code == 0 {
-                        return;
-                    }
-                    let log = std::fs::read("C:\\AuthUX-backup\\install.log").map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-                    let fim: Vec<&str> = log.lines().rev().take(8).collect();
-                    let fim = fim.into_iter().rev().collect::<Vec<_>>().join("\n");
-                    let txt = format!("{} {code}\n\n{fim}", tr("A tela de bloqueio do Mac não foi instalada (nada foi mudado). Código de saída:"));
-                    let t = wz(&txt);
-                    let c = wz(&tr("Tela de bloqueio do Mac"));
-                    MessageBoxW(None, pc(&t), pc(&c), MB_OK | MB_ICONWARNING | MB_TOPMOST);
-                });
-            },
-            "Experimental. Troca a tela de bloqueio e de login do Windows pela do Mac. Precisa de administrador e só funciona nas versões do Windows testadas.",
-        );
-        // as saídas sempre à vista, para lembrar como desativar
-        // crédito aos autores do AuthUX (GPL-3.0), pedido do usuário
-        // o fundo da tela de bloqueio do Mac: o AuthUX lê C:\Windows\Web\Screen\macOS\personalizado.jpg (sem ele, o
-        // papel do tema). A pasta é do Windows: cada troca pede administrador
-        let fundo = vec![
-            button("Fundo da tela de bloqueio", "Escolher Imagem…", || {
-                if let Some(f) = app2d::pick_file(false, &[("Imagens", "*.jpg;*.jpeg;*.png;*.bmp;*.webp")], None, None) {
-                    papel_bloqueio(Some(f));
-                }
-            }, "A imagem aparece na tela de bloqueio e de login do Mac (AuthUX). O Windows pede permissão de administrador."),
-            button("Usar o papel de parede da mesa", "Usar", || {
-                let mut b = [0u16; 520];
-                unsafe {
-                    let _ = SystemParametersInfoW(SPI_GETDESKWALLPAPER, b.len() as u32, Some(b.as_mut_ptr() as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-                }
-                let f = from_w(&b);
-                if !f.is_empty() && std::path::Path::new(&f).exists() {
-                    papel_bloqueio(Some(f));
-                }
-            }, ""),
-            button("Voltar ao fundo padrão", "Usar o Padrão", || papel_bloqueio(None), ""),
-        ];
-        p.groups.push(g(vec![lock, note(&atalhos_authux()), note(&tr("Feita sobre o AuthUX, projeto de código aberto da World Windows Federation e seus contribuidores (GPL-3.0), baseado no ConsoleLogon. O código-fonte vem junto de cada versão do WacOS no GitLab."))], "Tela de Bloqueio", ""));
-        p.groups.push(g(fundo, "", ""));
-    }
     // BETA-TEST (27/11/2026): trocar entre o WacOS do C++ e a edição em Rust (WacOSTroca.exe). Aqui é a edição em Rust:
     // a opção aparece ligada, e desligá-la volta para o C++ (só se o C++ estiver instalado)
     let cpp = format!("{}\\Programs\\WacOS\\bin\\WacOSShell.exe", std::env::var("LOCALAPPDATA").unwrap_or_default());
@@ -1612,16 +1900,16 @@ pub fn sidebar_items() -> &'static mut Vec<SideItem> {
         it("Rede", 0xE774, C_BLUE, rede, 0, "ethernet internet ip firewall vpn proxy", "rede"),
         it(if battery { "Bateria" } else { "Energia" }, if battery { 0xE83F } else { 0xE945 }, C_GREEN, energia, 0, "energia bateria repouso suspender modo desempenho", "energia"),
         it("Geral", 0xE713, C_GRAY, geral, 1, "sobre atualização armazenamento data hora idioma início aplicativos apps instalados desinstalar windows update fuso horário região formato", "geral"),
-        it("Acessibilidade", 0xE776, C_BLUE, acessibilidade, 1, "narrador lupa legendas", "acessibilidade"),
+        it("Acessibilidade", 0xE776, C_BLUE, acessibilidade, 1, "narrador lupa legendas teclado de toque touch keyboard", "acessibilidade"),
         it("Aparência", 1, 0x1C1C1E, aparencia, 1, "tema escuro claro destaque cor", "aparencia"),
-        it("Apple Intelligence e Siri", 0xE720, C_PURPLE, inteligencia, 1, "copilot fala voz assistente", "inteligencia"),
-        it("Central de Controle", 0xE9E9, C_GRAY, central_controle, 1, "barra de menus relógio ícones microfone câmera", "central"),
-        it("Ilha Dinâmica", 0xE7F4, 0x1C1C1E, ilha_dinamica, 1, "notch ilha dinâmica música timer copiado estante", "ilha"),
         it("Mesa e Dock", 0xE7F4, 0x1C1C1E, mesa_dock, 1, "dock tamanho ampliação ocultar janelas", "dock"),
         it("Telas", 0xE706, C_BLUE, telas, 1, "monitor brilho resolução escala night shift luz noturna hdr rotação orientação display", "telas"),
-        it("Protetor de Tela", 0xE8B9, C_CYAN, protetor, 1, "proteção de tela", "protetor"),
-        it("Spotlight", 0xE721, C_GRAY, spotlight, 1, "pesquisa busca índice", "spotlight"),
+        it("Central de Controle", 0xE9E9, C_GRAY, central_controle, 1, "barra de menus relógio ícones microfone câmera teclado de toque touch keyboard", "central"),
+        it("Ilha Dinâmica", 0xE7F4, 0x1C1C1E, ilha_dinamica, 1, "notch ilha dinâmica música timer copiado estante", "ilha"),
+        it("Apple Intelligence e Siri", 0xE720, C_PURPLE, inteligencia, 1, "copilot fala voz assistente", "inteligencia"),
+        it("Spotlight", 0xE721, C_GRAY, spotlight, 1, "pesquisa busca índice atalhos palavra-chave keyword shortcuts", "spotlight"),
         it("Imagem de Fundo", 0xE771, C_TEAL, fundo, 1, "papel de parede wallpaper", "fundo"),
+        it("Protetor de Tela", 0xE8B9, C_CYAN, protetor, 1, "proteção de tela", "protetor"),
         it("Notificações", 0xEA8F, C_RED, notificacoes, 2, "avisos alertas notificações dos apps tela bloqueada dicas", "notificacoes"),
         it("Som", 0xE767, C_PINK, som, 2, "volume saída entrada alto-falante microfone mixer volume por app", "som"),
         it("Foco", 0xE708, C_INDIGO, foco, 2, "não incomodar", "foco"),
@@ -1630,9 +1918,9 @@ pub fn sidebar_items() -> &'static mut Vec<SideItem> {
         it("Privacidade e Segurança", 0xE8D7, C_BLUE, privacidade, 3, "localização câmera microfone permissões segurança contatos calendário fotos documentos anúncios publicidade diagnóstico", "privacidade"),
         it("Touch ID e Senha", 0xE928, C_PINK, senha, 3, "windows hello digital pin senha", "senha"),
         it("Usuários e Grupos", 0xE716, C_BLUE, usuarios, 3, "contas usuários", "usuarios"),
-        it("Contas de Internet", '@' as u16, C_BLUE, contas_internet, 4, "email e-mail contas", "contas"),
         it("Game Center", 0xE7FC, C_GREEN, jogos, 4, "jogos xbox", "jogos"),
         it("iCloud", 0xE753, C_CYAN, nuvem, 4, "onedrive nuvem backup", "nuvem"),
+        it("Capture & recording", 0xE722, C_RED, capture_settings, 1, "captura gravação recorte", "captura"),
         it("Teclado", 0xE765, C_GRAY, teclado, 5, "repetição teclas digitação fontes de entrada idioma do teclado layout correção ortográfica sugestões", "teclado"),
         it("Mouse", 0xE962, C_GRAY, crate::mouse::page, 5, "rastreamento clique rolagem", "mouse"),
         it("Trackpad", 0xEFA5, C_GRAY, trackpad, 5, "touchpad gestos", "trackpad"),
@@ -1640,6 +1928,10 @@ pub fn sidebar_items() -> &'static mut Vec<SideItem> {
         it("Experimental", 0xE945, C_ORANGE, experimental, 6, "experimental teste beta barra de título botões shell login", "experimental"),
         it("Conta", 0xE77B, C_GRAY, conta, 9, "conta usuário perfil", "conta"),
     ];
+    items.sort_by_key(|it| crate::navigation::position(&it.id));
+    for item in items.iter_mut() {
+        item.group = crate::navigation::position(&item.id).0 as i32;
+    }
     items
 }
 /// SF Symbol usado no Ajustes do Sequoia para cada item (nome do .svg em icones\simbolos)
@@ -1678,7 +1970,7 @@ pub fn symbol_for(label: &str) -> String {
         ("Histórico de Atividades", "clock.arrow.trianglehead.counterclockwise.rotate.90"),
         ("Contas de Trabalho ou Escola", "briefcase.fill"), ("Barra de Jogo", "gamecontroller.fill"), ("Capturas", "record.circle.fill"),
         ("Modo de Jogo", "bolt.fill"), ("Fontes de Entrada", "keyboard.fill"), ("Ditado", "microphone.fill"), ("Digitação", "keyboard"),
-        ("Toque e Gestos", "rectangle.and.hand.point.up.left.fill"),
+        ("Toque e Gestos", "rectangle.and.hand.point.up.left.fill"), ("Teclado de Toque do Windows", "keyboard.fill"),
         // vindos do Configurações do Windows (w_*.rs)
         ("Aplicativos", "square.grid.2x2.fill"), ("Aplicativos Instalados", "square.grid.2x2.fill"), ("Windows Update", "gear.badge"),
         ("Histórico de Atualizações", "clock.arrow.trianglehead.counterclockwise.rotate.90"), ("Notificações", "bell.badge.fill"),
@@ -1714,6 +2006,32 @@ fn authux_instalado() -> bool {
         RegGetValueW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\WindowsRuntime\\ActivatableClassId\\Windows.Internal.UI.Logon.Controller.LogonUX"), w!("DllPath"), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, None, Some(b.as_mut_ptr() as *mut _), Some(&mut n)).is_ok()
     };
     ok && from_w(&b).to_lowercase().contains("authux")
+}
+
+/// Apply an image through the documented per-user Windows lock-screen API.
+/// Windows continues to own authentication; failure falls back to its own settings page.
+fn apply_native_lockscreen(path: String) {
+    std::thread::spawn(move || {
+        use comum::windows::System::UserProfile::LockScreen;
+        use comum::windows::Storage::StorageFile;
+        use comum::windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+        let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
+        let result = if initialized {
+            StorageFile::GetFileFromPathAsync(&HSTRING::from(&path))
+                .and_then(|operation| operation.get())
+                .and_then(|file| LockScreen::SetImageFileAsync(&file))
+                .and_then(|operation| operation.get())
+        } else {
+            Err(comum::windows::core::Error::from_win32())
+        };
+        if initialized { unsafe { RoUninitialize(); } }
+        if result.is_err() {
+            let _ = open_uri("ms-settings:lockscreen");
+            let body = wz(&tr("Windows could not apply the image through its lock-screen API. Lock Screen settings have been opened; select the image there."));
+            let title = wz(&tr("Windows Lock Screen"));
+            unsafe { let _ = MessageBoxW(None, pc(&body), pc(&title), MB_OK | MB_ICONINFORMATION | MB_TOPMOST); }
+        }
+    });
 }
 
 /// como desativar o AuthUX (as saídas do pacote dele): no aviso de ativar e sempre embaixo da opção

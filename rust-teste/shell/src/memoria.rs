@@ -3,10 +3,8 @@
 //!    para amarelo ou vermelho compacta ajudantes ocultos do Shell. Os apps em soneca ficam sob gestão do Windows, que
 //!    pode recuperar páginas de baixa prioridade quando necessário. No vermelho abre "Forçar Encerrar" no modo de
 //!    memória, no máximo uma vez a cada 10 minutos; quem encerra é sempre o usuário.
-//! 2. App Nap (Soneca de Apps): um programa sem janela à vista há 30 s entra no modo de eficiência do Windows
-//!    (EcoQoS, timers e prioridades mais baixas). Ao voltar para a frente, todo o grupo do processo é restaurado de
-//!    imediato. A memória residente fica sob gestão do Windows: não forçamos o descarte do working set dos apps.
-//!    Ficam de fora o que toca ou grava som, o Shell, o Explorador, programas elevados e app_nap_excluir.
+//! 2. App Nap only throttles owners of explicitly minimized windows. Tray processes,
+//!    background workers, audio clients and apps with non-minimized windows stay awake.
 //! 3. Páginas paradas dos ajudantes do Shell: a cada 5 minutos vão para a memória comprimida.
 #![allow(dead_code)]
 
@@ -21,7 +19,7 @@ use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use comum::windows::Win32::Graphics::Dwm::*;
 use comum::windows::Win32::Graphics::Dxgi::IDXGIDevice3;
-use comum::windows::Win32::Graphics::Gdi::*;
+
 use comum::windows::Win32::Media::Audio::*;
 use comum::windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 use comum::windows::Win32::System::Com::*;
@@ -36,15 +34,20 @@ use crate::{log, shell, ui};
 
 const T_MEM: usize = 0x4D454D;
 const NAP_AFTER: u32 = 30000; // escondido há 30 s
+const NAP_MAX_DURATION: u32 = 600000; // acorda periodicamente para evitar throttling indefinido
+const NAP_MAX_COOLDOWN: u32 = 300000; // espera 5 min antes de voltar a adormecer
 const HELPERS_EVERY: u32 = 300000; // ajudantes: a cada 5 min
 
 #[derive(Default)]
 struct Nap {
     exe: String,
+    /// Outer window-owning process for the current app family. Volatile and rebuilt from process ancestry.
+    family_pid: u32,
     creation_time: u64,
     hidden_since: u32, // 0 = à vista
     retry_at: u32,     // a soneca falhou: só tenta de novo depois disso
     napped: bool,
+    napped_since: u32,
     wake_pending: bool,
     before: PROCESS_POWER_THROTTLING_STATE,
     had_before: bool,
@@ -56,6 +59,7 @@ struct Nap {
 struct S {
     procs: HashMap<u32, Nap>,
     ev: HWINEVENTHOOK,
+    window_events: HWINEVENTHOOK,
     level: i32,
     last_force_quit: u32,
     /// a última limpeza por pressão (GetTickCount | 1; 0 = nenhuma)
@@ -247,12 +251,35 @@ fn set_throttle(pid: u32, on: bool, n: &mut Nap) -> bool {
         }
         let mut ok_all = ok;
         if on && ok {
+            let mut memory_applied = false;
+            let mut priority_applied = false;
             if !n.had_mem_before || n.before_mem.MemoryPriority.0 > MEMORY_PRIORITY_MEDIUM.0 {
                 let med = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_MEDIUM };
-                let _ = SetProcessInformation(h, ProcessMemoryPriority, &med as *const _ as *const _, msz);
+                memory_applied = SetProcessInformation(h, ProcessMemoryPriority, &med as *const _ as *const _, msz).is_ok();
             }
             if n.before_prio == NORMAL_PRIORITY_CLASS.0 {
-                let _ = SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS);
+                priority_applied = SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS).is_ok();
+            }
+            if (memory_change_needed(n) && !memory_applied) || (priority_change_needed(n) && !priority_applied) {
+                // Do not report App Nap as active when only some of its settings were applied.
+                // Restore the captured values and keep the recovery journal if rollback is incomplete.
+                let rollback = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    ControlMask: n.before.ControlMask, StateMask: n.before.StateMask };
+                let power_restored = SetProcessInformation(h, ProcessPowerThrottling, &rollback as *const _ as *const _, sz).is_ok();
+                let memory_restored = if memory_applied {
+                    SetProcessInformation(h, ProcessMemoryPriority, &n.before_mem as *const _ as *const _, msz).is_ok()
+                } else { true };
+                let priority_restored = if priority_applied {
+                    SetPriorityClass(h, NORMAL_PRIORITY_CLASS).is_ok()
+                } else { true };
+                if !rollback_needs_retry(power_restored, memory_restored, priority_restored) {
+                    if let Some(path) = recovery_path(pid, n) { let _ = std::fs::remove_file(path); }
+                } else {
+                    // Keep the process in the normal retry path as well as on disk.
+                    mark_restore_pending(n);
+                }
+                let _ = CloseHandle(h);
+                return false;
             }
         } else if !on {
             if n.had_mem_before {
@@ -284,6 +311,82 @@ fn set_throttle(pid: u32, on: bool, n: &mut Nap) -> bool {
         };
         let _ = CloseHandle(h);
         ok_all || exited
+    }
+}
+fn memory_change_needed(n: &Nap) -> bool {
+    !n.had_mem_before || n.before_mem.MemoryPriority.0 > MEMORY_PRIORITY_MEDIUM.0
+}
+fn priority_change_needed(n: &Nap) -> bool {
+    n.before_prio == NORMAL_PRIORITY_CLASS.0
+}
+fn rollback_needs_retry(power_restored: bool, memory_restored: bool, priority_restored: bool) -> bool {
+    !(power_restored && memory_restored && priority_restored)
+}
+fn mark_restore_pending(n: &mut Nap) {
+    n.napped = true;
+    n.wake_pending = true;
+}
+
+#[cfg(test)]
+mod app_nap_tests {
+    use super::{app_family_members, mark_restore_pending, nap_expired, nap_eligible_processes, rollback_needs_retry, Nap, NAP_MAX_DURATION};
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn incomplete_nap_rollback_remains_tracked_for_restore_retry() {
+        let mut nap = Nap::default();
+        if rollback_needs_retry(true, false, true) {
+            mark_restore_pending(&mut nap);
+        }
+
+        assert!(nap.napped);
+        assert!(nap.wake_pending);
+        assert!(!rollback_needs_retry(true, true, true));
+        assert!(rollback_needs_retry(false, true, true));
+    }
+
+    #[test]
+    fn visible_app_wakes_different_executable_descendants_only() {
+        let rows = vec![
+            (100, 4, "vivaldi.exe".to_string()),
+            (101, 100, "vivaldi_helper.exe".to_string()),
+            (102, 101, "renderer.exe".to_string()),
+            (200, 4, "javaw.exe".to_string()),
+            (201, 4, "javaw.exe".to_string()),
+            (201, 200, "other_helper.exe".to_string()),
+            (300, 4, "background.exe".to_string()),
+        ];
+        let app_windows = HashSet::from([100, 200]);
+        let families = app_family_members(&rows, &app_windows);
+
+        assert_eq!(families, HashMap::from([(100, 100), (101, 100), (102, 100), (200, 200), (201, 200)]));
+        assert!(!families.contains_key(&300));
+    }
+
+    #[test]
+    fn nap_requires_own_window_even_for_shared_runtimes() {
+        let rows = vec![
+            (100, 4, "vivaldi.exe".to_string()),
+            (101, 100, "vivaldi.exe".to_string()),
+            (102, 100, "vivaldi_helper.exe".to_string()),
+            (200, 4, "javaw.exe".to_string()),
+            (201, 4, "javaw.exe".to_string()),
+        ];
+        let app_windows = HashSet::from([100, 200]);
+        let eligible = nap_eligible_processes(&rows, &app_windows);
+
+        assert!(eligible.contains_key(&100));
+        assert!(!eligible.contains_key(&101));
+        assert!(eligible.contains_key(&200));
+        assert!(!eligible.contains_key(&201));
+        assert!(!eligible.contains_key(&102));
+    }
+
+    #[test]
+    fn nap_is_periodically_restored_using_wrapping_tick_count() {
+        assert!(!nap_expired(9, 0));
+        assert!(!nap_expired(u32::MAX - 20, u32::MAX - 25));
+        assert!(nap_expired(5, u32::MAX - NAP_MAX_DURATION + 5));
     }
 }
 fn recovery_dir() -> Option<std::path::PathBuf> {
@@ -343,6 +446,7 @@ fn restore_nap(pid: u32, n: &mut Nap, why: &str) -> bool {
             let _ = std::fs::remove_file(path);
         }
         n.napped = false;
+        n.napped_since = 0;
         n.wake_pending = false;
         log!("memoria: {} acordou ({why})", n.exe);
         true
@@ -370,14 +474,16 @@ fn wake_nap(pid: u32, n: &mut Nap, why: &str) {
 }
 fn wake(pid: u32, why: &str) {
     let st = s();
-    let exe = st.procs.get(&pid).map(|n| n.exe.clone()).unwrap_or_default();
-    if exe.is_empty() {
+    let (exe, family_pid) = st.procs.get(&pid).map(|n| (n.exe.clone(), n.family_pid)).unwrap_or_default();
+    if exe.is_empty() && family_pid == 0 {
         if let Some(n) = st.procs.get_mut(&pid) {
             wake_nap(pid, n, why);
         }
         return;
     }
-    let siblings: Vec<u32> = st.procs.iter().filter(|(_, n)| n.exe == exe).map(|(p, _)| *p).collect();
+    let siblings: Vec<u32> = st.procs.iter()
+        .filter(|(_, n)| (family_pid != 0 && n.family_pid == family_pid) || (!exe.is_empty() && n.exe == exe))
+        .map(|(p, _)| *p).collect();
     for p in siblings {
         if let Some(n) = st.procs.get_mut(&p) {
             wake_nap(p, n, why);
@@ -446,20 +552,11 @@ fn soltar_tick(now: u32) {
         log!("memoria: GPU solta{} — vídeo {:.0} -> {:.0} MB, privada {:.0} -> {:.0} MB", if parado { "" } else { " (animando)" }, gpu, gpu2, privada, priv2);
     }
 }
-fn covered(cov: HRGN, r: &RECT) -> bool {
-    unsafe {
-        let me = CreateRectRgnIndirect(r);
-        let k = CombineRgn(me, me, cov, RGN_DIFF);
-        let _ = DeleteObject(me);
-        k == NULLREGION
-    }
-}
-/// janelas por processo, de cima para baixo: quem tem alguma janela à vista
+// App Nap is opt-in by window state: only explicitly minimized application windows qualify.
 struct Scan {
     any: HashSet<u32>,
     visible: HashSet<u32>,
-    covered: HRGN,
-    desk: RECT,
+    minimized: HashMap<u32, isize>,
     me: u32,
 }
 unsafe extern "system" fn scan_win(h: HWND, l: LPARAM) -> BOOL {
@@ -477,74 +574,97 @@ unsafe extern "system" fn scan_win(h: HWND, l: LPARAM) -> BOOL {
         return TRUE; // a barra, o Dock e os painéis do Shell não cobrem nada
     }
     let app = (st.contains(WS_CAPTION) || ex.contains(WS_EX_APPWINDOW)) && !ex.contains(WS_EX_TOOLWINDOW);
-    let iconic = IsIconic(h).as_bool();
-    let mut r = RECT::default();
-    if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
-        let _ = GetWindowRect(h, &mut r);
-    }
-    let mut on = RECT::default();
-    let on_screen = IntersectRect(&mut on, &r, &s_.desk).as_bool();
-    if app {
+    if app && pid != 0 {
         s_.any.insert(pid);
-        if cloaked == 0 && !iconic && on_screen && !covered(s_.covered, &on) {
+        if cloaked == 0 && IsIconic(h).as_bool() && GetWindow(h, GW_OWNER).is_err() {
+            s_.minimized.insert(pid, h.0 as isize);
+        } else {
             s_.visible.insert(pid);
         }
-    }
-    // cobre o que está atrás: janelas normais e opacas (as de clique atravessado e as transparentes não)
-    if cloaked == 0 && !iconic && on_screen && !(ex.contains(WS_EX_LAYERED) && ex.contains(WS_EX_TRANSPARENT)) && r.right - r.left > 80 && r.bottom - r.top > 80 {
-        let add = CreateRectRgnIndirect(&on);
-        CombineRgn(s_.covered, s_.covered, add, RGN_OR);
-        let _ = DeleteObject(add);
     }
     TRUE
 }
 #[derive(Default)]
 struct WindowSnapshot {
+    minimized: HashMap<u32, isize>,
     any: HashSet<u32>,
     visible: HashSet<u32>,
     foreground: u32,
     /// Todos os PIDs pertencentes aos executáveis com janela (inclui subprocessos sem janela, ex. Chrome/Electron)
     proc_exes: HashMap<u32, String>,
+    proc_families: HashMap<u32, u32>,
 }
 enum NapUpdate {
     Windows(WindowSnapshot),
     Audio(HashSet<u32>),
 }
-fn collect_proc_exes(app_pids: &HashSet<u32>) -> HashMap<u32, String> {
-    let mut all: Vec<(u32, String)> = Vec::new();
-    let mut app_exes: HashSet<String> = HashSet::new();
+fn collect_proc_exes(app_pids: &HashSet<u32>) -> (HashMap<u32, String>, HashMap<u32, u32>) {
+    let mut all: Vec<(u32, u32, String)> = Vec::new();
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return HashMap::new() };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return (HashMap::new(), HashMap::new()) };
         let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut ok = Process32FirstW(snap, &mut pe).is_ok();
         while ok {
             let n = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
             let exe = String::from_utf16_lossy(&pe.szExeFile[..n]).to_lowercase();
             if !exe.is_empty() && !excluded(&exe) {
-                if app_pids.contains(&pe.th32ProcessID) {
-                    app_exes.insert(exe.clone());
-                }
-                all.push((pe.th32ProcessID, exe));
+                all.push((pe.th32ProcessID, pe.th32ParentProcessID, exe));
             }
             ok = Process32NextW(snap, &mut pe).is_ok();
         }
         let _ = CloseHandle(snap);
     }
-    all.into_iter().filter(|(_, exe)| app_exes.contains(exe)).collect()
+    let process_rows: Vec<_> = all.iter().map(|(pid, parent, exe)| (*pid, *parent, exe.clone())).collect();
+    let families = app_family_members(&process_rows, app_pids);
+    let proc_exes = nap_eligible_processes(&process_rows, app_pids);
+    (proc_exes, families)
+}
+
+fn nap_eligible_processes(processes: &[(u32, u32, String)], app_pids: &HashSet<u32>) -> HashMap<u32, String> {
+    processes.iter()
+        .filter(|(pid, _, _)| app_pids.contains(pid))
+        .map(|(pid, _, exe)| (*pid, exe.clone()))
+        .collect()
+}
+
+fn app_family_members(processes: &[(u32, u32, String)], app_pids: &HashSet<u32>) -> HashMap<u32, u32> {
+    // Track ancestry for waking/protecting already-eligible processes. App Nap eligibility
+    // remains restricted to executable names represented by application windows.
+    let parents: HashMap<u32, u32> = processes.iter().map(|(pid, parent, _)| (*pid, *parent)).collect();
+    let mut proc_families = HashMap::new();
+    for (pid, _, _) in processes {
+        let mut current = *pid;
+        let mut family = None;
+        let mut seen = HashSet::new();
+        while seen.insert(current) {
+            if app_pids.contains(&current) {
+                family = Some(current);
+                break;
+            }
+            let Some(parent) = parents.get(&current).copied() else { break };
+            if parent == 0 || parent == current { break; }
+            current = parent;
+        }
+        if let Some(family) = family {
+            proc_families.insert(*pid, family);
+        }
+    }
+    proc_families
+}
+fn nap_expired(now: u32, napped_since: u32) -> bool {
+    napped_since != 0 && now.wrapping_sub(napped_since) >= NAP_MAX_DURATION
 }
 fn scan_windows() -> WindowSnapshot {
-    let mut sc = unsafe {
-        let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
-        Scan { any: HashSet::new(), visible: HashSet::new(), covered: CreateRectRgn(0, 0, 0, 0), desk: RECT { left: x, top: y, right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN) }, me: GetCurrentProcessId() }
-    };
+    let mut sc = Scan { any: HashSet::new(), visible: HashSet::new(), minimized: HashMap::new(), me: unsafe { GetCurrentProcessId() } };
     unsafe {
-        let _ = EnumWindows(Some(scan_win), LPARAM(&mut sc as *mut _ as isize));
-        let _ = DeleteObject(sc.covered);
+        if EnumWindows(Some(scan_win), LPARAM(&mut sc as *mut _ as isize)).is_err() {
+            return WindowSnapshot::default();
+        }
     }
     let mut foreground = 0u32;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground)) };
-    let proc_exes = collect_proc_exes(&sc.any);
-    WindowSnapshot { any: sc.any, visible: sc.visible, foreground, proc_exes }
+    let (proc_exes, proc_families) = if sc.minimized.is_empty() { Default::default() } else { collect_proc_exes(&sc.any) };
+    WindowSnapshot { minimized: sc.minimized, any: sc.any, visible: sc.visible, foreground, proc_exes, proc_families }
 }
 /// 4 s entre as leituras, num sono só (antes eram 40 de 100 ms: ~20 despertares por segundo com o Shell parado). O
 /// `stop` só vem no fim do Shell, que não espera estas threads.
@@ -615,7 +735,19 @@ fn nap_tick(now: u32) {
         return;
     }
     let Some(scan) = st.window_scan.as_ref() else { return };
-    let (any, visible, fg_pid, proc_exes) = (scan.any.clone(), scan.visible.clone(), scan.foreground, scan.proc_exes.clone());
+    if scan.minimized.is_empty() {
+        st.procs.retain(|pid,n| n.napped && !restore_nap(*pid,n,"no minimized windows"));
+        return;
+    }
+    let (any, visible, fg_pid, proc_exes, proc_families) = (
+        scan.any.clone(), scan.visible.clone(), scan.foreground,
+        scan.proc_exes.clone(), scan.proc_families.clone()
+    );
+    let minimized = scan.minimized.clone();
+    // Read the shell's tray only on its owning thread, including hidden icons.
+    let tray_pids = crate::tray::owner_pids();
+    let mut current_fg = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut current_fg)); }
     let (audio, audio_ready) = (st.audio.clone(), st.audio_ready);
     // processos que sumiram (ou ficaram sem janela: Discord e Spotify fechados para a bandeja continuam rodando); em
     // soneca, acordam antes de sair da lista (sem isso o modo de eficiência ficava ligado para sempre)
@@ -629,17 +761,21 @@ fn nap_tick(now: u32) {
         false
     });
     // por programa, não por processo: o Chrome toca o som num processo à parte; se qualquer processo do mesmo exe toca
-    // som ou está à vista, o programa inteiro fica acordado (e se dormir, todos os subprocessos dormem juntos)
+    // som ou está à vista, o programa inteiro fica acordado (only window owners may sleep)
     let sound_exe: HashSet<String> = audio.iter().map(|&a| exe_of_cached_in(st, a, now)).filter(|e| !e.is_empty()).collect();
     let mut shown_exe = HashSet::new();
+    let mut shown_families = HashSet::new();
     for &pid in &any {
         let n = st.procs.entry(pid).or_insert_with(|| Nap { exe: proc_exes.get(&pid).cloned().unwrap_or_else(|| exe_of(pid)), ..Default::default() });
+        n.family_pid = proc_families.get(&pid).copied().unwrap_or(pid);
         if visible.contains(&pid) || pid == fg_pid {
             shown_exe.insert(n.exe.clone());
+            shown_families.insert(n.family_pid);
         }
     }
     for (pid, exe) in &proc_exes {
-        st.procs.entry(*pid).or_insert_with(|| Nap { exe: exe.clone(), ..Default::default() });
+        let n = st.procs.entry(*pid).or_insert_with(|| Nap { exe: exe.clone(), ..Default::default() });
+        n.family_pid = proc_families.get(pid).copied().unwrap_or(*pid);
     }
     let pids: Vec<u32> = st.procs.keys().copied().collect();
     for pid in pids {
@@ -651,8 +787,24 @@ fn nap_tick(now: u32) {
             n.hidden_since = 0;
             continue;
         }
+        if n.napped && nap_expired(now, n.napped_since) {
+            n.retry_at = now.wrapping_add(NAP_MAX_COOLDOWN);
+            if restore_nap(pid, n, "límite de duración") {
+                n.hidden_since = now.max(1);
+            }
+            continue;
+        }
         let sound = audio.contains(&pid) || sound_exe.contains(&n.exe);
-        let awake = !audio_ready || visible.contains(&pid) || pid == fg_pid || shown_exe.contains(&n.exe) || sound || n.exe.is_empty() || excluded(&n.exe);
+        // Recheck the window and its owner before applying a potentially stale scan.
+        let minimized_now = minimized.get(&pid).is_some_and(|raw| unsafe {
+            let hwnd = HWND(*raw as _);
+            let mut owner = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            owner == pid && IsWindowVisible(hwnd).as_bool() && IsIconic(hwnd).as_bool()
+        });
+        let awake = pid == current_fg || !minimized_now || tray_pids.contains(&pid) || !audio_ready || visible.contains(&pid) || pid == fg_pid
+            || shown_exe.contains(&n.exe) || shown_families.contains(&n.family_pid)
+            || sound || n.exe.is_empty() || excluded(&n.exe);
         if awake {
             if n.napped {
                 wake_nap(pid, n, if sound { "som" } else { "à vista" });
@@ -666,6 +818,7 @@ fn nap_tick(now: u32) {
         if !n.napped && now.wrapping_sub(n.hidden_since) >= NAP_AFTER && (n.retry_at == 0 || now.wrapping_sub(n.retry_at) as i32 >= 0) {
             if set_throttle(pid, true, n) {
                 n.napped = true;
+                n.napped_since = now.max(1);
                 log!("memoria: soneca para {} ({pid})", n.exe);
             } else {
                 n.retry_at = now.wrapping_add(600000); // não deu (elevado ou já em eficiência): tenta de novo em 10 min
@@ -801,6 +954,26 @@ unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
     }
     helpers_tick(now);
 }
+pub fn wake_window(h: HWND) {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); }
+    if pid != 0 { wake(pid, "tray"); }
+}
+
+unsafe extern "system" fn on_window_change(_: HWINEVENTHOOK, event: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
+    if obj != OBJID_WINDOW.0 || child != 0 || h.0.is_null() { return; }
+    let st = s();
+    if st.procs.is_empty() { return; }
+    if event == EVENT_OBJECT_SHOW {
+        if GetAncestor(h, GA_ROOT) == h && !IsIconic(h).as_bool() { wake_window(h); }
+        return;
+    }
+    // A destroyed window may have lost its owner by the time the event arrives.
+    let owner = st.window_scan.as_ref().and_then(|scan| scan.minimized.iter()
+        .find_map(|(&pid, &raw)| (raw == h.0 as isize).then_some(pid)));
+    if let Some(pid) = owner { wake(pid, "window hidden"); }
+}
+
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
     if obj != OBJID_WINDOW.0 || h.0.is_null() || (ev != EVENT_SYSTEM_FOREGROUND && ev != EVENT_SYSTEM_MINIMIZEEND) {
         return;
@@ -821,6 +994,7 @@ pub fn start() {
         st.level = comum::pressao::medir().nivel;
         protege_shell();
         SetTimer(None, T_MEM, 2000, Some(tick));
+        st.window_events = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, None, Some(on_window_change), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         st.ev = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
     log!("memoria: ligado (pressão {}; soneca de apps {})", nome_nivel(st.level), if nap_on() { "ligada" } else { "desligada" });
@@ -833,6 +1007,10 @@ pub fn stop() {
     st.nap_rx = None;
     unsafe {
         let _ = KillTimer(None, T_MEM);
+        if !st.window_events.is_invalid() {
+            let _ = UnhookWinEvent(st.window_events);
+            st.window_events = HWINEVENTHOOK::default();
+        }
         if !st.ev.is_invalid() {
             let _ = UnhookWinEvent(st.ev);
             st.ev = HWINEVENTHOOK::default();

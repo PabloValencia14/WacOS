@@ -49,10 +49,12 @@ pub struct Style {
     pub tint_k: f32,
     /// vidro_real: Liquid Glass com refração de verdade (backdrop_rg.rs)
     pub real: bool,
+    /// vidro_gpu (com o vidro real): o vidro desenhado pelo shader do Direct3D 11 (backdrop_gpu.rs)
+    pub gpu: bool,
 }
 impl Default for Style {
     fn default() -> Self {
-        Style { liquid: false, golden: false, leopard: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false }
+        Style { liquid: false, golden: false, leopard: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false, gpu: false }
     }
 }
 /// peça de vidro (px, nas coordenadas da janela); goo: a cápsula `cap` unida aos círculos `circ` (o Spotlight)
@@ -69,7 +71,7 @@ pub struct Piece {
     /// deles apaga o que está atrás; com a transparência no mínimo eles ficavam quase invisíveis). 0 = só o ajuste
     pub piso: f32,
 }
-static STYLE: Global<Style> = Global::new(Style { liquid: false, golden: false, leopard: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false });
+static STYLE: Global<Style> = Global::new(Style { liquid: false, golden: false, leopard: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false, gpu: false });
 /// a opacidade da tinta dos menus de contexto conforme Ajustes > Transparência e Efeitos (backdrop.cpp, mg.alpha)
 fn menu_alpha(a: f32) -> f32 {
     let st = *STYLE.get();
@@ -154,10 +156,10 @@ fn blur_fx_sigma(src: IGraphicsEffectSource, sigma: f32) -> Result<IGraphicsEffe
     Ok(Fx { name: std::cell::RefCell::new(HSTRING::from("fosco")), id: CLSID_D2D1GaussianBlur, src, props }.into())
 }
 fn blur_fx(src: IGraphicsEffectSource) -> Result<IGraphicsEffect> {
-    blur_fx_sigma(src, FROST)
+    blur_fx_sigma(src, if liquid() { 8.0 } else { FROST })
 }
 fn sat_fx(src: IGraphicsEffectSource) -> Result<IGraphicsEffect> {
-    let props = vec![(D2D1_SATURATION_PROP_SATURATION.0 as u32, PropertyValue::CreateSingle(VIBRANCE)?)];
+    let props = vec![(D2D1_SATURATION_PROP_SATURATION.0 as u32, PropertyValue::CreateSingle(if liquid() { 1.24 } else { VIBRANCE })?)];
     Ok(Fx { name: std::cell::RefCell::new(HSTRING::from("vibra")), id: CLSID_D2D1Saturation, src, props }.into())
 }
 // ---------------------------------------------------------------------------
@@ -184,14 +186,27 @@ struct Entry {
     has_set: bool,
     pieces: Vec<Piece>,
     pecas_fosco: Vec<SpriteVisual>,
+    /// vidro pela GPU: lentes extras (retângulo arredondado, px da janela) desenhadas por cima da peça principal; o
+    /// Dock põe uma atrás de cada ícone no estilo Transparente/Tingido (set_lentes)
+    lentes: Vec<(RectF, f32)>,
     piece_tint: Cor,
     piece_frost: f32,
     content: Option<SpriteVisual>,
     content_surf: Option<CompositionDrawingSurface>,
     content_w: i32,
     content_h: i32,
+    /// a geração do dispositivo da interface (ui::gpu_geracao) em que content_surf foi feita
+    content_ger: u32,
     /// vidro real: a superfície desenhada com o fundo capturado (rg::use_)
     real: bool,
+    /// Delay real-glass activation until fresh captures only for the Dock backdrop.
+    dock_capture_gate: bool,
+    /// vidro real solicitado, aguardando quadros válidos das janelas sob a peça
+    real_pending: bool,
+    /// Capture failed during this visible interval; keep the frost until the next reveal.
+    real_retry_blocked: bool,
+    /// #420: sem um primeiro quadro completo, mantém o fosco até fechar este menu.
+    menu_frost: bool,
     /// issue #538: queria o vidro real, mas está noutro monitor (a montagem é só do principal): fica o fosco até voltar
     real_fora: bool,
     surf: Option<CompositionDrawingSurface>,
@@ -210,10 +225,12 @@ struct Estado {
     frost_ok: i32,
     leve_fosco: bool,
     content_gfx: Option<CompositionGraphicsDevice>,
+    /// a geração do dispositivo da interface (ui::gpu_geracao) em que content_gfx foi feito
+    content_ger: u32,
 }
 static ST: Global<Option<Estado>> = Global::new(None);
 fn st() -> &'static mut Estado {
-    ST.get().get_or_insert_with(|| Estado { dq: None, comp: None, entries: HashMap::new(), frost_fx: Vec::new(), frost_ok: -1, leve_fosco: false, content_gfx: None })
+    ST.get().get_or_insert_with(|| Estado { dq: None, comp: None, entries: HashMap::new(), frost_fx: Vec::new(), frost_ok: -1, leve_fosco: false, content_gfx: None, content_ger: 0 })
 }
 fn ucol(r: f32, g: f32, b: f32, a: f32) -> Color {
     let c8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -386,7 +403,12 @@ fn apply(e: &mut Entry) -> Result<()> {
     let dark = ui::dark();
     e.geo.SetSize(v2(w, hgt))?;
     e.geo.SetCornerRadius(v2(radius, radius))?;
-    let t = adjust_tint(e.tint_in);
+    let mut t = adjust_tint(e.tint_in);
+    // vidro pela GPU no claro (Nítido): o material do shader já é o do Dock da Apple; a tinta cinza por cima virava um
+    // véu leitoso (medido contra um print do macOS 26 no mesmo papel). Fica só um resto dela
+    if s.gpu && s.real && !dark && !s.tinted && rg::active() {
+        t.a *= rg::gpu::tinta_claro();
+    }
     e.tint_brush.SetColor(ucol(t.r, t.g, t.b, t.a))?;
     let liq = s.liquid && !s.reduce;
     pecas_sem_real(e, false)?;
@@ -403,7 +425,7 @@ fn apply(e: &mut Entry) -> Result<()> {
     build_liquid(e)?;
     set_liquid_visible(e, true)?;
     // vidro real (captura + refração) quando ligado; senão fica o fosco do make_frost
-    rg::use_(e, s.real);
+    rg::use_(e, s.real && !e.menu_frost);
     if !e.pieces.is_empty() {
         // várias peças: a tinta e o contorno são de cada peça (desenhados por quem pediu)
         e.tint_brush.SetColor(ucol(0.0, 0.0, 0.0, 0.0))?;
@@ -441,7 +463,8 @@ fn apply(e: &mut Entry) -> Result<()> {
         e.rim_key = key;
         if let Some(sb) = &e.sheen_brush {
             sb.ColorStops()?.Clear()?;
-            add_stop(&comp, sb, 0.0, ucol(1.0, 1.0, 1.0, 0.0))?; // Tahoe: sem reflexo branco no alto
+            add_stop(&comp, sb, 0.0, ucol(1.0, 1.0, 1.0, 0.055 * k))?;
+            add_stop(&comp, sb, 0.28, ucol(1.0, 1.0, 1.0, 0.0))?;
             add_stop(&comp, sb, 1.0, ucol(1.0, 1.0, 1.0, 0.0))?;
         }
         if let Some(rim) = &e.rim {
@@ -498,6 +521,11 @@ fn apply(e: &mut Entry) -> Result<()> {
         let r = (radius - inset).max(0.0);
         g.SetCornerRadius(v2(r, r))?;
     }
+    // vidro pela GPU: o shader desenha o fio de luz da Apple (1 px, luz no alto à esquerda e embaixo à direita); o
+    // contorno da Composição por cima virava uma moldura cinza de 2-3 px com uma linha escura por fora
+    if let Some(x) = &e.rim {
+        x.SetIsVisible(!(e.real && rg::gpu::ligado()))?;
+    }
     Ok(())
 }
 /// HKCU\...\Themes\Personalize\EnableTransparency = 0
@@ -544,6 +572,10 @@ pub fn reload() {
         s.real = false;
     }
     rg::set_sem_ritmo(set("vidro_ritmo", "1") == "0");
+    s.gpu = s.real && set("vidro_gpu", "0") == "1";
+    if s.gpu && !STYLE.get().gpu {
+        rg::gpu::reiniciar(); // religado nos Ajustes: tenta o shader de novo mesmo se falhou antes
+    }
     {
         // issues #138 e #140: com "Efeitos de transparência" do Windows desligado, o desfoque do DWM (HostBackdropBrush)
         // vira uma cor sólida: o fosco do Dock, da barra, das notificações e dos painéis fica sólido, e parecia defeito
@@ -603,7 +635,7 @@ pub fn reload() {
             log!("vidro: erro ao reaplicar ({:08X} {})", x.code().0 as u32, x.message());
         }
     }
-    log!("vidro: liquid={} estilo={} refração={:.2} reduzir={} tinta={:.2} real={} ({} janelas)", s.liquid as i32, if s.tinted { "tingido" } else { "nítido" }, s.refraction, s.reduce as i32, s.tint_k, s.real as i32, st().entries.len());
+    log!("vidro: liquid={} estilo={} refração={:.2} reduzir={} tinta={:.2} real={} gpu={} ({} janelas)", s.liquid as i32, if s.tinted { "tingido" } else { "nítido" }, s.refraction, s.reduce as i32, s.tint_k, s.real as i32, s.gpu as i32, st().entries.len());
 }
 /// opacidade da tinta conforme os ajustes
 pub fn adjust_alpha(mut a: f32) -> f32 {
@@ -691,13 +723,19 @@ pub fn attach(h: HWND) -> bool {
             has_set: false,
             pieces: Vec::new(),
             pecas_fosco: Vec::new(),
+            lentes: Vec::new(),
             piece_tint: col(0.0, 0.0, 0.0, 0.0),
             piece_frost: 0.0,
             content: None,
             content_surf: None,
             content_w: 0,
             content_h: 0,
+            content_ger: 0,
             real: false,
+            dock_capture_gate: shell::class_name(h) == "ShellDockFundo",
+            real_pending: false,
+            real_retry_blocked: false,
+            menu_frost: false,
             real_fora: false,
             surf: None,
             surf_brush: None,
@@ -730,6 +768,20 @@ pub fn content_begin(h: HWND, wpx: i32, hpx: i32, scale: f32) -> Option<ID2D1Dev
     let comp = st().comp.clone()?;
     if wpx < 1 || hpx < 1 {
         return None;
+    }
+    // Dispositivo da interface recriado (driver reiniciado depois de um jogo, troca de placa: ui::gpu_recria): o
+    // content_gfx e as superfícies feitas nele eram do dispositivo morto e todo BeginDraw falhava com 887A0005 até
+    // reiniciar o Shell (os widgets ficavam com o último desenho, manchado). Refaz no dispositivo novo
+    let ger = ui::gpu_geracao();
+    if st().content_ger != ger {
+        st().content_gfx = None;
+        st().content_ger = ger;
+    }
+    if e.content_ger != ger {
+        e.content_surf = None;
+        e.content_w = 0;
+        e.content_h = 0;
+        e.content_ger = ger;
     }
     let r = (|| -> Result<ID2D1DeviceContext> {
         if st().content_gfx.is_none() {
@@ -778,7 +830,21 @@ pub fn content_begin(h: HWND, wpx: i32, hpx: i32, scale: f32) -> Option<ID2D1Dev
     match r {
         Ok(dc) => Some(dc),
         Err(x) => {
-            log!("vidro: conteúdo junto indisponível ({:08X} {})", x.code().0 as u32, x.message());
+            let code = x.code().0 as u32;
+            if rg::dispositivo_caido(code) {
+                // a superfície e o dispositivo dela são jogados fora: o próximo desenho refaz pelo ui::gpu(), que a
+                // interface recria quando o EndDraw dela falhar. Anotado uma vez por queda, não a cada quadro
+                let anotar = st().content_gfx.is_some();
+                st().content_gfx = None;
+                e.content_surf = None;
+                e.content_w = 0;
+                e.content_h = 0;
+                if anotar {
+                    log!("vidro: conteúdo junto com o dispositivo gráfico caído ({code:08X} {}); refazendo", x.message());
+                }
+                return None;
+            }
+            log!("vidro: conteúdo junto indisponível ({:08X} {})", code, x.message());
             None
         }
     }
@@ -851,7 +917,12 @@ pub fn fade_out_anim(h: HWND, ms_: i32) {
 pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
     let Some(e) = entry(h) else { return };
     let same_tint = e.tint_in.r == tint.r && e.tint_in.g == tint.g && e.tint_in.b == tint.b && e.tint_in.a == tint.a;
-    if e.has_set && e.w == w && e.h == hgt && e.radius == radius && same_tint {
+    if e.has_set && e.w == w && e.h == hgt && e.radius == radius && same_tint && e.pieces.is_empty() {
+        // abriu noutro monitor: o material (vidro real / fosco) troca já neste quadro
+        if rg::trocou_monitor(e) {
+            let _ = apply(e);
+            return;
+        }
         // vidro real: redesenha sempre com o fundo atual (o seletor do Alt+Tab reabre no mesmo lugar)
         if e.real {
             rg::redraw_se_mudou(e);
@@ -871,6 +942,15 @@ pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
     }
     let _ = apply(e);
 }
+/// Os dois tipos de menu recebem o fundo antes de aparecer. Não troca de material no meio da abertura.
+pub fn set_menu(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_frost: f32) {
+    if liquid() && real() && !rg::prepare_menu(h) {
+        if let Some(e) = entry(h) {
+            e.menu_frost = true;
+        }
+    }
+    set_pieces(h, w, hgt, pieces, tint, min_frost);
+}
 /// várias peças de vidro soltas numa janela só (módulos da Central): cada uma com a tinta; o contorno é de quem desenha
 pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_frost: f32) {
     let Some(e) = entry(h) else { return };
@@ -882,6 +962,12 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
         && e.piece_tint.a == tint.a
         && e.pieces.iter().zip(pieces).all(|(a, b)| a.r.left == b.r.left && a.r.top == b.r.top && a.r.right == b.r.right && a.r.bottom == b.r.bottom && a.radius == b.radius && a.goo == b.goo && a.broken == b.broken && a.circ.len() == b.circ.len());
     if same {
+        // as mesmas peças, mas a janela abriu noutro monitor (Spotlight pelo Win no 2º monitor): troca o material já
+        // neste quadro, sem esperar o tique de 250 ms do vidro real
+        if rg::trocou_monitor(e) {
+            let _ = apply(e);
+            return;
+        }
         if e.real {
             rg::redraw_se_mudou(e); // o Central, o Spotlight e a Ilha chamam a cada quadro da animação
         }
@@ -896,6 +982,23 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
     e.piece_tint = tint;
     e.piece_frost = min_frost;
     let _ = apply(e);
+}
+/// o vidro pela GPU (shader do Direct3D 11) está desenhando agora (ligado e sem falha)
+pub fn vidro_gpu() -> bool {
+    rg::gpu::ligado()
+}
+/// lentes de vidro por cima da peça da janela (só com o vidro pela GPU: sem ele a lista fica guardada e não aparece).
+/// O Dock chama a cada quadro com os ícones de vidro; redesenha só se mudou
+pub fn set_lentes(h: HWND, lentes: &[(RectF, f32)]) {
+    let Some(e) = entry(h) else { return };
+    let igual = e.lentes.len() == lentes.len() && e.lentes.iter().zip(lentes).all(|(a, b)| a.0.left == b.0.left && a.0.top == b.0.top && a.0.right == b.0.right && a.0.bottom == b.0.bottom && a.1 == b.1);
+    if igual {
+        return;
+    }
+    e.lentes = lentes.to_vec();
+    if e.real && e.has_set && rg::gpu::ligado() {
+        rg::redraw(e);
+    }
 }
 /// avisa (PostMessage(to, msg)) quando o que foi desenhado no vidro já chegou à tela (commit do compositor)
 pub fn after_commit(to: HWND, msg: u32) {
@@ -917,6 +1020,12 @@ pub fn after_commit(to: HWND, msg: u32) {
 }
 /// Captura de Tela do projeto: mostrar as peças só durante a foto (o fosco sempre aparece)
 pub fn capture_visible(_show: bool) {}
+/// A Dock will stay hidden: discard its real-glass frame and release its capture area.
+pub fn suspend_real(h: HWND) {
+    if let Some(e) = entry(h) {
+        rg::suspend(e);
+    }
+}
 // ---------------------------------------------------------------------------
 // modo foto: o vidro desenhado no bitmap da foto (papel de parede desfocado + vibrância + tinta)
 static FOTO_FUNDO: Global<Option<ID2D1Image>> = Global::new(None);

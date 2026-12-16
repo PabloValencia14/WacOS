@@ -23,6 +23,7 @@ use comum::windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::Graphics::Imaging::*;
 use comum::windows::Win32::System::Com::*;
+use comum::windows::Win32::System::DataExchange::*;
 use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use comum::windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
 use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -38,6 +39,15 @@ const WM_PV_PAGE: u32 = WM_APP + 2;
 const WM_PV_ASK: u32 = WM_APP + 3;
 const WM_PV_TEXTO: u32 = WM_APP + 9;
 const TOOLH: f32 = 52.0;
+/// semaforos_direita=1: os três botões da janela ficam no canto direito da barra (a WacOSWindow.dll os desenha a 26,
+/// 49 e 72 pt da borda). O que a barra tem encostado à direita recua esta faixa, para não ficar debaixo deles.
+fn recuo_dir() -> f32 {
+    if comum::semaforo::direita() {
+        84.0
+    } else {
+        0.0
+    }
+}
 const MB: f32 = 42.0;
 const GAP: f32 = 18.0;
 const MARGIN: f32 = 24.0;
@@ -50,6 +60,12 @@ const B_PRINT: i32 = 4;
 const B_MARK: i32 = 5;
 const B_EXPORT: i32 = 6;
 const B_SIDE: i32 = 7;
+const B_COPY: i32 = 8;
+const B_OCR: i32 = 9;
+const B_COPIA_TUDO: i32 = 100;
+const B_FECHA_TEXTO: i32 = 101;
+/// aviso "Copiado": o timer apaga a marca
+const T_COPIADO: usize = 9;
 
 const T_PEN: i32 = 0;
 const T_HILITE: i32 = 1;
@@ -190,6 +206,18 @@ struct App {
     text_font: HFONT,
     mbtns: Vec<MBtn>,
     list: Vec<String>,
+    tf_corpo: IDWriteTextFormat,
+    ocr: bool,
+    pressed: i32,
+    copiado: bool,
+    copiado_txt: bool,
+    ocr_ok: bool,
+    ocr_linhas: Vec<String>,
+    ocr_scroll: f32,
+    ocr_altura: f32,
+    ocr_area: RectF,
+    ocr_copiar: RectF,
+    ocr_fechar: RectF,
 }
 static A: Global<Option<App>> = Global::new(None);
 fn a() -> &'static mut App {
@@ -1281,13 +1309,14 @@ fn paint() {
         // botões à direita
         let empty = a().pages.is_empty();
         let pdf = a().pdf;
-        a().btns = [(0xE70F, B_MARK), (0xE78C, B_EXPORT), (0xE7AD, B_ROT), (0xE71F, B_OUT), (0xE8A3, B_IN), (0xE9A6, B_FIT), (0xE749, B_PRINT)].iter().map(|&(g, id)| Btn { glyph: g, id, r: rf(0.0, 0.0, 0.0, 0.0) }).collect();
-        let mut bx = wd - 14.0;
+        a().btns = [(0xE70F, B_MARK), (0xE78C, B_EXPORT), (0xE7AD, B_ROT), (0xE71F, B_OUT), (0xE8A3, B_IN), (0xE9A6, B_FIT), (0xE749, B_PRINT), (0xE8C8, B_COPY), (0xE8D2, B_OCR)].iter().map(|&(g, id)| Btn { glyph: g, id, r: rf(0.0, 0.0, 0.0, 0.0) }).collect();
+        let rd = recuo_dir();
+        let mut bx = wd - 14.0 - rd;
         let markup = a().markup;
         let hover = a().hover_btn;
         if a().unified {
             // macOS 27: da direita para a esquerda imprimir, exportar, girar, marcar (redondos) e a cápsula −/ajustar/+
-            bx = wd - 8.0;
+            bx = wd - 8.0 - rd;
             for k in [6usize, 1, 2, 0] {
                 let r = rf(bx - 36.0, 8.0, bx, 44.0);
                 a().btns[k].r = r;
@@ -1300,8 +1329,14 @@ fn paint() {
             a().btns[5].r = rf(cap.left + 37.0, 8.0, cap.left + 71.0, 44.0);
             a().btns[4].r = rf(cap.left + 72.0, 8.0, cap.left + 106.0, 44.0);
             bx = cap.left - 8.0;
+            for k in [8usize, 7] {
+                let r = rf(bx - 36.0, 8.0, bx, 44.0);
+                a().btns[k].r = r;
+                glass(&rt, &br, dark, r);
+                bx -= 44.0;
+            }
             if pdf && a().pages.len() > 1 {
-                let sx = if xs > 0.0 { xs - 58.0 } else { 84.0 };
+                let sx = if xs > 0.0 { xs - 58.0 } else { comum::semaforo::faixa_esq() + 5.0 };
                 let r = rf(sx, 8.0, sx + 50.0, 44.0);
                 a().btns.push(Btn { glyph: 0xE8A0, id: B_SIDE, r });
                 glass(&rt, &br, dark, r);
@@ -1311,6 +1346,17 @@ fn paint() {
                 if i as i32 == hover || (id == B_MARK && markup) {
                     br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.12), col(0.0, 0.0, 0.0, 0.06)));
                     rt.FillRoundedRectangle(&rr(r, 18.0, 18.0), &br);
+                }
+                if id == a().pressed {
+                    br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.24), col(0.0, 0.0, 0.0, 0.16)));
+                    rt.FillRoundedRectangle(&rr(rf(r.left + 2.0, r.top + 2.0, r.right - 2.0, r.bottom - 2.0), 17.0, 17.0), &br);
+                }
+                if id == B_COPY && a().copiado {
+                    br.SetColor(&col(0.13, 0.66, 0.31, 1.0));
+                    rt.FillRoundedRectangle(&rr(r, 18.0, 18.0), &br);
+                    br.SetColor(&col(1.0, 1.0, 1.0, 1.0));
+                    glyph(&rt, &br, 0xE73E, r);
+                    continue;
                 }
                 let off = (id == B_ROT && pdf) || empty;
                 br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, if off { 0.3 } else { 0.88 }), col(0.0, 0.0, 0.0, if off { 0.25 } else { 0.8 })));
@@ -1333,6 +1379,17 @@ fn paint() {
                     br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.12), col(0.0, 0.0, 0.0, 0.07)));
                     rt.FillRoundedRectangle(&rr(r, 7.0, 7.0), &br);
                 }
+                if id == a().pressed {
+                    br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.24), col(0.0, 0.0, 0.0, 0.16)));
+                    rt.FillRoundedRectangle(&rr(rf(r.left + 1.0, r.top + 1.0, r.right - 1.0, r.bottom - 1.0), 6.0, 6.0), &br);
+                }
+                if id == B_COPY && a().copiado {
+                    br.SetColor(&col(0.13, 0.66, 0.31, 1.0));
+                    rt.FillRoundedRectangle(&rr(r, 7.0, 7.0), &br);
+                    br.SetColor(&col(1.0, 1.0, 1.0, 1.0));
+                    glyph(&rt, &br, 0xE73E, r);
+                    continue;
+                }
                 let off = (id == B_ROT && pdf) || empty;
                 br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, if off { 0.3 } else { 0.82 }), col(0.0, 0.0, 0.0, if off { 0.25 } else { 0.72 })));
                 glyph(&rt, &br, a().btns[i].glyph, r);
@@ -1343,9 +1400,10 @@ fn paint() {
             if xs > 0.0 {
                 xs + 12.0
             } else if pdf && a().pages.len() > 1 {
-                146.0
+                // a faixa dos três botões (79) e, se houver, o botão da barra lateral (50) e as margens
+                comum::semaforo::faixa_esq() + 67.0
             } else {
-                96.0
+                comum::semaforo::faixa_esq() + 17.0
             }
         } else {
             16.0
@@ -1356,10 +1414,13 @@ fn paint() {
         if a().unified && a().foto.is_some() {
             // no --foto não há a WacOSWindow.dll: os três botões vão desenhados aqui, onde ela os poria
             for (k, c) in semaforo::pick([col(1.0, 0.373, 0.345, 1.0), col(0.996, 0.737, 0.180, 1.0), col(0.157, 0.784, 0.251, 1.0)], semaforo::Kind::Fill).iter().enumerate() {
-                let ce = pt(26.0 + 23.0 * k as f32, 26.0);
+                let ce = pt(semaforo::luz_x(k as i32, wd, 26.0, 23.0), 26.0);
                 br.SetColor(c);
                 rt.FillEllipse(&ell(ce, 7.0, 7.0), &br);
             }
+        }
+        if a().ocr {
+            paint_ocr(&rt, &br, dark, wd, vh);
         }
         paint_markup_bar(&rt, &br, dark, wd);
         if let Err(e) = rt.EndDraw(None, None) {
@@ -1367,6 +1428,158 @@ fn paint() {
                 drop_res();
             }
         }
+    }
+}
+
+
+/// texto reconhecido na imagem (Windows.Media.Ocr: o mesmo motor do Snipping Tool)
+use comum::live_text::recognize as ocr_texto;
+
+/// os pixels da pagina atual: uma imagem fica em img_px; um PDF na pagina desenhada
+fn pagina_pixels() -> Option<(Vec<u8>, u32, u32)> {
+    if a().pdf {
+        let p = a().pages.get(current_page())?;
+        if p.px.is_empty() {
+            return None;
+        }
+        Some((p.px.clone(), p.pw, p.ph))
+    } else if !a().img_px.is_empty() {
+        Some((a().img_px.clone(), a().img_w, a().img_h))
+    } else {
+        None
+    }
+}
+
+fn detectar_texto() {
+    let Some((px, w, h)) = pagina_pixels() else { return };
+    let (linhas, ok) = match ocr_texto(&px, w, h) {
+        Some(v) if !v.is_empty() => (v, true),
+        Some(_) => (vec![tr("Nenhum texto encontrado.")], false),
+        None => (vec![tr("Não foi possível ler o texto.")], false),
+    };
+    a().ocr_linhas = linhas;
+    a().ocr_ok = ok;
+    a().ocr = true;
+    a().ocr_scroll = 0.0;
+    invalidate();
+}
+
+fn ocr_max_scroll() -> f32 {
+    let area = a().ocr_area;
+    let vis = (area.bottom - 54.0) - (area.top + 44.0);
+    (a().ocr_altura - vis).max(0.0)
+}
+
+/// a pagina atual para a area de transferencia (CF_DIB), como o Copiar do Snipping Tool
+fn copiar_pagina() {
+    let Some((px, w, h)) = pagina_pixels() else { return };
+    let (w, h) = (w as i32, h as i32);
+    if w <= 0 || h <= 0 || px.len() < (w as usize * h as usize * 4) {
+        return;
+    }
+    use comum::windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    unsafe {
+        let hdr = std::mem::size_of::<BITMAPINFOHEADER>();
+        let row = w as usize * 4;
+        let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, hdr + row * h as usize) else { return };
+        let p = GlobalLock(g) as *mut u8;
+        if p.is_null() {
+            let _ = GlobalFree(g);
+            return;
+        }
+        let bh = BITMAPINFOHEADER { biSize: hdr as u32, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 32, ..Default::default() };
+        std::ptr::copy_nonoverlapping(&bh as *const _ as *const u8, p, hdr);
+        let d = std::slice::from_raw_parts_mut(p.add(hdr), row * h as usize);
+        for y in 0..h as usize {
+            // de baixo para cima
+            let s = &px[(h as usize - 1 - y) * row..][..row];
+            let o = &mut d[y * row..][..row];
+            for x in 0..w as usize {
+                let al = s[x * 4 + 3] as u32;
+                for k in 0..3 {
+                    o[x * 4 + k] = (((s[x * 4 + k] as u32 * 255 + 255 * (255 - al)) + 127) / 255).min(255) as u8;
+                }
+                o[x * 4 + 3] = 255;
+            }
+        }
+        // no CF_DIB nao ha alfa: o fundo fica preto se ele vier 0
+        let _ = GlobalUnlock(g);
+        let mut ok = false;
+        if OpenClipboard(a().hwnd).is_ok() {
+            let _ = EmptyClipboard();
+            if SetClipboardData(8 /* CF_DIB */, HANDLE(g.0)).is_ok() {
+                ok = true;
+            } else {
+                let _ = GlobalFree(g);
+            }
+            let _ = CloseClipboard();
+        } else {
+            let _ = GlobalFree(g);
+        }
+        if ok {
+            a().copiado = true;
+            invalidate();
+            SetTimer(a().hwnd, T_COPIADO, 1400, None);
+        }
+    }
+}
+
+/// painel Texto Detectado por cima da pagina
+unsafe fn paint_ocr(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, dark: bool, wd: f32, vh: f32) {
+    let top = a().tb;
+    let pw = 520.0f32.min(wd - 48.0);
+    let ph = 340.0f32.min((vh - 16.0).max(160.0));
+    let x = (wd - pw) / 2.0;
+    let y = top + ((vh - ph) / 2.0).max(8.0);
+    let area = rf(x, y, x + pw, y + ph);
+    a().ocr_area = area;
+    for k in (1..=3).rev() {
+        let k = k as f32;
+        br.SetColor(&col(0.0, 0.0, 0.0, if dark { 0.07 } else { 0.035 }));
+        rt.FillRoundedRectangle(&rr(rf(area.left - k, area.top + k, area.right + k, area.bottom + k * 1.4), 13.0 + k, 13.0 + k), br);
+    }
+    br.SetColor(&c2(dark, col(0.19, 0.19, 0.20, 1.0), col(0.97, 0.97, 0.97, 1.0)));
+    rt.FillRoundedRectangle(&rr(area, 13.0, 13.0), br);
+    br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.10), col(0.0, 0.0, 0.0, 0.10)));
+    rt.DrawRoundedRectangle(&rr(rf(area.left + 0.5, area.top + 0.5, area.right - 0.5, area.bottom - 0.5), 13.0, 13.0), br, 1.0, None);
+    br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.95), col(0.0, 0.0, 0.0, 0.88)));
+    txt(rt, br, &tr("Texto Detectado"), &a().tf_title, rf(area.left + 18.0, area.top + 12.0, area.right - 48.0, area.top + 34.0), true);
+    let f = rf(area.right - 40.0, area.top + 8.0, area.right - 12.0, area.top + 36.0);
+    a().ocr_fechar = f;
+    if a().pressed == B_FECHA_TEXTO {
+        br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.16), col(0.0, 0.0, 0.0, 0.10)));
+        rt.FillRoundedRectangle(&rr(f, 6.0, 6.0), br);
+    }
+    br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.6), col(0.0, 0.0, 0.0, 0.55)));
+    glyph(rt, br, 0xE711, f);
+    // o texto, com rolagem pela roda do mouse
+    let corpo = rf(area.left + 18.0, area.top + 44.0, area.right - 18.0, area.bottom - 54.0);
+    rt.PushAxisAlignedClip(&corpo, D2D1_ANTIALIAS_MODE_ALIASED);
+    let all = a().ocr_linhas.join("\n");
+    let mut altura = 0.0f32;
+    if let Ok(lay) = dw().CreateTextLayout(&w(&all), &a().tf_corpo, (corpo.right - corpo.left).max(10.0), 20000.0) {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if lay.GetMetrics(&mut m).is_ok() {
+            altura = m.height;
+        }
+        br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.92), col(0.0, 0.0, 0.0, 0.86)));
+        rt.DrawTextLayout(pt(corpo.left, corpo.top - a().ocr_scroll), &lay, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    a().ocr_altura = altura;
+    rt.PopAxisAlignedClip();
+    let cp = rf(area.right - 116.0, area.bottom - 44.0, area.right - 18.0, area.bottom - 14.0);
+    a().ocr_copiar = cp;
+    if a().copiado_txt {
+        br.SetColor(&col(0.13, 0.66, 0.31, 1.0));
+        rt.FillRoundedRectangle(&rr(cp, 7.0, 7.0), br);
+        br.SetColor(&col(1.0, 1.0, 1.0, 1.0));
+        txt(rt, br, &tr("Copiado"), &a().tf_thumb, cp, false);
+    } else {
+        let azul = if !a().ocr_ok { 0.35 } else if a().pressed == B_COPIA_TUDO { 0.75 } else { 1.0 };
+        br.SetColor(&col(0.04, 0.52, 1.0, azul));
+        rt.FillRoundedRectangle(&rr(cp, 7.0, 7.0), br);
+        br.SetColor(&col(1.0, 1.0, 1.0, if a().ocr_ok { 1.0 } else { 0.55 }));
+        txt(rt, br, &tr("Copiar Tudo"), &a().tf_thumb, cp, false);
     }
 }
 
@@ -1423,6 +1636,8 @@ fn action(id: i32) {
         B_PRINT => imprimir(),
         B_MARK => set_markup(!a().markup),
         B_EXPORT => export(),
+        B_COPY => copiar_pagina(),
+        B_OCR => detectar_texto(),
         _ => {}
     }
 }
@@ -1605,7 +1820,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             if !IsZoomed(h).as_bool() && p.y < (5.0 * s) as i32 {
                 return LRESULT(HTTOP as isize);
             }
-            if y >= TOOLH || x < 84.0 || a().btns.iter().any(|b| hit(&b.r, x, y)) {
+            if y >= TOOLH || x < comum::semaforo::faixa_esq() || a().btns.iter().any(|b| hit(&b.r, x, y)) {
                 return LRESULT(HTCLIENT as isize);
             }
             return LRESULT(HTCAPTION as isize);
@@ -1638,6 +1853,12 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_SETTINGCHANGE => invalidate(),
             WM_TIMER if w_.0 == 7 => foto_check(),
             WM_TIMER if w_.0 == T_GIF => gif_tick(),
+            WM_TIMER if w_.0 == T_COPIADO => {
+                let _ = KillTimer(h, T_COPIADO);
+                a().copiado = false;
+                a().copiado_txt = false;
+                invalidate();
+            }
             WM_PV_ASK => open_dialog(),
             WM_PV_INFO => {
                 let info = Box::from_raw(l.0 as *mut InfoResult);
@@ -1672,6 +1893,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 let d = wheel_delta(w_) / 120.0;
                 let keys = loword(w_.0) as u32;
                 let p = screen_to_client(h, l);
+                if a().ocr && m == WM_MOUSEWHEEL {
+                    a().ocr_scroll = (a().ocr_scroll - d * 36.0).clamp(0.0, ocr_max_scroll());
+                    invalidate();
+                    return LRESULT(0);
+                }
                 if m == WM_MOUSEWHEEL && keys & 0x0008 != 0 {
                     set_zoom(zoom() * 1.15f32.powf(d), Some(p));
                 } else if (p.x as f32 / sc()) < side_w() {
@@ -1687,7 +1913,29 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_LBUTTONDOWN => {
                 let s = sc();
                 let (x, y) = (get_x_lparam(l) as f32 / s, get_y_lparam(l) as f32 / s);
+                if a().ocr {
+                    let (area, cp, fx) = (a().ocr_area, a().ocr_copiar, a().ocr_fechar);
+                    if hit(&cp, x, y) {
+                        a().pressed = B_COPIA_TUDO;
+                        if a().ocr_ok && !a().ocr_linhas.is_empty() {
+                            let t = a().ocr_linhas.join("
+");
+                            if comum::util::clipboard_set_text(a().hwnd, &t) {
+                                a().copiado_txt = true;
+                                SetTimer(h, T_COPIADO, 1400, None);
+                            }
+                        }
+                    } else if hit(&fx, x, y) {
+                        a().pressed = B_FECHA_TEXTO;
+                        a().ocr = false;
+                    } else if !hit(&area, x, y) {
+                        a().ocr = false;
+                    }
+                    invalidate();
+                    return LRESULT(0);
+                }
                 if let Some(id) = a().btns.iter().find(|b| hit(&b.r, x, y)).map(|b| b.id) {
+                    a().pressed = id;
                     action(id);
                     return LRESULT(0);
                 }
@@ -1799,8 +2047,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 let _ = TrackMouseEvent(&mut t);
             }
             WM_MOUSELEAVE => {
-                if a().hover_btn >= 0 {
+                if a().hover_btn >= 0 || a().pressed != -1 {
                     a().hover_btn = -1;
+                    a().pressed = -1;
                     invalidate();
                 }
             }
@@ -1823,6 +2072,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if a().drag {
                     a().drag = false;
                     let _ = ReleaseCapture();
+                }
+                if a().pressed != -1 {
+                    a().pressed = -1;
+                    invalidate();
                 }
             }
             WM_RBUTTONUP => {
@@ -1874,6 +2127,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_KEYDOWN => {
                 let k = w_.0 as u16;
+                if a().ocr && k == VK_ESCAPE.0 {
+                    a().ocr = false;
+                    invalidate();
+                    return LRESULT(0);
+                }
                 let (_, vh) = view_size();
                 if app2d::key_down(VK_CONTROL.0) {
                     match k {
@@ -2012,6 +2270,9 @@ fn main() {
     let (lead, cen) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_CENTER);
     let pc_ = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
     let tf_title = fmt(fam, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, pc_);
+    // texto do painel Texto Detectado: no topo e com quebra de linha
+    let tf_corpo = fmt(fam, 12.0, DWRITE_FONT_WEIGHT_NORMAL, lead, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    let _ = comum::cjk::quebrar(&tf_corpo, DWRITE_WORD_WRAPPING_WRAP);
     let tf_empty = fmt(fam, 14.0, DWRITE_FONT_WEIGHT_NORMAL, cen, pc_);
     unsafe {
         let _ = comum::cjk::quebrar(&tf_empty, DWRITE_WORD_WRAPPING_WRAP);
@@ -2082,6 +2343,18 @@ fn main() {
         text_font: HFONT::default(),
         mbtns: Vec::new(),
         list: Vec::new(),
+        tf_corpo,
+        ocr: false,
+        pressed: -1,
+        copiado: false,
+        copiado_txt: false,
+        ocr_ok: false,
+        ocr_linhas: Vec::new(),
+        ocr_scroll: 0.0,
+        ocr_altura: 0.0,
+        ocr_area: rf(0.0, 0.0, 0.0, 0.0),
+        ocr_copiar: rf(0.0, 0.0, 0.0, 0.0),
+        ocr_fechar: rf(0.0, 0.0, 0.0, 0.0),
     });
     unsafe {
         let hi: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();

@@ -934,6 +934,9 @@ fn fecha() {
     if !st.open {
         return;
     }
+    if !st.teste {
+        shell::siri_sound("siri_close", None);
+    }
     voz::parar();
     st.open = false;
     st.busy = false;
@@ -1200,7 +1203,21 @@ pub fn pronta() -> bool {
     if p == 0 || p >= PROVEDORES.len() {
         return false;
     }
-    !PROVEDORES[p].precisa_chave || sr::arquivo_chave(p).exists()
+    if !PROVEDORES[p].precisa_chave {
+        return true;
+    }
+    // a barra pergunta a cada quadro: a resposta do disco vale por 5 s (a chave pode ser gravada pelos Ajustes,
+    // em outro processo, e aparece no máximo 5 s depois)
+    thread_local! {
+        static VISTO: std::cell::Cell<(usize, bool, Option<std::time::Instant>)> = const { std::cell::Cell::new((0, false, None)) };
+    }
+    let (vp, vr, quando) = VISTO.with(|v| v.get());
+    if vp == p && quando.is_some_and(|q| q.elapsed().as_secs() < 5) {
+        return vr;
+    }
+    let r = sr::arquivo_chave(p).exists();
+    VISTO.with(|v| v.set((p, r, Some(std::time::Instant::now()))));
+    r
 }
 /// mostra o painel (a mola de abrir); já aberto, fica onde está e só muda o conteúdo
 fn mostra_painel(teste: bool) {
@@ -1211,10 +1228,11 @@ fn mostra_painel(teste: bool) {
         return;
     }
     // alinhada ao Spotlight: o mesmo monitor (o do ponteiro), o mesmo centro e o topo do painel na altura do campo dele
-    let k = ui::scale(st.wnd);
     st.w = spotlight::largura_campo();
-    let (wpx, hpx) = (((st.w + 2.0 * M) * k).round() as i32, ((ORB + PAD * 2.0 + 2.0 * M) * k).round() as i32);
     let sp = spotlight::lugar();
+    // a escala é a do monitor de destino: a da janela ainda é a do monitor onde abriu da última vez
+    let k = ui::scale_mon(unsafe { MonitorFromPoint(POINT { x: (sp.left + sp.right) / 2, y: sp.top }, MONITOR_DEFAULTTOPRIMARY) });
+    let (wpx, hpx) = (((st.w + 2.0 * M) * k).round() as i32, ((ORB + PAD * 2.0 + 2.0 * M) * k).round() as i32);
     let (x, y) = ((sp.left + sp.right - wpx) / 2, sp.top - (M * k).round() as i32);
     unsafe {
         let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE);
@@ -1265,6 +1283,9 @@ pub fn abrir(teste: bool) {
     NUM.fetch_add(1, Ordering::SeqCst);
     st.cursor_on = true;
     mostra_painel(teste);
+    if !teste {
+        shell::siri_sound("siri_open", Some("Glass"));
+    }
     unsafe {
         SetTimer(st.wnd, T_CURSOR, 530, None);
     }
@@ -1280,6 +1301,7 @@ pub fn perguntar_com(q: &str, teste: bool) {
         return;
     }
     let st = s();
+    let estava_aberta = st.open && unsafe { IsWindowVisible(st.wnd).as_bool() };
     st.teste = teste;
     if voz::ouvindo() {
         voz::parar();
@@ -1298,6 +1320,13 @@ pub fn perguntar_com(q: &str, teste: bool) {
     st.answer_at = 0.0;
     let num = NUM.fetch_add(1, Ordering::SeqCst) + 1;
     mostra_painel(teste);
+    if !teste {
+        if estava_aberta {
+            shell::siri_sound("siri_send", Some("Pop"));
+        } else {
+            shell::siri_sound("siri_open", Some("Glass"));
+        }
+    }
     unsafe {
         SetTimer(st.wnd, T_PONTOS, 420, None);
     }
