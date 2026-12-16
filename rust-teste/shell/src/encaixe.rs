@@ -296,18 +296,25 @@ fn show(kind: i32, t: RECT) {
         let _ = SetWindowPos(st.prev, st.drag, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 }
-// Só o pixel que falta no lado da tela, mantendo a emenda entre as janelas.
+// Só o pixel que falta no lado da tela, mantendo a emenda entre as janelas. A folga medida pode ser de 1 ou 2 px
+// (o Giloca ainda via a linha na build 70, com a correção de 1 px): corrige pela medida, não só pelo caso de 1 px
 fn side_correction(want: RECT, frame: RECT, mon: RECT, work: RECT, win_work: RECT) -> Option<(i32, i32)> {
     if want.top != work.top || want.bottom != work.bottom || frame.top != want.top || frame.bottom != want.bottom {
         return None;
     }
-    if want.left == mon.left && want.left == work.left && want.left == win_work.left && frame.left == want.left + 1 && frame.right == want.right {
-        Some((-1, 1))
-    } else if want.right == mon.right && want.right == work.right && want.right == win_work.right && frame.right == want.right - 1 && frame.left == want.left {
-        Some((0, 1))
-    } else {
-        None
+    if want.left == mon.left && want.left == work.left && want.left == win_work.left && frame.right == want.right {
+        let d = frame.left - want.left;
+        if d > 0 && d <= 2 {
+            return Some((-d, d));
+        }
     }
+    if want.right == mon.right && want.right == work.right && want.right == win_work.right && frame.left == want.left {
+        let d = want.right - frame.right;
+        if d > 0 && d <= 2 {
+            return Some((0, d));
+        }
+    }
+    None
 }
 fn place(h: HWND, want: RECT, side_drag: bool) {
     unsafe {

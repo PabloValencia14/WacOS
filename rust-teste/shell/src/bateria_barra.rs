@@ -176,6 +176,8 @@ fn abrir_ajustes() {
     shell::open_settings("energia");
 }
 
+/// releitura da energia com o painel aberto (o win_painel usa outros números)
+const TIMER_LEITURA: usize = 0x4241;
 unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     let st = s();
     let k = ui::scale(h);
@@ -216,6 +218,23 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             if st.hover {
                 st.hover = false;
                 paint();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if w_.0 == TIMER_LEITURA => {
+            // aberto: o carregador ligado/desligado e a porcentagem mudam na hora (issue #558), não só na próxima abertura
+            if !st.open {
+                let _ = KillTimer(h, TIMER_LEITURA);
+            } else {
+                let mut ps = SYSTEM_POWER_STATUS::default();
+                if GetSystemPowerStatus(&mut ps).is_ok() {
+                    let (pct, car) = ((ps.BatteryLifePercent as i32).min(100), ps.ACLineStatus == 1);
+                    if pct != st.pct || car != st.carregador {
+                        st.pct = pct;
+                        st.carregador = car;
+                        paint();
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -338,5 +357,8 @@ pub fn toggle(item: RECT) {
         let _ = SetFocus(st.wnd);
     }
     ui::frame_clock(st.wnd, WM_BAT_FRAME, true);
+    unsafe {
+        SetTimer(st.wnd, TIMER_LEITURA, 1000, None);
+    }
     menubar::sound_changed(false); // redesenha a barra: o destaque do item
 }

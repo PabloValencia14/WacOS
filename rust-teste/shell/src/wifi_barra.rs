@@ -43,8 +43,9 @@ const BLUE: Cor = Cor { r: 0.04, g: 0.52, b: 1.0, a: 1.0 };
 const RED: Cor = Cor { r: 1.0, g: 0.27, b: 0.23, a: 1.0 };
 
 #[derive(Clone, PartialEq, Debug)]
-struct WifiNet {
-    ssid: String,
+pub(crate) struct WifiNet {
+    pub(crate) ssid: String,
+    adapter: GUID,
     signal: u32,
     secure: bool,
     known: bool,
@@ -71,6 +72,7 @@ enum HitId {
     Refresh,
     Disconnect,
     Net(usize),
+    Portal,
     WinFlyout,
     LocationSet,
     Settings,
@@ -249,14 +251,31 @@ fn wired_connected() -> bool {
     }
 }
 
-fn is_enterprise_auth(auth: i32, secure: bool) -> bool {
-    if !secure {
-        return false;
+#[derive(Debug, PartialEq)]
+enum Join {
+    Direct,
+    Password,
+    NeedsProfile,
+}
+
+impl WifiNet {
+    fn join(&self) -> Join {
+        if self.known || !self.secure || self.auth == DOT11_AUTH_ALGO_OWE.0 {
+            Join::Direct
+        } else if [DOT11_AUTH_ALGO_WPA_PSK.0, DOT11_AUTH_ALGO_RSNA_PSK.0, DOT11_AUTH_ALGO_WPA3_SAE.0].contains(&self.auth) {
+            Join::Password
+        } else {
+            // 802.1X exige credenciais/certificados específicos, nunca uma chave PSK.
+            Join::NeedsProfile
+        }
     }
-    auth != DOT11_AUTH_ALGO_80211_OPEN.0
-        && auth != DOT11_AUTH_ALGO_WPA_PSK.0
-        && auth != DOT11_AUTH_ALGO_RSNA_PSK.0
-        && auth != DOT11_AUTH_ALGO_WPA3_SAE.0
+}
+
+pub(crate) fn other_networks() -> Vec<WifiNet> {
+    let mut nets = scan_wifi(false).nets;
+    nets.retain(|n| !n.connected);
+    nets.sort_by_key(|n| std::cmp::Reverse(n.signal));
+    nets
 }
 
 fn scan_wifi(force_rescan: bool) -> WifiScan {
@@ -332,30 +351,24 @@ fn scan_wifi(force_rescan: bool) -> WifiScan {
                             let secure = nw.bSecurityEnabled.as_bool();
                             let auth = nw.dot11DefaultAuthAlgorithm.0;
                             let profile = if known { from_w(&nw.strProfileName) } else { String::new() };
-                            let enterprise = is_enterprise_auth(auth, secure);
 
                             if connected && res.current_ssid.is_empty() {
                                 res.current_ssid = ssid.clone();
                             }
 
-                            if let Some(ex) = res.nets.iter_mut().find(|x| x.ssid == ssid) {
-                                ex.connected |= connected;
-                                ex.known |= known;
-                                ex.signal = ex.signal.max(nw.wlanSignalQuality);
-                                if ex.profile.is_empty() && !profile.is_empty() {
-                                    ex.profile = profile;
+                            // Mantenha perfil, segurança e placa da mesma entrada, mesmo com SSIDs repetidos.
+                            let net = WifiNet {
+                                ssid, adapter: info.InterfaceGuid, signal: nw.wlanSignalQuality,
+                                secure, known, connected,
+                                enterprise: auth == DOT11_AUTH_ALGO_WPA.0 || auth == DOT11_AUTH_ALGO_RSNA.0,
+                                auth, profile,
+                            };
+                            if let Some(ex) = res.nets.iter_mut().find(|x| x.ssid == net.ssid) {
+                                if (net.connected, net.known, net.secure, net.signal) > (ex.connected, ex.known, ex.secure, ex.signal) {
+                                    *ex = net;
                                 }
                             } else {
-                                res.nets.push(WifiNet {
-                                    ssid,
-                                    signal: nw.wlanSignalQuality,
-                                    secure,
-                                    known,
-                                    connected,
-                                    enterprise,
-                                    auth,
-                                    profile,
-                                });
+                                res.nets.push(net);
                             }
                         }
                         WlanFreeMemory(nl as *const c_void);
@@ -447,8 +460,9 @@ fn connect_wifi_sync(net: &WifiNet, password: &str) -> (bool, Option<GUID>) {
         let mut criado = None;
         let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
         if WlanEnumInterfaces(h, None, &mut list) == 0 && !list.is_null() {
-            if (*list).dwNumberOfItems > 0 {
-                let g = (*list).InterfaceInfo[0].InterfaceGuid;
+            let items = std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), (*list).dwNumberOfItems as usize);
+            if items.iter().any(|info| info.InterfaceGuid == net.adapter) {
+                let g = net.adapter;
                 let profile = if net.known && !net.profile.is_empty() && password.is_empty() {
                     Some(net.profile.clone())
                 } else if perfil_existe(h, &g, &net.ssid) {
@@ -456,7 +470,9 @@ fn connect_wifi_sync(net: &WifiNet, password: &str) -> (bool, Option<GUID>) {
                     // segurança ou opções): usa ele em vez de sobrescrever sem avisar
                     Some(net.ssid.clone())
                 } else {
-                    let au = if !net.secure {
+                    let au = if net.auth == DOT11_AUTH_ALGO_OWE.0 {
+                        "OWE"
+                    } else if !net.secure {
                         "open"
                     } else if net.auth == DOT11_AUTH_ALGO_WPA3_SAE.0 {
                         "WPA3SAE"
@@ -465,12 +481,12 @@ fn connect_wifi_sync(net: &WifiNet, password: &str) -> (bool, Option<GUID>) {
                     } else {
                         "WPA2PSK"
                     };
-                    let enc = if net.secure { "AES" } else { "none" };
+                    let enc = if au != "open" { "AES" } else { "none" };
                     let mut x = format!(
                         "<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{0}</name><SSIDConfig><SSID><name>{0}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption><authentication>{au}</authentication><encryption>{enc}</encryption><useOneX>false</useOneX></authEncryption>",
                         xml_escape(&net.ssid)
                     );
-                    if net.secure {
+                    if net.join() == Join::Password {
                         x += &format!(
                             "<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>",
                             xml_escape(password)
@@ -506,7 +522,7 @@ fn connect_wifi_sync(net: &WifiNet, password: &str) -> (bool, Option<GUID>) {
     }
 }
 
-fn query_connection_state() -> (bool, bool, String) {
+fn query_connection_state(adapter: GUID) -> (bool, bool, String) {
     unsafe {
         let (mut ver, mut h) = (0u32, HANDLE::default());
         if WlanOpenHandle(2, None, &mut ver, &mut h) != 0 {
@@ -519,6 +535,9 @@ fn query_connection_state() -> (bool, bool, String) {
         if WlanEnumInterfaces(h, None, &mut list) == 0 && !list.is_null() {
             let items = std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), (*list).dwNumberOfItems as usize);
             for info in items {
+                if info.InterfaceGuid != adapter {
+                    continue;
+                }
                 if info.isState != wlan_interface_state_disconnected {
                     disconnected = false;
                 }
@@ -545,6 +564,7 @@ fn start_connect(net: WifiNet, password: String) {
     let seq = CONN_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     st.connecting_ssid = Some(net.ssid.clone());
     st.err_msg = None;
+    replace_window();
     st.last_frame = anim::now();
     ui::frame_clock(st.g.wnd, WM_WIFI_FRAME, true);
     paint();
@@ -560,7 +580,7 @@ fn start_connect(net: WifiNet, password: String) {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
-                let (conn, disc, cur) = query_connection_state();
+                let (conn, disc, cur) = query_connection_state(net.adapter);
                 if conn && cur == ssid {
                     ok = true;
                     break;
@@ -735,7 +755,19 @@ fn list_content_h(scan: &WifiScan) -> f32 {
     h + 6.0
 }
 
+fn show_portal(scan: &WifiScan) -> bool {
+    scan.nets.iter().any(|n| n.connected && (!n.secure || n.auth == DOT11_AUTH_ALGO_OWE.0))
+}
+
+fn extra_row(st: &S) -> bool {
+    st.pw_target.is_none() && (st.err_msg.is_some() || show_portal(&st.scan))
+}
+
 fn panel_h() -> f32 {
+    content_h() + if extra_row(s()) { ROW_H } else { 0.0 }
+}
+
+fn content_h() -> f32 {
     let st = s();
     if st.pw_target.is_some() {
         return PW_H + if st.err_msg.is_some() { 20.0 } else { 0.0 };
@@ -1187,6 +1219,16 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, fade: f32) {
         return;
     }
 
+    let h = content_h();
+    if extra_row(st) {
+        let row = rf(PAD, h - 2.0, mw - PAD, h + ROW_H - 2.0);
+        if let Some(err) = &st.err_msg {
+            text(dc, &br, err, row, &tf[2], RED);
+        } else {
+            text(dc, &br, &tr("Abrir página de login da rede"), row, &tf[2], BLUE);
+            st.hits.push((HitId::Portal, row));
+        }
+    }
     if sequoia() {
         paint_sequoia(dc, &br, &rt, &p, mw, h, dark);
         dc.PopLayer();
@@ -1459,6 +1501,30 @@ fn open_wifi_settings() {
     }
 }
 
+pub(crate) fn join_from_control_center(anchor: RECT, net: WifiNet) {
+    if !is_open() {
+        open_panel(anchor);
+    }
+    if is_open() {
+        select_network(net);
+    }
+}
+
+fn select_network(net: WifiNet) {
+    if s().connecting_ssid.is_some() {
+        return;
+    }
+    match net.join() {
+        Join::Direct => start_connect(net, String::new()),
+        Join::Password => enter_password_mode(net),
+        Join::NeedsProfile => {
+            s().err_msg = Some(tr("Esta rede exige um perfil de Wi-Fi."));
+            replace_window();
+            paint();
+        }
+    }
+}
+
 fn enter_password_mode(net: WifiNet) {
     let st = s();
     st.pw_target = Some(net);
@@ -1600,16 +1666,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             }
             if w_.0 == 1 {
                 changed = true;
-                if let Some((ssid, ok)) = CONN_RES.lock().unwrap().take() {
-                    if st.connecting_ssid.as_deref() == Some(ssid.as_str()) {
-                        st.connecting_ssid = None;
-                    }
+                let result = CONN_RES.lock().unwrap().take();
+                if let Some((ssid, ok)) = result.filter(|(ssid, _)| st.connecting_ssid.as_ref() == Some(ssid)) {
+                    st.connecting_ssid = None;
                     if ok {
                         if st.pw_target.as_ref().is_some_and(|n| n.ssid == ssid) {
                             leave_password_mode();
                         }
                     } else if st.pw_target.as_ref().is_some_and(|n| n.ssid == ssid) {
                         st.err_msg = Some(tr("Não foi possível conectar. Verifique a senha."));
+                    } else {
+                        st.err_msg = Some(tr("Não foi possível conectar."));
                     }
                 }
                 menubar::wifi_changed();
@@ -1660,6 +1727,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                     paint();
                 }
                 Some(HitId::Refresh) => {
+                    st.err_msg = None;
+                    replace_window();
                     st.scanning = true;
                     start_scan(true);
                     paint();
@@ -1670,15 +1739,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 }
                 Some(HitId::Net(i)) => {
                     if let Some(net) = st.scan.nets.get(i).cloned() {
-                        if net.enterprise {
-                            fechar();
-                            shell::abrir_simples("ms-availablenetworks:", "");
-                        } else if net.known || !net.secure {
-                            start_connect(net, String::new());
-                        } else {
-                            enter_password_mode(net);
-                        }
+                        select_network(net);
                     }
+                }
+                Some(HitId::Portal) => {
+                    fechar();
+                    shell::abrir_simples("http://www.msftconnecttest.com/redirect", "");
                 }
                 Some(HitId::WinFlyout) => {
                     fechar();
@@ -1829,6 +1895,11 @@ pub fn toggle(item: RECT) {
     if unsafe { GetTickCount() }.wrapping_sub(st.closed_at) < 120 {
         return;
     }
+    open_panel(item);
+}
+
+fn open_panel(item: RECT) {
+    let st = s();
     if st.g.wnd.0.is_null() {
         st.pending_ssid = None;
         open_wifi_settings();
@@ -1908,7 +1979,7 @@ mod selection_tests {
     use super::*;
 
     fn net(ssid: &str, known: bool, secure: bool, enterprise: bool, connected: bool) -> WifiNet {
-        WifiNet { ssid: ssid.into(), signal: 80, secure, known, connected, enterprise, auth: 0, profile: String::new() }
+        WifiNet { ssid: ssid.into(), adapter: GUID::default(), signal: 80, secure, known, connected, enterprise, auth: 0, profile: String::new() }
     }
 
     #[test]
@@ -1932,5 +2003,40 @@ mod selection_tests {
         assert!(disconnect_matches("NewNetwork", "NewNetwork"));
         let scan = WifiScan { radio_on: true, current_ssid: "NewNetwork".into(), nets: vec![net("NewNetwork", true, true, false, true)], ..Default::default() };
         assert_eq!(selection_decision(&scan, "OldNetwork"), SelectionDecision::Missing);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn network(auth: DOT11_AUTH_ALGORITHM) -> WifiNet {
+        WifiNet {
+            ssid: "Test".into(), adapter: GUID::default(), signal: 70,
+            secure: auth != DOT11_AUTH_ALGO_80211_OPEN, known: false,
+            connected: false, enterprise: false, auth: auth.0, profile: String::new(),
+        }
+    }
+
+    #[test]
+    fn portal_login_is_optional_and_only_after_association() {
+        for auth in [DOT11_AUTH_ALGO_80211_OPEN, DOT11_AUTH_ALGO_OWE] {
+            let mut scan = WifiScan { nets: vec![network(auth)], ..Default::default() };
+            assert_eq!(scan.nets[0].join(), Join::Direct);
+            assert!(!show_portal(&scan));
+            scan.nets[0].connected = true;
+            assert!(show_portal(&scan));
+        }
+    }
+
+    #[test]
+    fn personal_password_stays_in_panel_and_saved_profiles_take_priority() {
+        for auth in [DOT11_AUTH_ALGO_WPA_PSK, DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA3_SAE, DOT11_AUTH_ALGO_RSNA] {
+            let mut net = network(auth);
+            assert_eq!(net.join(), if auth == DOT11_AUTH_ALGO_RSNA { Join::NeedsProfile } else { Join::Password });
+            net.known = true;
+            net.profile = "Saved".into();
+            assert_eq!(net.join(), Join::Direct);
+        }
     }
 }

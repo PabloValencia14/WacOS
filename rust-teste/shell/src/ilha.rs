@@ -258,20 +258,27 @@ fn panel_w() -> f32 {
 fn panel_h() -> f32 {
     PANEL_H0 * panel_z() * panel_h_scale() + 6.0
 }
-const HUB_DETAIL_BAR_H: f32 = 32.0;
-const HUB_DETAIL_BODY_H: f32 = 400.0;
-const HUB_DETAIL_TOTAL_H: f32 = HUB_DETAIL_BAR_H + HUB_DETAIL_BODY_H;
-const PANEL_CONTENT_TOP_INSET: f32 = 48.0;
-/// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; o painel respeita o limite de área disponível
+/// a ilha compacta com visualizador (ilha_tamanho=compacto): combina capa/visualizador integrado com menu flutuante desfocado
+const MEDIO_W: f32 = 436.0;
+const MEDIO_H: f32 = 158.0;
+const K_MEDIO_MENU: u64 = 0xA100_0000_0000_0050;
+/// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; com a ilha compacta/média/grande, cresce junto
 fn wmax() -> f32 {
-    if notch() && ia().grande { 880.0f32.max(panel_w() + 78.0) } else if ia().grande { WMAX0.max(panel_w() + 78.0) } else { WMAX0 }
+    if ia().grande {
+        WMAX0.max(panel_w() + 38.0 + 40.0)
+    } else if ia().medio {
+        WMAX0.max(MEDIO_W + 38.0 + 40.0)
+    } else {
+        WMAX0
+    }
 }
 fn hmax() -> f32 {
     if ia().grande {
-        let panel_h = expanded_max_viewport_h() * panel_z() * panel_h_scale() + 6.0;
-        HMAX0.max(s().bar_pt + 40.0 + panel_h + 30.0)
+        HMAX0.max(s().bar_pt + 40.0 + panel_h() + 30.0)
+    } else if ia().medio {
+        HMAX0.max(s().bar_pt + MEDIO_H + 64.0)
     } else {
-        HMAX0.max(if t3_active_prompt().is_some() { 420.0 } else { HMAX0 })
+        HMAX0
     }
 }
 const PILL_H: f32 = 22.0;
@@ -341,11 +348,14 @@ struct Media {
     can_repeat: bool,
     title: String,
     artist: String,
+    album: String,
     aumid: String,
     art: Vec<u8>,
     aw: u32,
     ah: u32,
     art_gen: u32,
+    anim_mp4: String,
+    anim_gen: u32,
     tint: Cor,
     pos: f64,
     len: f64,
@@ -488,6 +498,9 @@ enum HitId {
     T3CurrentStep,
     SimpItem,
     IaQuotaRefresh,
+    MedioBtn,
+    MedioBg,
+    MedioTab,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -610,9 +623,13 @@ struct S {
     self_copy: bool,
     shelf: Vec<String>,
     shelf_icons: HashMap<String, Option<ID2D1Bitmap>>,
+    /// a geração do dispositivo da interface (ui::gpu_geracao) em que art e shelf_icons foram feitos
+    ger_ui: u32,
     st: Stats,
     last_idle: u64,
     last_kern: u64,
+    /// a última amostra do Sistema (anim::now)
+    stats_at: f64,
     last_user: u64,
     last_net_at: f64,
     net_last: HashMap<u32, (u32, u32)>,
@@ -739,9 +756,11 @@ fn s() -> &'static mut S {
         self_copy: false,
         shelf: Vec::new(),
         shelf_icons: HashMap::new(),
+        ger_ui: 0,
         st: Stats::default(),
         last_idle: 0,
         last_kern: 0,
+        stats_at: 0.0,
         last_user: 0,
         last_net_at: 0.0,
         net_last: HashMap::new(),
@@ -912,6 +931,10 @@ struct MediaShared {
 static MMX: Mutex<Option<MediaShared>> = Mutex::new(None);
 static MCV: Condvar = Condvar::new();
 static M_THREAD: AtomicBool = AtomicBool::new(false);
+/// Polling de seek fica ativo apenas com letras sincronizadas habilitadas.
+static LETRA_ATIVA: AtomicBool = AtomicBool::new(false);
+/// já há um WM_IL_MEDIA esperando na fila da ilha (GitHub #197)
+static MEDIA_NA_FILA: AtomicBool = AtomicBool::new(false);
 fn with_m<R>(f: impl FnOnce(&mut MediaShared) -> R) -> R {
     let mut g = MMX.lock().unwrap();
     f(g.get_or_insert_with(|| MediaShared { md: Media::default(), wake: false, rebind: false, cmds: Vec::new(), art_hash: 0 }))
@@ -922,6 +945,61 @@ fn media_wake(rebind: bool) {
         m.rebind |= rebind;
     });
     MCV.notify_all();
+}
+pub fn media_wake_lock() {
+    media_wake(true);
+}
+fn live_playback_pos(pos: f64, at_ms: f64, len: f64, playing: bool, has: bool, now_ms: f64) -> f64 {
+    let mut live = if pos.is_finite() && pos > 0.0 { pos } else { 0.0 };
+    if playing && has && now_ms.is_finite() && at_ms.is_finite() {
+        let dt = (now_ms - at_ms) / 1000.0;
+        if dt > 0.0 && dt < 6.0 * 3600.0 {
+            live += dt;
+        }
+    }
+    if len.is_finite() && len > 1.0 {
+        live = live.min(len);
+    }
+    live
+}
+fn sync_auth_media() {
+    let now_ms = anim::now();
+    let snap = with_m(|m| {
+        let d = &m.md;
+        let need_art = d.has && !d.art.is_empty() && crate::bloqueio_midia::needs_art(d.art_gen);
+        let mut flags = 0u32;
+        if d.can_shuffle {
+            flags |= 1 << 0;
+        }
+        if d.shuffle {
+            flags |= 1 << 1;
+        }
+        if d.can_repeat {
+            flags |= 1 << 2;
+        }
+        flags |= ((d.repeat.clamp(0, 2) as u32) & 0x3) << 3;
+        let live_pos = live_playback_pos(d.pos, d.at, d.len, d.playing, d.has, now_ms);
+        (
+            d.has,
+            d.playing,
+            d.tint,
+            live_pos,
+            d.len,
+            d.title.clone(),
+            d.artist.clone(),
+            d.album.clone(),
+            d.art_gen,
+            d.aw,
+            d.ah,
+            if need_art { d.art.clone() } else { Vec::new() },
+            flags,
+            d.anim_gen,
+            d.anim_mp4.clone(),
+        )
+    });
+    crate::bloqueio_midia::publish(
+        snap.0, snap.1, snap.2, snap.3, snap.4, &snap.5, &snap.6, &snap.7, snap.8, snap.9, snap.10, &snap.11, snap.12, snap.13, &snap.14,
+    );
 }
 /// FNV-1a dos pixels: diz se a capa que o app mandou é a mesma que já está na ilha (PR #223, issue #218)
 fn hash_art(px: &[u8]) -> u64 {
@@ -962,31 +1040,83 @@ fn art_tint(px: &[u8]) -> Cor {
     let k = 0.25;
     col((r + (1.0 - r) * k) as f32, (g + (1.0 - g) * k) as f32, (b + (1.0 - b) * k) as f32, 1.0)
 }
-/// a sessão que está tocando; senão a "atual" do Windows; senão uma pausada (o Spotify tocando com uma aba parada)
+/// a sessão que está tocando; senão a "atual" do Windows (pausada/mudando/parada); senão qualquer outra pausada/parada
 fn pick_session(mgr: &GlobalSystemMediaTransportControlsSessionManager) -> Option<GlobalSystemMediaTransportControlsSession> {
     use GlobalSystemMediaTransportControlsSessionPlaybackStatus as PS;
     let cur = mgr.GetCurrentSession().ok();
     let status = |x: &GlobalSystemMediaTransportControlsSession| x.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).ok();
-    if let Some(c) = &cur {
-        if status(c) == Some(PS::Playing) {
-            return cur;
-        }
+    let cur_st = cur.as_ref().and_then(&status);
+    if cur_st == Some(PS::Playing) {
+        return cur;
     }
     let mut paused = None;
+    let mut stopped = None;
     if let Ok(all) = mgr.GetSessions() {
         for x in all {
             match status(&x) {
                 Some(PS::Playing) => return Some(x),
-                Some(PS::Paused) if paused.is_none() => paused = Some(x),
+                Some(PS::Paused | PS::Changing) if paused.is_none() => paused = Some(x),
+                Some(PS::Stopped) if stopped.is_none() => stopped = Some(x),
                 _ => {}
             }
         }
     }
-    cur.or(paused)
+    if matches!(cur_st, Some(PS::Paused | PS::Changing)) {
+        return cur;
+    }
+    paused.or(cur).or(stopped)
 }
 fn ticks_now() -> i64 {
     let ft = unsafe { GetSystemTimeAsFileTime() };
     ((ft.dwHighDateTime as i64) << 32) | ft.dwLowDateTime as i64
+}
+/// Checagem leve para players que atrasam/omitem TimelinePropertiesChanged ao buscar.
+/// Não relê metadados/capa nem acessa rede; uma única chamada síncrona ao GSMTC.
+fn refresh_timeline(ses: &GlobalSystemMediaTransportControlsSession) -> Result<bool> {
+    let tl = ses.GetTimelineProperties()?;
+    let (start, end, mut pos) = (
+        tl.StartTime()?.Duration as f64 / 1e7,
+        tl.EndTime()?.Duration as f64 / 1e7,
+        tl.Position()?.Duration as f64 / 1e7,
+    );
+    let len = (end - start).max(0.0);
+    pos -= start;
+    let playing = with_m(|m| m.md.playing);
+    if playing && len > 1.0 {
+        let age = (ticks_now() - tl.LastUpdatedTime()?.UniversalTime) as f64 / 1e7;
+        if age > 0.0 && age < 6.0 * 3600.0 {
+            pos += age;
+        }
+    }
+    if !pos.is_finite() {
+        return Ok(false);
+    }
+    pos = pos.max(0.0);
+    if len > 1.0 {
+        pos = pos.min(len);
+    }
+    let now = anim::now();
+    let mut seeked = false;
+    with_m(|m| {
+        if !m.md.has || len <= 1.0 {
+            return;
+        }
+        let expected = live_playback_pos(m.md.pos, m.md.at, m.md.len, m.md.playing, m.md.has, now);
+        // Pequeno atraso de GSMTC (<1,8 s atrás do relógio local enquanto toca) não deve puxar a barra para trás.
+        let backward_jitter = m.md.playing && pos < expected && (expected - pos) < 1.8;
+        if !backward_jitter && is_seek(expected, pos) {
+            m.md.pos = pos;
+            m.md.len = len;
+            m.md.start = start;
+            m.md.at = now;
+            seeked = true;
+        }
+    });
+    Ok(seeked)
+}
+const SEEK_EPSILON_SECONDS: f64 = 0.45;
+fn is_seek(expected: f64, actual: f64) -> bool {
+    expected.is_finite() && actual.is_finite() && (actual - expected).abs() >= SEEK_EPSILON_SECONDS
 }
 fn wake_handler<A, B>(rebind: bool) -> TypedEventHandler<A, B>
 where
@@ -1006,11 +1136,61 @@ fn http_get(url: &str) -> Option<Vec<u8>> {
     use std::os::windows::process::CommandExt;
     let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let o = std::process::Command::new(format!("{sys}\\System32\\curl.exe"))
-        .args(["-s", "-f", "-L", "--max-time", "8", url])
+        .args(["-s", "-f", "-L", "--max-time", "10", url])
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
         .ok()?;
     (o.status.success() && !o.stdout.is_empty()).then_some(o.stdout)
+}
+fn http_content_length(url: &str) -> u64 {
+    use std::os::windows::process::CommandExt;
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let Ok(o) = std::process::Command::new(format!("{sys}\\System32\\curl.exe"))
+        .args(["-s", "-f", "-I", "-L", "--max-time", "6", url])
+        .creation_flags(0x0800_0000)
+        .output() else { return 0 };
+    if !o.status.success() {
+        return 0;
+    }
+    let txt = String::from_utf8_lossy(&o.stdout);
+    let mut cl = 0u64;
+    for line in txt.lines() {
+        let low = line.trim().to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix("content-length:") {
+            if let Ok(v) = rest.trim().parse::<u64>() {
+                cl = v;
+            }
+        }
+    }
+    cl
+}
+fn http_get_to_file_progress(url: &str, dest: &std::path::Path, max_secs: u32, total_bytes: u64, on_pct: impl Fn(u8)) -> bool {
+    use std::os::windows::process::CommandExt;
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let secs = max_secs.to_string();
+    let Some(dest_str) = dest.to_str() else { return false };
+    let Ok(mut child) = std::process::Command::new(format!("{sys}\\System32\\curl.exe"))
+        .args(["-s", "-f", "-L", "--max-time", &secs, "-o", dest_str, url])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .spawn() else { return false };
+    let mut step = 0u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) => {
+                step += 1;
+                let cur = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+                let pct = if total_bytes > 0 {
+                    ((cur.saturating_mul(100)) / total_bytes).clamp(2, 99) as u8
+                } else {
+                    ((step * 5).clamp(5, 92)) as u8
+                };
+                on_pct(pct);
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(_) => return false,
+        }
+    }
 }
 fn decode_bytes(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     use comum::windows::Win32::Graphics::Imaging::*;
@@ -1032,26 +1212,278 @@ fn decode_bytes(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         Some((w, h, px))
     }
 }
-fn capa_da_internet(titulo: &str, artista: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let mut t = titulo.to_string();
-    for corte in [" (feat", " (Feat", " [", " - "] {
-        if let Some(i) = t.find(corte).filter(|&i| i > 0) {
-            t.truncate(i);
-        }
-    }
-    let termo: String = format!("{artista} {t}")
-        .bytes()
+struct ItunesSong {
+    artist: String,
+    track: String,
+    collection: String,
+    collection_url: String,
+    artwork_100: String,
+}
+fn url_encode_term(term: &str) -> String {
+    term.bytes()
         .map(|c| match c {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' => (c as char).to_string(),
             b' ' => "+".to_string(),
             _ => format!("%{c:02X}"),
         })
-        .collect();
-    let j = String::from_utf8_lossy(&http_get(&format!("https://itunes.apple.com/search?entity=song&limit=1&term={termo}"))?).to_string();
-    let k = j.find("\"artworkUrl100\"")?;
-    let a = k + j[k..].find("https://")?;
-    let z = a + j[a..].find('"')?;
-    let url = j[a..z].replace("100x100bb", "600x600bb");
+        .collect()
+}
+fn norm_words(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_space = true;
+    for ch in s.chars() {
+        for lc in ch.to_lowercase() {
+            if lc.is_alphanumeric() {
+                out.push(lc);
+                last_space = false;
+            } else if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+fn strip_enclosed_tags(input: &str, only_version_or_noise: bool) -> String {
+    let mut s = input.to_string();
+    loop {
+        let trimmed = s.trim_end();
+        let mut cut = None;
+        for (open, close) in [('(', ')'), ('[', ']')] {
+            if trimmed.ends_with(close) {
+                if let Some(idx) = trimmed.rfind(open) {
+                    let inner = trimmed[idx + 1..trimmed.len() - 1].to_lowercase();
+                    let is_noise = open == '['
+                        || inner.contains("official")
+                        || inner.contains("lyric")
+                        || inner.contains("audio")
+                        || inner.contains("video")
+                        || inner.contains("visualizer")
+                        || inner.starts_with("feat")
+                        || inner.starts_with("ft.")
+                        || inner.starts_with("ft ")
+                        || inner.starts_with("with ")
+                        || matches!(inner.trim(), "hd" | "hq" | "4k" | "mv" | "m/v" | "explicit");
+                    let is_ver = inner.contains("acoustic")
+                        || inner.contains("remix")
+                        || inner.contains("live")
+                        || inner.contains("remaster")
+                        || inner.contains("version")
+                        || inner.contains("edit")
+                        || inner.contains("slowed")
+                        || inner.contains("sped up")
+                        || inner.contains("deluxe")
+                        || inner.contains("instrumental");
+                    if is_noise || (!only_version_or_noise && is_ver) {
+                        cut = Some(idx);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(idx) = cut {
+            let candidate = trimmed[..idx].trim();
+            if !candidate.is_empty() {
+                s = candidate.to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    s.trim().to_string()
+}
+fn strip_trailing_dash_tag(s: &str, include_versions: bool) -> String {
+    let mut out = s.trim().to_string();
+    for sep in [" - ", " – ", " — "] {
+        if let Some(idx) = out.rfind(sep) {
+            let rhs = out[idx + sep.len()..].to_lowercase();
+            let is_noise = rhs.contains("official")
+                || rhs.contains("lyric")
+                || rhs.contains("audio")
+                || rhs.contains("video")
+                || rhs.contains("topic")
+                || (include_versions
+                    && (rhs.contains("remaster")
+                        || rhs.contains("acoustic")
+                        || rhs.contains("remix")
+                        || rhs.contains("live")
+                        || rhs.contains("radio edit")
+                        || rhs.contains("version")
+                        || rhs.contains("single")
+                        || rhs == "ep"));
+            if is_noise && !out[..idx].trim().is_empty() {
+                out = out[..idx].trim().to_string();
+            }
+        }
+    }
+    out
+}
+fn clean_artist_str(raw: &str) -> String {
+    let mut a = raw.trim().to_string();
+    for sep in [" • ", " · ", " | "] {
+        if let Some(i) = a.find(sep) {
+            if !a[..i].trim().is_empty() {
+                a.truncate(i);
+            }
+        }
+    }
+    a = strip_trailing_dash_tag(&a, true);
+    let low = a.to_lowercase();
+    if low.ends_with("vevo") && a.len() > 7 {
+        a.truncate(a.len() - 4);
+    }
+    a.trim().to_string()
+}
+fn primary_artist_str(clean_artist: &str) -> String {
+    let mut best = clean_artist.trim();
+    for sep in [",", ";", "&", " x ", " X ", " ft.", " Ft.", " feat.", " Feat."] {
+        if let Some(i) = best.find(sep) {
+            let cand = best[..i].trim();
+            if !cand.is_empty() {
+                best = cand;
+            }
+        }
+    }
+    best.trim().to_string()
+}
+fn split_artist_tokens(s: &str) -> Vec<String> {
+    let replaced = s
+        .replace('&', ",")
+        .replace(';', ",")
+        .replace(" feat. ", ",")
+        .replace(" Feat. ", ",")
+        .replace(" ft. ", ",")
+        .replace(" Ft. ", ",")
+        .replace(" featuring ", ",")
+        .replace(" x ", ",")
+        .replace(" X ", ",");
+    replaced
+        .split(',')
+        .map(norm_words)
+        .filter(|t| t.len() >= 2)
+        .collect()
+}
+fn artists_match(playing_artist: &str, primary_artist: &str, itunes_artist: &str) -> bool {
+    let pa_norm = norm_words(primary_artist);
+    if pa_norm.is_empty() {
+        return true;
+    }
+    let ia_norm = norm_words(itunes_artist);
+    if ia_norm.is_empty() {
+        return false;
+    }
+    if ia_norm == pa_norm || ia_norm.contains(&pa_norm) || pa_norm.contains(&ia_norm) {
+        return true;
+    }
+    let mut p_toks = split_artist_tokens(playing_artist);
+    if !p_toks.contains(&pa_norm) {
+        p_toks.push(pa_norm);
+    }
+    let i_toks = split_artist_tokens(itunes_artist);
+    for pt in &p_toks {
+        for it in &i_toks {
+            if pt == it || (pt.len() >= 4 && it.contains(pt.as_str())) || (it.len() >= 4 && pt.contains(it.as_str())) {
+                return true;
+            }
+        }
+    }
+    false
+}
+fn titles_match(base_title: &str, itunes_track: &str) -> bool {
+    let bt = norm_words(base_title);
+    let it = norm_words(&strip_enclosed_tags(itunes_track, false));
+    if bt.is_empty() || it.is_empty() {
+        return false;
+    }
+    if bt == it || it.contains(&bt) || bt.contains(&it) {
+        return true;
+    }
+    let b_words: Vec<&str> = bt.split_whitespace().filter(|w| w.len() >= 2).collect();
+    let i_words: Vec<&str> = it.split_whitespace().collect();
+    if b_words.is_empty() {
+        return false;
+    }
+    let hits = b_words.iter().filter(|w| i_words.contains(w)).count();
+    hits * 2 >= b_words.len()
+}
+fn clean_track_artist_for_lookup(titulo: &str, artista: &str, album: &str) -> (String, String, String, String, String) {
+    let mut full_artist = clean_artist_str(artista);
+    let mut t = titulo.trim().to_string();
+    if let Some(i) = t.find(" | ") {
+        if !t[..i].trim().is_empty() {
+            t.truncate(i);
+        }
+    }
+    let mut primary = primary_artist_str(&full_artist);
+    for sep in [" - ", " – ", " — "] {
+        if let Some(idx) = t.find(sep) {
+            let lhs = t[..idx].trim();
+            let rhs = t[idx + sep.len()..].trim();
+            if !lhs.is_empty() && !rhs.is_empty() {
+                let lhs_is_artist = primary.is_empty()
+                    || artists_match(&full_artist, &primary, &clean_artist_str(lhs));
+                if lhs_is_artist {
+                    if primary.is_empty() {
+                        full_artist = clean_artist_str(lhs);
+                        primary = primary_artist_str(&full_artist);
+                    }
+                    t = rhs.to_string();
+                    break;
+                }
+            }
+        }
+    }
+    let clean_t = strip_trailing_dash_tag(&strip_enclosed_tags(&t, true), false);
+    let base_t = strip_trailing_dash_tag(&strip_enclosed_tags(&clean_t, false), true);
+    let clean_al = strip_trailing_dash_tag(&strip_enclosed_tags(album.trim(), true), true);
+    (clean_t, base_t, full_artist, primary, clean_al)
+}
+fn query_itunes_songs(term: &str, limit: usize) -> Vec<ItunesSong> {
+    if term.trim().is_empty() {
+        return Vec::new();
+    }
+    let encoded = url_encode_term(term);
+    let Some(bytes) = http_get(&format!("https://itunes.apple.com/search?entity=song&limit={limit}&term={encoded}")) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("results").and_then(|r| r.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let collection_url = item.get("collectionViewUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let artwork_100 = item.get("artworkUrl100").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if collection_url.is_empty() && artwork_100.is_empty() {
+                return None;
+            }
+            Some(ItunesSong {
+                artist: item.get("artistName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                track: item.get("trackName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                collection: item.get("collectionName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                collection_url,
+                artwork_100,
+            })
+        })
+        .collect()
+}
+fn canonical_album_url(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
+}
+fn extract_mvod_m3u8(html: &str) -> Option<String> {
+    let mk = html.find("https://mvod.itunes.apple.com/")?;
+    let me = mk + html[mk..].find(".m3u8")? + 5;
+    Some(html[mk..me].to_string())
+}
+fn query_itunes_art(term: &str, primary_artist: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let songs = query_itunes_songs(term, 4);
+    let pick = songs
+        .iter()
+        .find(|s| !s.artwork_100.is_empty() && artists_match(primary_artist, primary_artist, &s.artist))
+        .or_else(|| songs.iter().find(|s| !s.artwork_100.is_empty()))?;
+    let url = pick.artwork_100.replace("100x100bb", "600x600bb");
     decode_bytes(&http_get(&url)?)
 }
 #[derive(Default)]
@@ -1113,6 +1545,221 @@ fn zero_samples_with_duration_keep_the_playback_clock() {
     assert_eq!(estimated_position(pos, 1000.0, true, 240.0, Some(0.0)), 0.0);
     assert_eq!(estimated_position(pos, 1000.0, true, 240.0, Some(72.0)), 72.0);
 }
+fn fetch_apple_motion_mp4(titulo: &str, artista: &str, album: &str) -> Option<String> {
+    let (clean_t, base_t, clean_a, primary, clean_al) = clean_track_artist_for_lookup(titulo, artista, album);
+    if clean_t.is_empty() && base_t.is_empty() {
+        return None;
+    }
+
+    let mut terms: Vec<String> = Vec::new();
+    let mut push_term = |s: String| {
+        let s = s.trim().to_string();
+        if !s.is_empty() && !terms.iter().any(|e| e.eq_ignore_ascii_case(&s)) {
+            terms.push(s);
+        }
+    };
+    if !primary.is_empty() {
+        push_term(format!("{primary} {clean_t}"));
+        if !clean_al.is_empty() && norm_words(&clean_al) != norm_words(&clean_t) {
+            push_term(format!("{primary} {clean_al} {base_t}"));
+        }
+        if !base_t.is_empty() && norm_words(&base_t) != norm_words(&clean_t) {
+            push_term(format!("{primary} {base_t}"));
+        }
+        if norm_words(&clean_a) != norm_words(&primary) {
+            push_term(format!("{clean_a} {clean_t}"));
+        }
+    } else {
+        push_term(clean_t.clone());
+        if !base_t.is_empty() {
+            push_term(base_t.clone());
+        }
+    }
+
+    let mut candidates: Vec<(i32, ItunesSong)> = Vec::new();
+    let mut seen_canon = std::collections::HashSet::new();
+    let al_norm = norm_words(&clean_al);
+    let ct_norm = norm_words(&clean_t);
+    for term in terms {
+        for r in query_itunes_songs(&term, 8) {
+            if r.collection_url.is_empty() {
+                continue;
+            }
+            if !primary.is_empty() && !artists_match(&clean_a, &primary, &r.artist) {
+                continue;
+            }
+            let r_al = norm_words(&r.collection);
+            let same_album = !al_norm.is_empty() && (r_al == al_norm || r_al.contains(&al_norm) || al_norm.contains(&r_al));
+            if !titles_match(&base_t, &r.track) && !same_album {
+                continue;
+            }
+            let canon = canonical_album_url(&r.collection_url).to_string();
+            if !seen_canon.insert(canon) {
+                continue;
+            }
+            let col_low = r.collection.to_lowercase();
+            let trk_low = r.track.to_lowercase();
+            let mut score = 0i32;
+            if same_album {
+                score += 100;
+            }
+            if norm_words(&r.track) == ct_norm {
+                score += 40;
+            }
+            if !col_low.contains(" - single") && !col_low.contains(" - ep") {
+                score += 25;
+            }
+            if !col_low.contains("soundtrack") && !col_low.contains("greatest hits") && !col_low.contains("karaoke") {
+                score += 15;
+            }
+            if !trk_low.contains("live") && !col_low.contains("live") {
+                score += 10;
+            }
+            if !trk_low.contains("remix") && !col_low.contains("remix") {
+                score += 10;
+            }
+            candidates.push((score, r));
+        }
+        if candidates.len() >= 8 {
+            break;
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut master_url = None;
+    for (_, cand) in candidates.into_iter().take(6) {
+        let Some(html_bytes) = http_get(&cand.collection_url) else {
+            continue;
+        };
+        let html = String::from_utf8_lossy(&html_bytes);
+        if let Some(m) = extract_mvod_m3u8(&html) {
+            master_url = Some(m);
+            break;
+        }
+    }
+    let master_url = master_url?;
+
+    let master_bytes = http_get(&master_url)?;
+    let master = String::from_utf8_lossy(&master_bytes);
+    let sub_url = ["960x960.m3u8", "1080x1080.m3u8", "486x486.m3u8", ".m3u8"]
+        .iter()
+        .find_map(|pat| {
+            master
+                .lines()
+                .map(|l| l.trim())
+                .find(|l| !l.starts_with('#') && l.contains(pat) && !l.contains("iframes"))
+                .map(|l| {
+                    if l.starts_with("http") {
+                        l.to_string()
+                    } else if let Some(slash) = master_url.rfind('/') {
+                        format!("{}{}", &master_url[..=slash], l)
+                    } else {
+                        l.to_string()
+                    }
+                })
+        })?;
+
+    let sub_bytes = http_get(&sub_url)?;
+    let sub = String::from_utf8_lossy(&sub_bytes);
+    let mp4_rel = sub
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.starts_with('#') && l.contains(".mp4"))?;
+    let mp4_url = if mp4_rel.starts_with("http") {
+        mp4_rel.to_string()
+    } else if let Some(slash) = sub_url.rfind('/') {
+        format!("{}{}", &sub_url[..=slash], mp4_rel)
+    } else {
+        mp4_rel.to_string()
+    };
+
+    let cache_dir = std::env::var_os("LOCALAPPDATA")
+        .map(|p| std::path::PathBuf::from(p).join("WacOS").join("cache"))?;
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let h = hash_art(format!("{}|{}|{}", clean_t.to_lowercase(), primary.to_lowercase(), clean_al.to_lowercase()).as_bytes());
+    let dest = cache_dir.join(format!("anim_{h:016x}.mp4"));
+    if let Ok(md) = std::fs::metadata(&dest) {
+        if md.len() > 50_000 {
+            crate::bloqueio_midia::set_anim_progress(2, 100);
+            return Some(dest.to_string_lossy().into_owned());
+        }
+    }
+
+    crate::bloqueio_midia::set_anim_progress(1, 2);
+    let total_bytes = http_content_length(&mp4_url);
+    let tmp = cache_dir.join(format!("anim_{h:016x}.tmp"));
+    if !http_get_to_file_progress(&mp4_url, &tmp, 45, total_bytes, |pct| {
+        crate::bloqueio_midia::set_anim_progress(1, pct);
+    }) {
+        let _ = std::fs::remove_file(&tmp);
+        crate::bloqueio_midia::set_anim_progress(3, 0);
+        return None;
+    }
+    if std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) < 50_000 {
+        let _ = std::fs::remove_file(&tmp);
+        crate::bloqueio_midia::set_anim_progress(3, 0);
+        return None;
+    }
+    let _ = std::fs::rename(&tmp, &dest);
+    crate::bloqueio_midia::set_anim_progress(2, 100);
+
+    if let Ok(rd) = std::fs::read_dir(&cache_dir) {
+        let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let p = e.path();
+                let name = p.file_name()?.to_string_lossy();
+                if name.starts_with("anim_") && name.ends_with(".mp4") {
+                    let mt = e.metadata().ok()?.modified().ok()?;
+                    Some((mt, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if files.len() > 6 {
+            files.sort_by_key(|(mt, _)| *mt);
+            for (_, old) in &files[..files.len() - 6] {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+    Some(dest.to_string_lossy().into_owned())
+}
+fn capa_da_internet(titulo: &str, artista: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let (clean_t, base_t, clean_a, primary, _) = clean_track_artist_for_lookup(titulo, artista, "");
+    if !primary.is_empty() {
+        if let Some(res) = query_itunes_art(&format!("{primary} {clean_t}"), &primary) {
+            return Some(res);
+        }
+        if base_t != clean_t && !base_t.is_empty() {
+            if let Some(res) = query_itunes_art(&format!("{primary} {base_t}"), &primary) {
+                return Some(res);
+            }
+        }
+    }
+    if norm_words(&clean_a) != norm_words(&primary) && !clean_a.is_empty() {
+        if let Some(res) = query_itunes_art(&format!("{clean_a} {clean_t}"), &primary) {
+            return Some(res);
+        }
+    }
+    query_itunes_art(clean_t.trim(), &primary)
+}
+/// GitHub #197: espera um pedido WinRT da mídia no máximo `ms`. O .get() esperava para sempre por um app que não
+/// responde (a thread da mídia parava e a ilha ficava presa no estado antigo); passado o prazo, o pedido é cancelado
+fn espera<T: RuntimeType + 'static>(op: Result<comum::windows::Foundation::IAsyncOperation<T>>, ms: u64) -> Result<T> {
+    use comum::windows::Foundation::AsyncStatus;
+    let op = op?;
+    let t0 = unsafe { GetTickCount64() };
+    while op.Status()? == AsyncStatus::Started {
+        if unsafe { GetTickCount64() } - t0 >= ms {
+            let _ = op.Cancel();
+            return Err(Error::from(E_ABORT));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    op.GetResults()
+}
 fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32, f64)>, last_key: &mut String, ret: &mut Retentar) -> Result<()> {
     let (old_app, old_start) = with_m(|m| (m.md.aumid.clone(), m.md.start));
     let same_app = ses.SourceAppUserModelId().map(|id| id.to_string() == old_app).unwrap_or(false);
@@ -1139,7 +1786,11 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     use GlobalSystemMediaTransportControlsSessionPlaybackStatus as PS;
     let pi = ses.GetPlaybackInfo()?;
     let st = pi.PlaybackStatus()?;
-    let mut out = Media { has: st == PS::Playing || st == PS::Paused, playing: st == PS::Playing, ..Default::default() };
+    let mut out = Media {
+        has: matches!(st, PS::Playing | PS::Paused | PS::Changing | PS::Stopped),
+        playing: st == PS::Playing,
+        ..Default::default()
+    };
     if let Ok(c) = pi.Controls() {
         out.can_shuffle = c.IsShuffleEnabled().unwrap_or(false);
         out.can_seek = c.IsPlaybackPositionEnabled().unwrap_or(false);
@@ -1152,9 +1803,10 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
         out.shuffle = sh.Value().unwrap_or(false);
     }
     out.aumid = ses.SourceAppUserModelId()?.to_string();
-    let p = ses.TryGetMediaPropertiesAsync()?.get()?;
+    let p = espera(ses.TryGetMediaPropertiesAsync(), 3000)?;
     out.title = p.Title()?.to_string();
     out.artist = p.Artist()?.to_string();
+    out.album = p.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
     let native_duration = simpmusic::refresh_native_track(&out.title, &out.artist, out.aumid.to_ascii_lowercase().contains("simpmusic"));
     if out.title.is_empty() {
         out.has = false; // aba do navegador parada
@@ -1211,12 +1863,13 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     let need_art = new_track || art_empty;
     let mut settled = !need_art; // a capa desta faixa já está valendo
     let mut new_hash = 0u64;
+    let mut hi_upgrade: Option<(String, String, u64, u32, u32)> = None;
     if out.has && need_art {
-        let dec = p.Thumbnail().ok().and_then(|t| t.OpenReadAsync().ok()).and_then(|a| a.get().ok()).and_then(|st| central::decode_thumb(&st));
+        let dec = p.Thumbnail().ok().and_then(|t| espera(t.OpenReadAsync(), 3000).ok()).and_then(|st| central::decode_thumb(&st));
         match dec {
             Some((w, h, px)) => {
                 let mut img = ui::Img { w, h, px };
-                ui::downscale(&mut img, 256); // capa no máximo 256 px
+                ui::downscale(&mut img, 600); // capa em alta resolução (até 600px) para expandir nítida na tela de bloqueio
                 new_hash = hash_art(&img.px);
                 if new_track && !art_empty && new_hash == cur_hash && ret.vezes < 8 {
                     // a faixa mudou mas o app ainda manda a capa da anterior (Apple Music, issue #218): não grava essa
@@ -1224,6 +1877,9 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
                     ret.vezes += 1;
                     ret.logo = true;
                 } else {
+                    if (img.w < 360 || img.h < 360) && CAPA_BUSCA.load(Ordering::Relaxed) && !out.title.trim().is_empty() {
+                        hi_upgrade = Some((out.title.clone(), out.artist.clone(), new_hash, img.w, img.h));
+                    }
                     out.tint = art_tint(&img.px);
                     (out.aw, out.ah, out.art) = (img.w, img.h, img.px);
                     settled = true;
@@ -1240,7 +1896,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
                 match net {
                     Some((w, h, px)) => {
                         let mut img = ui::Img { w, h, px };
-                        ui::downscale(&mut img, 256);
+                        ui::downscale(&mut img, 600);
                         new_hash = hash_art(&img.px);
                         out.tint = art_tint(&img.px);
                         (out.aw, out.ah, out.art) = (img.w, img.h, img.px);
@@ -1254,6 +1910,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
             }
         }
     }
+    let mut anim_track_changed = false;
     with_m(|m| {
         if out.has && settled && need_art {
             // faixa nova (ou a capa chegou depois)
@@ -1262,11 +1919,116 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
             m.md.art_gen = m.md.art_gen.wrapping_add(1);
             m.art_hash = new_hash; // 0 quando a faixa nova não tem capa: a da anterior não vale mais
         }
-        let (art, aw, ah, tint, gen) = (std::mem::take(&mut m.md.art), m.md.aw, m.md.ah, m.md.tint, m.md.art_gen);
-        m.md = Media { art, aw, ah, tint, art_gen: gen, ..out.clone() };
+        if m.md.title != out.title
+            || m.md.artist != out.artist
+            || m.md.album != out.album
+            || (!out.has && !m.md.anim_mp4.is_empty())
+        {
+            anim_track_changed = out.has && !out.title.trim().is_empty();
+            if !m.md.anim_mp4.is_empty() {
+                m.md.anim_mp4.clear();
+                m.md.anim_gen = m.md.anim_gen.wrapping_add(1);
+            }
+        } else if out.has
+            && !out.title.trim().is_empty()
+            && m.md.anim_mp4.is_empty()
+            && CAPA_BUSCA.load(Ordering::Relaxed)
+            && crate::bloqueio_midia::anim_enabled()
+            && crate::bloqueio_midia::anim_is_idle()
+        {
+            anim_track_changed = true;
+        }
+        if !new_track && out.playing && out.has && m.md.has && m.md.playing {
+            let expected = live_playback_pos(m.md.pos, m.md.at, m.md.len, true, true, agora);
+            if out.pos < expected && (expected - out.pos) < 1.8 {
+                out.pos = expected;
+            }
+        }
+        let (art, aw, ah, tint, gen, anim_mp4, anim_gen) = (
+            std::mem::take(&mut m.md.art),
+            m.md.aw,
+            m.md.ah,
+            m.md.tint,
+            m.md.art_gen,
+            std::mem::take(&mut m.md.anim_mp4),
+            m.md.anim_gen,
+        );
+        m.md = Media { art, aw, ah, tint, art_gen: gen, anim_mp4, anim_gen, ..out.clone() };
     });
+    if anim_track_changed {
+        if !CAPA_BUSCA.load(Ordering::Relaxed) || !crate::bloqueio_midia::anim_enabled() {
+            crate::bloqueio_midia::set_anim_progress(0, 0);
+        } else {
+            let at = out.title.clone();
+            let aa = out.artist.clone();
+            let aal = out.album.clone();
+            std::thread::spawn(move || {
+                static ANIM_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<String>>>> = std::sync::OnceLock::new();
+                let ck = format!("{}|{}|{}", at.trim().to_lowercase(), aa.trim().to_lowercase(), aal.trim().to_lowercase());
+                let cached = ANIM_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap().get(&ck).cloned();
+                let res = match cached {
+                    Some(v) => {
+                        match &v {
+                            Some(_) => crate::bloqueio_midia::set_anim_progress(2, 100),
+                            None => crate::bloqueio_midia::set_anim_progress(3, 0),
+                        }
+                        v
+                    }
+                    None => {
+                        crate::bloqueio_midia::set_anim_progress(0, 0);
+                        let fetched = fetch_apple_motion_mp4(&at, &aa, &aal);
+                        if fetched.is_none() {
+                            crate::bloqueio_midia::set_anim_progress(3, 0);
+                        }
+                        ANIM_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap().insert(ck, fetched.clone());
+                        fetched
+                    }
+                };
+                if let Some(mp4) = res {
+                    let mut ok = false;
+                    with_m(|m| {
+                        if m.md.has && m.md.title == at && m.md.artist == aa {
+                            m.md.anim_mp4 = mp4;
+                            m.md.anim_gen = m.md.anim_gen.wrapping_add(1);
+                            ok = true;
+                        }
+                    });
+                    if ok {
+                        sync_auth_media();
+                    }
+                }
+            });
+        }
+    }
     if out.has && settled {
         *last_key = key; // só trava a faixa com a capa resolvida
+        if let Some((ht, ha, orig_hash, orig_w, orig_h)) = hi_upgrade {
+            std::thread::spawn(move || {
+                if let Some((nw, nh, npx)) = capa_da_internet(&ht, &ha) {
+                    if nw > orig_w || nh > orig_h {
+                        let mut hi = ui::Img { w: nw, h: nh, px: npx };
+                        ui::downscale(&mut hi, 600);
+                        let hi_hash = hash_art(&hi.px);
+                        let hi_tint = art_tint(&hi.px);
+                        let mut upgraded = false;
+                        with_m(|m| {
+                            if m.md.has && m.md.title == ht && m.md.artist == ha && m.art_hash == orig_hash {
+                                m.md.tint = hi_tint;
+                                m.md.aw = hi.w;
+                                m.md.ah = hi.h;
+                                m.md.art = hi.px;
+                                m.md.art_gen = m.md.art_gen.wrapping_add(1);
+                                m.art_hash = hi_hash;
+                                upgraded = true;
+                            }
+                        });
+                        if upgraded {
+                            sync_auth_media();
+                        }
+                    }
+                }
+            });
+        }
     }
     Ok(())
 }
@@ -1281,14 +2043,26 @@ fn media_thread() {
     let mut toks: (EventRegistrationToken, EventRegistrationToken, EventRegistrationToken) = Default::default();
     let mut last_key = String::new();
     let mut ret = Retentar::default();
+    let mut rajada: VecDeque<u64> = VecDeque::new();
+    let mut avisou_rajada = false;
     loop {
-        let (rebind, cmds) = {
+        let poll_timeline = LETRA_ATIVA.load(Ordering::Relaxed) && crate::letra::tem();
+        let (rebind, cmds, timeline_only) = {
+            sync_auth_media();
             let mut g = MMX.lock().unwrap();
             let playing = g.as_ref().is_some_and(|m| m.md.playing);
+            let mut timeline_only = false;
             if playing && ret.logo {
                 // capa atrasada (issue #218): acorda em ~700 ms para tentar de novo
                 ret.logo = false;
                 g = MCV.wait_timeout_while(g, std::time::Duration::from_millis(700), |m| !m.as_ref().is_some_and(|m| m.wake)).unwrap().0;
+            } else if poll_timeline {
+                // Só verifica a posição enquanto letras estão ativas: 4 Hz tocando, 1 Hz pausada.
+                // Eventos normais continuam usando o caminho existente e juntando rajadas.
+                let intervalo = if playing { std::time::Duration::from_millis(250) } else { std::time::Duration::from_secs(1) };
+                let (g2, to) = MCV.wait_timeout_while(g, intervalo, |m| !m.as_ref().is_some_and(|m| m.wake)).unwrap();
+                g = g2;
+                timeline_only = to.timed_out();
             } else if playing {
                 g = MCV.wait_timeout_while(g, std::time::Duration::from_secs(2), |m| !m.as_ref().is_some_and(|m| m.wake)).unwrap().0;
             } else {
@@ -1305,8 +2079,22 @@ fn media_thread() {
             m.wake = false;
             let r = m.rebind;
             m.rebind = false;
-            (r, std::mem::take(&mut m.cmds))
+            if timeline_only {
+                (false, Vec::new(), true)
+            } else {
+                (r, std::mem::take(&mut m.cmds), false)
+            }
         };
+        if timeline_only {
+            if let Some(x) = &ses {
+                if refresh_timeline(x).unwrap_or(false) {
+                    // Recalcula a letra de imediato na Ilha e na barra de menus após saltos para frente ou para trás.
+                    let _ = post(WM_IL_MEDIA, 2, 0);
+                }
+            }
+            continue;
+        }
+        let lido_at = unsafe { GetTickCount64() };
         if rebind {
             let pick = pick_session(&mgr);
             let same = match (&pick, &ses) {
@@ -1327,7 +2115,12 @@ fn media_thread() {
         }
         let ok = match &ses {
             Some(x) => read_session(x, cmds, &mut last_key, &mut ret).is_ok(),
-            None => false,
+            None => {
+                if !cmds.is_empty() {
+                    log!("ilha: nenhuma sessão de mídia para o comando {}", cmds[0].0);
+                }
+                false
+            }
         };
         if !ok {
             // sem sessão, ou ela fechando (o Windows devolve objetos nulos)
@@ -1336,8 +2129,26 @@ fn media_thread() {
                 m.md.playing = false;
             });
         }
-        post(WM_IL_MEDIA, 0, 0);
+        // GitHub #197: um WM_IL_MEDIA na fila por vez (cada um repinta o painel inteiro). Uma rajada de eventos do app
+        // (alguns mandam dezenas ao pausar) enchia a fila da ilha mais rápido do que ela pintava, e o Shell parava de
+        // responder ao mouse ("Não respondendo")
+        if !MEDIA_NA_FILA.swap(true, Ordering::AcqRel) && !post(WM_IL_MEDIA, 0, 0) {
+            MEDIA_NA_FILA.store(false, Ordering::Release);
+        }
         crate::widgets::musica_mudou();
+        // e no máximo ~20 leituras por segundo: os eventos que chegarem neste meio tempo viram uma leitura só
+        let gasto = unsafe { GetTickCount64() } - lido_at;
+        if gasto < 50 {
+            std::thread::sleep(std::time::Duration::from_millis(50 - gasto));
+        }
+        rajada.push_back(lido_at);
+        while rajada.front().is_some_and(|&t| lido_at - t > 5000) {
+            rajada.pop_front();
+        }
+        if rajada.len() >= 60 && !avisou_rajada {
+            avisou_rajada = true;
+            log!("ilha: o app de mídia mandou {} eventos em 5 s (leituras juntadas)", rajada.len());
+        }
     }
 }
 /// o que está tocando, para o widget da mesa
@@ -1600,6 +2411,7 @@ fn step_bars(now: f64, interval_ms: u32) {
 // ================= Sistema
 fn sample_stats() {
     let st = s();
+    st.stats_at = anim::now();
     unsafe {
         let (mut fi, mut fk, mut fu) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
         if GetSystemTimes(Some(&mut fi), Some(&mut fk), Some(&mut fu)).is_ok() {
@@ -1738,7 +2550,9 @@ fn shelf_drag_out(i: usize) {
         let Ok(d) = it.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else { return };
         let src: IDropSource = Fonte.into();
         let mut eff = DROPEFFECT(0);
+        crate::mesa::arrastando(true);
         let hr = DoDragDrop(&d, &src, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut eff);
+        crate::mesa::arrastando(false);
         if hr == DRAGDROP_S_DROP && (eff.0 & DROPEFFECT_MOVE.0 != 0 || !std::path::Path::new(&p).exists()) {
             st.shelf.retain(|x| *x != p);
             shelf_save();
@@ -1840,6 +2654,9 @@ impl IDropTarget_Impl for Alvo_Impl {
 }
 /// a faixa do arrasto fica no lugar do notch, no topo do monitor principal
 fn poe_faixa() {
+    if crate::mydockfinder::launchpad_on(mon_ilha()).is_some() {
+        return;
+    }
     let st = s();
     unsafe {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -2407,6 +3224,17 @@ fn size_of(m: Mode) -> Size {
             sz(width, st.bar_pt + body_h, 12.0, 22.0)
         };
     }
+    if m == Mode::Open && ia().medio {
+        let h = MEDIO_H + if st.tab == TAB_HOME { letra_h() } else { 0.0 };
+        return if !notch() {
+            let r = if liquid::golden() { 30.0 } else if liquid::leopard() { 12.0 } else { 26.0 };
+            sz(MEDIO_W, h, r, r)
+        } else if liquid::leopard() {
+            sz(MEDIO_W, h, 0.0, 10.0)
+        } else {
+            sz(MEDIO_W + 38.0, h, 19.0, 26.0)
+        };
+    }
     if m == Mode::Ia {
         return if !notch() {
             sz(IA_W, ia_corpo(), 20.0, 20.0)
@@ -2469,6 +3297,8 @@ fn size_of(m: Mode) -> Size {
         Mode::Hidden | Mode::Ia | Mode::FlowLive | Mode::T3Prompt | Mode::CaptureTools => sz(90.0, 14.0, 7.0, 7.0),
     }
 }
+/// o TM_STATS está armado (GitLab #27: armar uma vez só)
+static STATS_ARMADO: AtomicBool = AtomicBool::new(false);
 /// o período armado do TM_IA (0 = desligado)
 static RITMO_IA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -2531,12 +3361,17 @@ fn update_timers() {
         } else {
             let _ = KillTimer(st.wnd, TM_TICK);
         }
+        // GitLab #27: o update_timers roda a cada quadro do TM_IA/TM_EQ (66/33 ms); re-armar o TM_STATS a cada chamada
+        // adiava o relógio para sempre (CPU 0%, memória e rede paradas). Arma só quando liga; e, se o WM_TIMER atrasar
+        // (a fila cheia de quadros), a amostra vence aqui mesmo depois de 1 s
         if st.shown && st.mode == Mode::Open && st.tab == TAB_STATS {
-            if st.st.cpu.is_empty() && st.last_kern == 0 {
+            if (st.st.cpu.is_empty() && st.last_kern == 0) || anim::now() - st.stats_at >= 1000.0 {
                 sample_stats();
             }
-            SetTimer(st.wnd, TM_STATS, 1000, None);
-        } else {
+            if !STATS_ARMADO.swap(true, Ordering::Relaxed) {
+                SetTimer(st.wnd, TM_STATS, 1000, None);
+            }
+        } else if STATS_ARMADO.swap(false, Ordering::Relaxed) {
             let _ = KillTimer(st.wnd, TM_STATS);
         }
         // a IA: barrinhas e pontinhos a 30 q/s só enquanto ouve, pensa ou fala
@@ -2550,6 +3385,7 @@ fn update_timers() {
         // o painel: o fundo de manchas anda em todas as páginas (ilha_fundo_animado); sem ele, só a memória viva, o anel do
         // timer correndo, a resposta letra a letra e o Início (o mascote e o tempo animados)
         tick = tick || (st.shown && st.mode == Mode::Open && a.grande && ((st.tab == TAB_IA && matches!(a.sub, SUB_MEMORIA | SUB_INICIO | 0)) || (st.tab == TAB_TIMER && st.t_run && !st.t_paused)));
+        tick = tick || (st.shown && st.mode == Mode::Open && a.medio && st.tab == TAB_TIMER && st.t_run && !st.t_paused);
         // só o fundo de manchas anda (~0,1 rad/s): 15 quadros por segundo bastam, metade do trabalho de repintar o painel
         let so_fundo = !notch() && !tick && st.shown && st.mode == Mode::Open && a.grande && px_fundo_animado();
         crate::espectro::liga(st.shown && st.mode == Mode::Open && a.grande && (st.tab == TAB_HOME || (st.tab == TAB_IA && a.sub == SUB_INICIO)) && st.m.has && st.m.playing);
@@ -2578,6 +3414,7 @@ fn update_timers() {
             else if SetTimer(st.wnd, TM_T3, interval as u32, None) == 0 { T3_INTERVAL.store(0, Ordering::Relaxed); }
         }
     }
+    claude_timers();
 }
 fn place() {
     let st = s();
@@ -2633,6 +3470,51 @@ pub fn barra_revelada(on: bool) {
     }
     update();
 }
+fn point_in_top_span(px: i32, py: i32, left: i32, right: i32, top: i32, bottom: i32, margin: i32) -> bool {
+    px >= left - margin && px <= right + margin && py >= top - 2 && py <= bottom
+}
+/// true quando o ponteiro está na faixa superior ocupada pela Ilha visível (evita revelar a barra de menus antes da Ilha)
+pub fn ponto_no_topo(p: POINT) -> bool {
+    let st = s();
+    if !st.on || !st.shown || st.wnd.0.is_null() || st.foto.is_some() || st.mode == Mode::Hidden {
+        return false;
+    }
+    if matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia) {
+        return true;
+    }
+    unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(st.wnd, &mut wr).is_err() {
+            return false;
+        }
+        let k = sc();
+        let b = box_of(st.mode);
+        let left = wr.left + (b.left * k).floor() as i32;
+        let right = wr.left + (b.right * k).ceil() as i32;
+        let bottom = wr.top + (b.bottom * k).ceil() as i32;
+        let margin = (8.0 * k).round() as i32;
+        point_in_top_span(p.x, p.y, left, right, wr.top, bottom, margin)
+    }
+}
+
+#[cfg(test)]
+mod top_hitbox_tests {
+    use super::point_in_top_span;
+
+    #[test]
+    fn inside_island_top_span_suppresses_menubar_reveal() {
+        assert!(point_in_top_span(960, 0, 860, 1060, 0, 32, 8));
+        assert!(point_in_top_span(852, 1, 860, 1060, 0, 32, 8));
+        assert!(point_in_top_span(1068, 0, 860, 1060, 0, 32, 8));
+    }
+
+    #[test]
+    fn outside_island_top_span_allows_menubar_reveal() {
+        assert!(!point_in_top_span(400, 0, 860, 1060, 0, 32, 8));
+        assert!(!point_in_top_span(1500, 0, 860, 1060, 0, 32, 8));
+        assert!(!point_in_top_span(960, 40, 860, 1060, 0, 32, 8));
+    }
+}
 fn start_frames() {
     let st = s();
     if st.running || st.foto.is_some() {
@@ -2667,6 +3549,11 @@ fn fora_vigia() {
 fn update() {
     let st = s();
     if st.wnd.0.is_null() && st.foto.is_none() {
+        return;
+    }
+    if st.foto.is_none() && crate::mydockfinder::launchpad_on(mon_ilha()).is_some() {
+        st.full = true;
+        hide_now();
         return;
     }
     fora_vigia();
@@ -2757,6 +3644,14 @@ fn update() {
     update_timers();
 }
 fn show_peek(p: Peek, ms: u32) {
+    if !p.ola {
+        let (icon, accent) = match p.glyph {
+            0xE896 => ("download", "#0A84FF"),
+            0xE916 => ("timer", "#FF9F0A"),
+            _ => ("bell", "#0A84FF"),
+        };
+        crate::isla_bridge::push_peek(&p.title, &p.sub, icon, accent, (ms / 1000).max(5) as u64);
+    }
     let st = s();
     st.peek = p;
     let again = st.peek_on && st.mode == Mode::Peek;
@@ -2812,6 +3707,7 @@ fn timer_start(minutes: f64) {
     st.t_run = true;
     st.t_paused = false;
     log!("ilha: timer de {minutes:.0} min");
+    crate::isla_bridge::push_timer(&tr("Timer"), &clock(st.t_total / 1000.0), 1.0, false);
     update();
 }
 fn timer_stop() {
@@ -2819,6 +3715,7 @@ fn timer_stop() {
     crate::isla_bridge::dismiss_timer();
     st.t_run = false;
     st.t_paused = false;
+    crate::isla_bridge::dismiss_timer();
     update();
 }
 fn hms(t: i64) -> String {
@@ -2887,6 +3784,10 @@ struct Ia {
     /// ilha_tamanho=medio/grande: a ilha aberta vira o painel do assistente
     grande: bool,
     panel_z: f32,
+    /// ilha_tamanho=compacto: ilha compacta larga com visualizador integrado e menu de abas desfocado
+    medio: bool,
+    /// menu de seleção de abas aberto na ilha compacta com visualizador
+    medio_menu: bool,
     /// a conversa começou no painel (escrevendo ou no microfone dele): fica nele, sem a barra da IA
     no_painel: bool,
     /// o campo de escrever do painel tem o teclado
@@ -3002,6 +3903,7 @@ fn ia_fecha() {
         let _ = KillTimer(s().wnd, TM_IAFIM);
     }
     log!("ilha: IA fechou");
+    crate::isla_bridge::dismiss_ia();
     update();
     ia_palavra_liga();
 }
@@ -3057,6 +3959,7 @@ fn ia_comeca() {
     crate::voz::ouvir(st.wnd, WM_IL_VOZ);
     crate::siri::claude_prepara(); // o Claude Code já abre enquanto a pessoa fala
     log!("ilha: IA ouvindo");
+    crate::isla_bridge::push_ia(&tr("Ouvindo"), "");
     update();
     start_frames();
 }
@@ -3151,6 +4054,7 @@ fn ia_resposta(texto: String, erro: bool, falar: bool) {
     a.resp_h = ia_mede(&texto);
     a.resp = texto.clone();
     a.erro = erro;
+    crate::isla_bridge::push_ia(&ia().nome, &texto);
     let wnd = s().wnd;
     unsafe {
         let _ = KillTimer(wnd, TM_IAFIM);
@@ -3752,6 +4656,11 @@ unsafe fn draw_flow_logo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: 
     }
 }
 unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, r: RectF, c: Cor) {
+    if name == "claude.spark" {
+        // a estrela do Claude (não é um símbolo SF): desenhada parada
+        claude_spark(dc, br, pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0), (r.right - r.left).min(r.bottom - r.top) / 2.0, c, None);
+        return;
+    }
     br.SetColor(&tinta(&c));
     if name == "flow.logo" {
         draw_flow_logo(dc, br, r);
@@ -4007,7 +4916,7 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
         if !abas {
             break;
         }
-        if i == TAB_IA && !ia().on {
+        if (i == TAB_IA && !ia().on) || (i == TAB_CLAUDE && !claude_on()) {
             continue;
         }
         if i == TAB_FLOW && !st.flow.available && !st.flow.running && st.tab != TAB_FLOW {
@@ -4042,7 +4951,7 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
             chip(dc, br, r, chip_r(18.0), if on { 1.0 } else { 0.0 });
         }
         // os símbolos SF das abas (01/12/2026: no lugar dos glifos da fonte do Windows); o glifo fica de reserva
-        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "flow.logo", "bolt.fill", "record.circle", "sparkles", "gauge.with.dots.needle.67percent"];
+        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "flow.logo", "bolt.fill", "record.circle", "claude.spark", "gauge.with.dots.needle.67percent"];
         let icon_color = if on && wacos { acento_wacos() } else if on { WHITE } else { GRAY };
         br.SetColor(&tinta(&icon_color));
         let sym_r = around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 11.0);
@@ -8056,7 +8965,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
 // ---- o painel (ilha_tamanho=grande, pedido de 01/12/2026: "a ilha se expanda igual à do vídeo"): a ilha aberta vira o
 // app do assistente, com a barra lateral (mascote, nome, estado, nível e as seções) e a seção escolhida à direita. Cada
 // seção é uma aba ou lista que já existe, desenhada maior (hitxf leva os cliques junto com a escala).
-const SECOES: [(&str, &str, usize, usize); 20] = [
+const SECOES: [(&str, &str, usize, usize); 21] = [
     ("Início", "sparkles", TAB_IA, SUB_INICIO),
     ("Conversa", "captions.bubble.fill", TAB_IA, 0),
     ("Memória", "pin.fill", TAB_IA, SUB_MEMORIA),
@@ -8069,6 +8978,7 @@ const SECOES: [(&str, &str, usize, usize); 20] = [
     ("Copiados", "paperclip", TAB_CLIP, 0),
     ("Estante", "folder.fill", TAB_SHELF, 0),
     ("Meu PC", "desktopcomputer", TAB_STATS, 0),
+    ("Claude", "claude.spark", TAB_CLAUDE, 0),
     ("Controles", "switch.2", TAB_IA, SUB_CONTROLE),
     ("Personalizar", "slider.horizontal.3", TAB_IA, SUB_PERSONALIZAR),
     ("Vozes", "waveform", TAB_IA, SUB_VOZES),
@@ -8082,6 +8992,9 @@ fn secao_visivel(i: usize) -> bool {
     let (_, _, tab, sub) = SECOES[i];
     if px_pagina_oculta(i) {
         return false; // escondida nos Ajustes da Ilha
+    }
+    if tab == TAB_CLAUDE {
+        return claude_on();
     }
     if tab == TAB_T3 {
         let st = s();
@@ -8670,6 +9583,10 @@ unsafe fn draw_inicio_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     text(dc, br, &linha2, &f.small, rf(c3.left + 42.0, qy + 1.0, c3.right - 10.0, qy + 15.0), col(0.66, 0.66, 0.71, 1.0));
 }
 
+const PANEL_CONTENT_TOP_INSET: f32 = 52.0;
+const HUB_DETAIL_BAR_H: f32 = 50.0;
+const HUB_DETAIL_BODY_H: f32 = 360.0;
+const HUB_DETAIL_TOTAL_H: f32 = HUB_DETAIL_BAR_H + HUB_DETAIL_BODY_H;
 const HUB_GAP: f32 = 10.0;
 const HUB_PAD: f32 = 14.0;
 const HUB_MUSIC_ARG: i32 = -1;
@@ -10823,6 +11740,508 @@ unsafe fn draw_capture_tools(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     }
 }
 
+
+// ---- Ilha Compacta com Visualizador (ilha_tamanho=compacto): combina capa grande e visualizador integrado na
+// linha do tempo com um menu de abas compacto no canto superior direito que desfoca o conteúdo atrás ao abrir
+unsafe fn draw_medio_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let f = fonts();
+    let has = st.m.has;
+    let tc = cor_da_capa_suave();
+    let pad = 16.0;
+    let art_sz = 114.0;
+    let art_y = b.top + ((MEDIO_H - art_sz) / 2.0).max(14.0);
+    let art = rf(b.left + pad, art_y, b.left + pad + art_sz, art_y + art_sz);
+    // brilho suave atrás da capa na cor da música
+    if has {
+        mancha(dc, pt((art.left + art.right) / 2.0, (art.top + art.bottom) / 2.0), 76.0, 56.0, col(tc.r, tc.g, tc.b, 0.28));
+    }
+    draw_art(dc, br, art, match st.theme {
+        Theme::Leopard => 6.0,
+        Theme::Golden => 16.0,
+        _ => 14.0,
+    });
+    if has {
+        add_hit(HitId::Art, art, 0);
+    }
+    let x = art.right + 16.0;
+    let r = b.right - pad;
+    let title_r = (b.right - 54.0).max(x + 40.0);
+    // título e artista
+    let title = if has { st.m.title.clone() } else { tr("Nada tocando") };
+    text(dc, br, &title, &fonte_painel(20.0, DWRITE_FONT_WEIGHT_EXTRA_BOLD), rf(x, art.top + 1.0, title_r, art.top + 27.0), WHITE);
+    if has {
+        text(dc, br, &st.m.artist.clone(), &fonte_painel(12.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, art.top + 27.0, title_r, art.top + 44.0), col(0.68, 0.68, 0.72, 1.0));
+    }
+    // linha do tempo + visualizador integrado em cima do trecho já tocado
+    let len = if st.m.len > 1.0 { st.m.len } else { crate::letra::duracao() };
+    let tl = has && len > 1.0;
+    let pos = if has { (st.m.pos + if st.m.playing && st.foto.is_none() { (anim::now() - st.m.at) / 1000.0 } else { 0.0 }).clamp(0.0, len.max(0.0)) } else { 0.0 };
+    let fr = if tl { (pos / len) as f32 } else { 0.0 };
+    let ty = art.top + 74.0;
+    let trk = rf(x, ty - 1.3, r, ty + 1.3);
+    let kx = if tl { trk.left + (trk.right - trk.left) * fr } else { trk.right };
+    // visualizador de espectro sentado sobre a linha do tempo (até a bolinha)
+    if has {
+        const N: usize = 18;
+        static SUAVE_M: Global<[f32; N]> = Global::new([0.0; N]);
+        let mut e = [0.0f32; crate::espectro::N];
+        let vivo = crate::espectro::bandas(&mut e);
+        let tt = (anim::now() / 1000.0) as f32;
+        let suave = SUAVE_M.get();
+        let stride = (crate::espectro::N / N).max(1);
+        for k in 0..N {
+            let alvo = if vivo {
+                let mut mx = 0.0f32;
+                for j in 0..stride {
+                    mx = mx.max(e[(k * stride + j).min(crate::espectro::N - 1)]);
+                }
+                mx
+            } else if st.m.playing {
+                (st.bars[k % 4] * (0.45 + 0.55 * (tt * 3.4 + k as f32 * 0.82).sin().abs()) * (0.72 + 0.28 * (k as f32 / N as f32))).clamp(0.0, 1.0)
+            } else {
+                0.08
+            };
+            let v = &mut suave[k];
+            *v = if anim::reduce_motion() || st.foto.is_some() {
+                alvo
+            } else if alvo > *v {
+                *v + (alvo - *v) * 0.52
+            } else {
+                *v + (alvo - *v) * 0.14
+            };
+        }
+        let gap = 3.0;
+        let bw = ((trk.right - trk.left) - gap * (N as f32 - 1.0)) / N as f32;
+        let max_h = 24.0;
+        let base_y = ty - 1.5;
+        let lim_x = if tl { (kx - 4.0).max(trk.left) } else { trk.right };
+        for k in 0..N {
+            let bx = trk.left + k as f32 * (bw + gap);
+            if bx + bw * 0.5 > lim_x {
+                break;
+            }
+            let bh = (suave[k] * max_h).max(2.5);
+            let prog = if lim_x > trk.left + 1.0 { ((bx - trk.left) / (lim_x - trk.left)).clamp(0.0, 1.0) } else { 1.0 };
+            // barras à esquerda mais suaves (cinza claro), ficando branco puro perto da bolinha
+            let alpha_b = 0.55 + 0.45 * prog;
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, alpha_b)));
+            let r_top = 1.6f32.min(bw / 2.0).min(bh / 2.0);
+            dc.FillRoundedRectangle(&comum::rr(rf(bx, base_y - bh, bx + bw, base_y), r_top, r_top), br);
+            if bh > 2.0 * r_top {
+                dc.FillRectangle(&rf(bx, base_y - r_top, bx + bw, base_y), br);
+            }
+        }
+    }
+    // trilha horizontal + trecho tocado + bolinha brilhante
+    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.22)));
+    dc.FillRoundedRectangle(&comum::rr(trk, 1.3, 1.3), br);
+    if tl {
+        br.SetColor(&tinta(&WHITE));
+        dc.FillRoundedRectangle(&comum::rr(rf(trk.left, trk.top, kx.max(trk.left + 2.6), trk.bottom), 1.3, 1.3), br);
+        let quente = hover(HitId::Seek, 0);
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.28)));
+        dc.FillEllipse(&ell(pt(kx, ty), if quente { 7.5 } else { 6.2 }, if quente { 7.5 } else { 6.2 }), br);
+        br.SetColor(&tinta(&WHITE));
+        dc.FillEllipse(&ell(pt(kx, ty), if quente { 4.8 } else { 4.0 }, if quente { 4.8 } else { 4.0 }), br);
+        add_hit(HitId::Seek, rf(trk.left, ty - 14.0, trk.right, ty + 10.0), 0);
+        text(dc, br, &clock_floor(pos), &f.small, rf(x, ty + 6.0, x + 64.0, ty + 20.0), WHITE);
+        text(dc, br, &format!("-{}", clock_floor(len - pos)), &f.small_r, rf(r - 64.0, ty + 6.0, r, ty + 20.0), col(0.82, 0.82, 0.86, 1.0));
+    }
+    // 5 controles centralizados na coluna da direita (mesmos ícones e funções do WacOS)
+    let cy = art.bottom - 10.0;
+    let cx = (x + r) / 2.0;
+    let step = ((r - x - 36.0) / 4.2).clamp(32.0, 44.0);
+    let ink = if has { WHITE } else { GRAY2 };
+    for (id, bx) in [(HitId::Shuf, cx - 2.0 * step), (HitId::Prev, cx - step), (HitId::Play, cx), (HitId::Next, cx + step), (HitId::Out, cx + 2.0 * step)] {
+        let k = if id == HitId::Play { 32.0 } else { 26.0 };
+        let rr_ = around(bx, cy, k, k);
+        let live = has || id == HitId::Out;
+        if live && (hover(id, 0) || st.press_hit == id) {
+            chip(dc, br, rr_, k / 2.0, if st.press_hit == id { 2.0 } else { 1.0 });
+        }
+        match id {
+            HitId::Shuf => {
+                let c = if has && st.letra_on && crate::letra::tem() {
+                    if st.theme == Theme::Sequoia { st.m.tint } else { accent() }
+                } else if has {
+                    WHITE
+                } else {
+                    GRAY2
+                };
+                br.SetColor(&tinta(&c));
+                if !simbolo::draw(&dc.cast().unwrap(), "captions.bubble.fill", around(bx, cy, 13.0, 12.0), &br.cast().unwrap()) {
+                    glyph(dc, br, 0xE8D2, &f.icon_s, rr_, c);
+                }
+            }
+            HitId::Out => sym(dc, br, "airplay.audio", around(bx, cy, 13.5, 13.5), WHITE),
+            HitId::Play => {
+                if st.m.playing {
+                    sym(dc, br, "pause.fill", around(bx, cy, 14.0, 18.0), ink);
+                } else {
+                    sym(dc, br, "play.fill", around(bx + 1.5, cy, 16.0, 18.0), ink);
+                }
+            }
+            _ => {
+                let sr = around(bx, cy, 20.0, 12.0);
+                if id == HitId::Prev {
+                    let mut old = Default::default();
+                    dc.GetTransform(&mut old);
+                    dc.SetTransform(&mat::mul(&mat::scale(-1.0, 1.0, bx, cy), &old));
+                    sym(dc, br, "forward.fill", sr, ink);
+                    dc.SetTransform(&old);
+                } else {
+                    sym(dc, br, "forward.fill", sr, ink);
+                }
+            }
+        }
+        if live {
+            add_hit(id, rr_, 0);
+        }
+    }
+    if has && letra_h() > 0.0 {
+        let lc = if st.theme == Theme::Leopard { accent() } else { WHITE };
+        text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(b.left + pad, b.top + MEDIO_H - 4.0, r, b.bottom - 4.0), D2D1_COLOR_F { a: 0.88, ..lc });
+    }
+}
+
+unsafe fn draw_medio_timer(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let f = fonts();
+    let (l, r) = (b.left + 18.0, b.right - 18.0);
+    if !st.t_run {
+        // esquerda: ícone do timer em anel suave; direita/baixo: grade 3x2 de presets
+        let c = pt(l + 24.0, b.top + 32.0);
+        br.SetColor(&tinta(&col(1.0, 0.62, 0.04, 0.16)));
+        dc.FillEllipse(&ell(c, 16.0, 16.0), br);
+        sym(dc, br, "timer", around(c.x, c.y, 16.0, 16.0), ORANGE);
+        text(dc, br, &tr("Timer"), &fonte_painel(16.0, DWRITE_FONT_WEIGHT_BOLD), rf(l + 48.0, b.top + 18.0, b.right - 56.0, b.top + 42.0), WHITE);
+        let (gap, ch) = (8.0, 38.0);
+        let cw = (r - l - 2.0 * gap) / 3.0;
+        let y0 = b.top + 58.0;
+        for (i, m) in [1, 3, 5, 10, 15, 30].iter().enumerate() {
+            let (x, y) = (l + (i % 3) as f32 * (cw + gap), y0 + (i / 3) as f32 * (ch + gap));
+            let rr_ = rf(x, y, x + cw, y + ch);
+            let lv = if hover(HitId::Preset, *m) { if st.press_hit == HitId::Preset { 2.0 } else { 1.0 } } else { 0.0 };
+            chip(dc, br, rr_, 12.0, lv);
+            text(dc, br, &format!("{m} min"), &f.chip, rr_, WHITE);
+            add_hit(HitId::Preset, rr_, *m);
+        }
+        return;
+    }
+    let left = timer_left();
+    let cy = b.top + MEDIO_H / 2.0;
+    let c = pt(l + 52.0, cy);
+    ring(dc, br, c, 42.0, if st.t_total > 0.0 { (left / st.t_total) as f32 } else { 0.0 }, 6.0);
+    sym(dc, br, "timer", around(c.x, c.y, 24.0, 24.0), ORANGE);
+    let x = c.x + 62.0;
+    text(dc, br, &clock(left / 1000.0), &fonte_painel(30.0, DWRITE_FONT_WEIGHT_BOLD), rf(x, b.top + 26.0, b.right - 56.0, b.top + 66.0), if st.t_paused { GRAY } else { WHITE });
+    let sub = if st.t_paused {
+        tr("Pausado")
+    } else {
+        let fim = chrono_local_hm(left);
+        tr("Termina às %ls").replace("%ls", &fim)
+    };
+    text(dc, br, &sub, &f.sub, rf(x + 2.0, b.top + 68.0, r, b.top + 86.0), if st.t_paused { ORANGE } else { GRAY });
+    let by = b.top + 114.0;
+    let rp = rf(x, by - 16.0, x + 32.0, by + 16.0);
+    let rs = rf(x + 40.0, by - 16.0, x + 72.0, by + 16.0);
+    let rm = rf(x + 82.0, by - 15.0, x + 138.0, by + 15.0);
+    let r1 = rf(x + 146.0, by - 15.0, x + 202.0, by + 15.0);
+    chip(dc, br, rp, 16.0, if hover(HitId::TPause, 0) { 1.0 } else { 0.0 });
+    if st.t_paused {
+        sym(dc, br, "play.fill", around(x + 17.0, by, 11.0, 12.0), ORANGE);
+    } else {
+        sym(dc, br, "pause.fill", around(x + 16.0, by, 10.0, 12.0), ORANGE);
+    }
+    chip(dc, br, rs, 16.0, if hover(HitId::TStop, 0) { 1.0 } else { 0.0 });
+    br.SetColor(&tinta(&WHITE));
+    dc.FillRoundedRectangle(&comum::rr(around((rs.left + rs.right) / 2.0, by, 9.0, 9.0), 1.8, 1.8), br);
+    chip(dc, br, rm, 15.0, if hover(HitId::TMinus, 0) { 1.0 } else { 0.0 });
+    text(dc, br, "−1 min", &f.chip, rm, if left > 61000.0 { WHITE } else { GRAY });
+    chip(dc, br, r1, 15.0, if hover(HitId::TPlus, 0) { 1.0 } else { 0.0 });
+    text(dc, br, "+1 min", &f.chip, r1, WHITE);
+    add_hit(HitId::TPause, rp, 0);
+    add_hit(HitId::TStop, rs, 0);
+    add_hit(HitId::TMinus, rm, 0);
+    add_hit(HitId::TPlus, r1, 0);
+}
+
+unsafe fn draw_medio_clip(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let f = fonts();
+    let (l, r) = (b.left + 16.0, b.right - 16.0);
+    text(dc, br, &tr("Transferência"), &fonte_painel(14.0, DWRITE_FONT_WEIGHT_BOLD), rf(l + 4.0, b.top + 18.0, b.right - 110.0, b.top + 38.0), WHITE);
+    if st.clips.is_empty() {
+        sym(dc, br, "paperclip", around((l + r) / 2.0, b.top + 76.0, 22.0, 24.0), GRAY2);
+        text(dc, br, &tr("O que você copiar aparece aqui"), &f.sub_c, rf(l, b.top + 98.0, r, b.top + 116.0), GRAY);
+        return;
+    }
+    let cl = rf(b.right - 104.0, b.top + 18.0, b.right - 54.0, b.top + 38.0);
+    text(dc, br, &tr("Limpar"), &f.small_c, cl, if hover(HitId::ClipClr, 0) { WHITE } else { GRAY });
+    add_hit(HitId::ClipClr, cl, 0);
+    let rows = 4usize;
+    let row_h = 26.0;
+    let y0 = b.top + 44.0;
+    let n = st.clips.len();
+    st.clip_top = st.clip_top.min(n.saturating_sub(rows));
+    let rola = n > rows;
+    if rola {
+        let (t0, t1) = (y0 + 2.0, y0 + rows as f32 * row_h - 4.0);
+        let th = ((t1 - t0) * rows as f32 / n as f32).max(12.0);
+        let ty = t0 + (t1 - t0 - th) * st.clip_top as f32 / (n - rows).max(1) as f32;
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.28)));
+        dc.FillRoundedRectangle(&comum::rr(rf(r - 3.0, ty, r, ty + th), 1.5, 1.5), br);
+    }
+    let mut y = y0;
+    for i in st.clip_top..n.min(st.clip_top + rows) {
+        let rr_ = rf(l, y, r - if rola { 8.0 } else { 0.0 }, y + row_h - 3.0);
+        if hover(HitId::Clip, i as i32) {
+            chip(dc, br, rr_, 8.0, 1.0);
+        }
+        let mut t = st.clips[i].clone();
+        let arq = t.starts_with(CLIP_ARQS);
+        if arq {
+            t = t[1..].split('\n').map(|p| p.rsplit('\\').next().unwrap_or(p)).collect::<Vec<_>>().join(", ");
+        }
+        let t: String = t.chars().map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c }).collect();
+        let flash = st.flash_clip == i as i32 && anim::now() - st.flash_at < 1200.0;
+        sym(dc, br, if flash { "checkmark" } else if arq { "folder.fill" } else { "note.text" }, around(rr_.left + 14.0, (rr_.top + rr_.bottom) / 2.0, 12.0, 12.0), if flash { GREEN } else { GRAY });
+        text(dc, br, &if flash { tr("Copiado") } else { t }, &f.sub, rf(rr_.left + 30.0, rr_.top, rr_.right - 8.0, rr_.bottom), if flash { GREEN } else { WHITE });
+        add_hit(HitId::Clip, rr_, i as i32);
+        y += row_h;
+    }
+}
+
+unsafe fn draw_medio_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let f = fonts();
+    let (l, r) = (b.left + 16.0, b.right - 16.0);
+    text(dc, br, &tr("Estante"), &fonte_painel(14.0, DWRITE_FONT_WEIGHT_BOLD), rf(l + 4.0, b.top + 18.0, b.right - 110.0, b.top + 38.0), WHITE);
+    let bx = rf(l, b.top + 46.0, r, b.bottom - 14.0);
+    if st.shelf.is_empty() || st.drag_in {
+        let ss = ui::d2d()
+            .CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: D2D1_DASH_STYLE_CUSTOM, dashOffset: 0.0 }, Some(&[4.0, 3.0]))
+            .ok();
+        let rr = if st.theme == Theme::Leopard { 6.0 } else { 14.0 };
+        if st.drag_in {
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08)));
+            dc.FillRoundedRectangle(&comum::rr(bx, rr, rr), br);
+        }
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if st.drag_in { 0.6 } else { 0.25 })));
+        dc.DrawRoundedRectangle(&comum::rr(bx, rr, rr), br, 1.5, ss.as_ref());
+        let cy = (bx.top + bx.bottom) / 2.0;
+        let c = if st.drag_in { WHITE } else { GRAY };
+        sym(dc, br, "folder.badge.plus", around((l + r) / 2.0, cy - 12.0, 26.0, 22.0), c);
+        text(dc, br, &tr("Arraste arquivos para cá"), &f.sub_c, rf(l, cy + 4.0, r, cy + 22.0), c);
+        return;
+    }
+    let cl = rf(b.right - 104.0, b.top + 18.0, b.right - 54.0, b.top + 38.0);
+    text(dc, br, &tr("Limpar"), &f.small_c, cl, if hover(HitId::ShelfClr, 0) { WHITE } else { GRAY });
+    add_hit(HitId::ShelfClr, cl, 0);
+    let tw = 64.0;
+    let n = st.shelf.len();
+    let shown = n.min(((r - l) / tw) as usize).max(1);
+    let rt: ID2D1RenderTarget = dc.cast().unwrap();
+    let mut x = l;
+    for i in n - shown..n {
+        let rr_ = rf(x, bx.top + 4.0, x + tw - 6.0, bx.bottom - 2.0);
+        if hover(HitId::Shelf, i as i32) {
+            chip(dc, br, rr_, 12.0, 1.0);
+        }
+        let p = st.shelf[i].clone();
+        let ic_y = rr_.top + 30.0;
+        if let Some(bmp) = shelf_icon(&rt, &p) {
+            let k = bmp.GetSize();
+            let kk = (40.0 / k.width).min(40.0 / k.height);
+            dc.DrawBitmap(&bmp, Some(&around((rr_.left + rr_.right) / 2.0, ic_y, k.width * kk, k.height * kk)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+        } else {
+            sym(dc, br, "note.text", around((rr_.left + rr_.right) / 2.0, ic_y, 24.0, 28.0), GRAY);
+        }
+        text(dc, br, p.rsplit('\\').next().unwrap_or(&p), &f.small_c, rf(rr_.left + 2.0, rr_.top + 56.0, rr_.right - 2.0, rr_.bottom - 4.0), WHITE);
+        add_hit(HitId::Shelf, rr_, i as i32);
+        x += tw;
+    }
+}
+
+unsafe fn draw_medio_stats(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    let f = fonts();
+    let (l, r, gap) = (b.left + 16.0, b.right - 16.0, 10.0);
+    text(dc, br, &tr("Sistema"), &fonte_painel(14.0, DWRITE_FONT_WEIGHT_BOLD), rf(l + 4.0, b.top + 18.0, b.right - 60.0, b.top + 38.0), WHITE);
+    let cw = (r - l - 2.0 * gap) / 3.0;
+    let net_max = st.st.net.iter().fold(50e3f32, |a, v| a.max(*v)) * 1.1;
+    let cs = [
+        ("CPU", format!("{}%", (st.st.cpu_now * 100.0).round()), &st.st.cpu, 1.0, col(0.35, 0.65, 1.0, 1.0)),
+        ("Memória", format!("{}%", (st.st.mem_now * 100.0).round()), &st.st.mem, 1.0, GREEN),
+        ("Rede", format!("↓ {}", rate(st.st.down)), &st.st.net, net_max, ORANGE),
+    ];
+    for (i, (name, val, d, mx, c)) in cs.iter().enumerate() {
+        let x = l + i as f32 * (cw + gap);
+        let rr_ = rf(x, b.top + 46.0, x + cw, b.bottom - 14.0);
+        chip(dc, br, rr_, 14.0, 0.0);
+        text(dc, br, &tr(name), &f.small, rf(rr_.left + 10.0, rr_.top + 7.0, rr_.right - 8.0, rr_.top + 21.0), GRAY);
+        text(dc, br, val, if i == 2 { &f.sub } else { &f.val }, rf(rr_.left + 10.0, rr_.top + 21.0, rr_.right - 8.0, rr_.top + 43.0), WHITE);
+        if i == 2 {
+            text(dc, br, &format!("↑ {}", rate(st.st.up)), &f.small, rf(rr_.left + 10.0, rr_.top + 38.0, rr_.right - 8.0, rr_.top + 52.0), GRAY);
+        }
+        spark(dc, br, d, rf(rr_.left + 10.0, rr_.top + 54.0, rr_.right - 10.0, rr_.bottom - 8.0), *mx, *c);
+    }
+}
+
+unsafe fn draw_medio_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
+    let st = s();
+    match st.tab {
+        TAB_HOME => draw_medio_home(dc, br, b),
+        TAB_TIMER => draw_medio_timer(dc, br, b),
+        TAB_CLIP => draw_medio_clip(dc, br, b),
+        TAB_SHELF => draw_medio_shelf(dc, br, b),
+        TAB_IA => {
+            let k = ((b.right - b.left - 24.0) / OPEN_W).min((MEDIO_H - 36.0) / BODY_H).clamp(1.0, 1.28);
+            escalado(dc, k, b.left + ((b.right - b.left) - OPEN_W * k) / 2.0, b.top + 28.0, || draw_assist(dc, br, rf(0.0, -head_h(), OPEN_W, BODY_H), 0.0));
+        }
+        TAB_CLAUDE => {
+            let k = ((b.right - b.left - 24.0) / OPEN_W).min((MEDIO_H - 36.0) / BODY_H).clamp(1.0, 1.28);
+            escalado(dc, k, b.left + ((b.right - b.left) - OPEN_W * k) / 2.0, b.top + 28.0, || draw_claude(dc, br, rf(0.0, -head_h(), OPEN_W, BODY_H), 0.0));
+        }
+        _ => draw_medio_stats(dc, br, b),
+    }
+}
+
+/// a ilha compacta: desenha a aba atual (com desfoque gaussiano em tempo real quando o menu de abas abre) e o botão
+/// redondo no canto superior direito que expande as demais abas para a esquerda
+unsafe fn draw_medio(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, t: f64) {
+    let st = s();
+    let menu_on = ia().medio_menu;
+    let m = mola_k(K_MEDIO_MENU, if menu_on { 1.0 } else { 0.0 }, 0.30, 0.78, 0.005, Some(0.0)).clamp(0.0, 1.0);
+    let mut old = Default::default();
+    dc.GetTransform(&mut old);
+    let eb = anim::ease_out(((t - 40.0) / 210.0).clamp(0.0, 1.0) as f32);
+    let et = anim::ease_out(((anim::now() - st.tab_at) / 200.0).clamp(0.0, 1.0) as f32);
+    let e = eb.min(et);
+    let hits_start = st.hits.len();
+    let draw_with_anim = |target_dc: &ID2D1DeviceContext, target_br: &ID2D1SolidColorBrush, base_xf: &comum::windows::Foundation::Numerics::Matrix3x2| {
+        if e < 1.0 {
+            let k = 0.96 + 0.04 * eb;
+            let c = pt((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0);
+            target_dc.SetTransform(&mat::mul(&mat::mul(&mat::scale(k, k, c.x, c.y), &mat::trans(st.tab_dir * (1.0 - et) * 18.0, -(1.0 - eb) * 6.0)), base_xf));
+            layer_op(target_dc, e, None, None, INF);
+        }
+        draw_medio_body(target_dc, target_br, b);
+        if e < 1.0 {
+            target_dc.PopLayer();
+            target_dc.SetTransform(base_xf);
+        }
+    };
+    let mut blurred = false;
+    if m > 0.02 {
+        // renderiza o corpo num CommandList via DeviceContext auxiliar para aplicar GaussianBlur sem conflitar com o PushLayer do paint_on
+        if let Ok(dev) = dc.GetDevice() {
+            if let (Ok(dc2), Ok(cl)) = (dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE), dc.CreateCommandList()) {
+                if let Ok(br2) = dc2.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0), None) {
+                    let (mut dx, mut dy) = (96.0f32, 96.0f32);
+                    dc.GetDpi(&mut dx, &mut dy);
+                    dc2.SetDpi(dx, dy);
+                    dc2.SetTarget(&cl);
+                    dc2.BeginDraw();
+                    dc2.SetTransform(&old);
+                    draw_with_anim(&dc2, &br2, &old);
+                    let _ = dc2.EndDraw(None, None);
+                    let _ = cl.Close();
+                    if let Ok(blur) = dc.CreateEffect(&CLSID_D2D1GaussianBlur) {
+                        blur.SetInput(0, &cl, true);
+                        let esc = if old.M11 > 0.0 { old.M11 } else { 1.0 };
+                        let sigma = 11.5 * m * esc;
+                        let _ = blur.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &sigma.to_le_bytes());
+                        let _ = blur.SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &(D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32).to_le_bytes());
+                        let _ = blur.SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &(D2D1_BORDER_MODE_HARD.0 as u32).to_le_bytes());
+                        if let Ok(out) = blur.GetOutput() {
+                            dc.SetTransform(&mat::ident());
+                            dc.DrawImage(&out, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                            dc.SetTransform(&old);
+                            blurred = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !blurred {
+        draw_with_anim(dc, br, &old);
+    }
+    if m > 0.02 {
+        // véu escuro translúcido sobre o fundo desfocado para destacar os botões circulares
+        br.SetColor(&tinta(&col(0.0, 0.0, 0.0, (if blurred { 0.30 } else { 0.68 }) * m)));
+        dc.FillRectangle(&b, br);
+    }
+    if menu_on {
+        // descarta hits do conteúdo desfocado e captura clique fora dos botões para fechar o menu
+        st.hits.truncate(hits_start);
+        add_hit(HitId::MedioBg, b, 0);
+    }
+    // botão circular no canto superior direito + faixa de abas que se abre para a esquerda
+    const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "flow.logo", "bolt.fill", "record.circle", "claude.spark", "gauge.with.dots.needle.67percent"];
+    let (ax, ay, rad) = (b.right - 30.0, b.top + 32.0, 15.5f32);
+    if m > 0.02 {
+        // ordem das demais abas (da direita para a esquerda a partir da aba ativa) + engrenagem de Ajustes no fim
+        let mut outros: Vec<Option<usize>> = Vec::with_capacity(TAB_N + 1);
+        for i in [TAB_SHELF, TAB_STATS, TAB_CLIP, TAB_TIMER, TAB_HOME, TAB_IA, TAB_CLAUDE] {
+            if i == st.tab || (i == TAB_IA && !ia().on) || (i == TAB_CLAUDE && !claude_on()) {
+                continue;
+            }
+            outros.push(Some(i));
+        }
+        outros.push(None); // engrenagem de Ajustes
+        let step = 38.0 * m;
+        for (idx, item) in outros.iter().enumerate() {
+            let cx = ax - (idx as f32 + 1.0) * step;
+            let rr_ = around(cx, ay, rad * 2.0, rad * 2.0);
+            let is_hov = match item {
+                Some(i) => hover(HitId::MedioTab, *i as i32),
+                None => hover(HitId::Gear, 0),
+            };
+            br.SetColor(&tinta(&col(0.08, 0.08, 0.10, (if is_hov { 0.78 } else { 0.48 }) * m)));
+            dc.FillEllipse(&ell(pt(cx, ay), rad, rad), br);
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, (if is_hov { 0.55 } else { 0.28 }) * m)));
+            dc.DrawEllipse(&ell(pt(cx, ay), rad, rad), br, 1.0, None);
+            let ic_col = col(1.0, 1.0, 1.0, 0.94 * m);
+            match item {
+                Some(i) => {
+                    br.SetColor(&tinta(&ic_col));
+                    if !simbolo::draw(&dc.cast().unwrap(), TAB_SYM[*i], around(cx, ay, 14.0, 14.0), &br.cast().unwrap()) {
+                        glyph(dc, br, TAB_GLYPH[*i], &fonts().icon_s, rr_, ic_col);
+                    }
+                    if menu_on {
+                        add_hit(HitId::MedioTab, rr_, *i as i32);
+                    }
+                }
+                None => {
+                    sym(dc, br, "gearshape.fill", around(cx, ay, 13.5, 13.5), ic_col);
+                    if menu_on {
+                        add_hit(HitId::Gear, rr_, 0);
+                    }
+                }
+            }
+        }
+    }
+    // botão âncora (aba ativa): escuro com borda quando fechado; círculo branco sólido com ícone preto quando aberto
+    let anchor_r = around(ax, ay, rad * 2.0, rad * 2.0);
+    let hov_btn = hover(HitId::MedioBtn, 0);
+    let fill_a = if m > 0.02 { 0.08 + 0.86 * m } else if hov_btn { 0.16 } else { 0.07 };
+    let fill_c = col(1.0, 1.0, 1.0, fill_a);
+    br.SetColor(&tinta(&fill_c));
+    dc.FillEllipse(&ell(pt(ax, ay), rad, rad), br);
+    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if m > 0.5 { 0.95 } else if hov_btn { 0.45 } else { 0.24 })));
+    dc.DrawEllipse(&ell(pt(ax, ay), rad, rad), br, 1.0, None);
+    let ic_v = 1.0 - 0.92 * m;
+    let ic_col = col(ic_v, ic_v, ic_v, 1.0);
+    br.SetColor(&tinta(&ic_col));
+    let tab_i = st.tab.min(TAB_N - 1);
+    if !simbolo::draw(&dc.cast().unwrap(), TAB_SYM[tab_i], around(ax, ay, 14.5, 14.5), &br.cast().unwrap()) {
+        glyph(dc, br, TAB_GLYPH[tab_i], &fonts().icon_s, anchor_r, ic_col);
+    }
+    add_hit(HitId::MedioBtn, anchor_r, 0);
+}
 unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mode, t: f64) {
     let st = s();
     let f = fonts();
@@ -10892,6 +12311,9 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             }
             if st.t_run {
                 text(dc, br, &clock(timer_left() / 1000.0), &f.wing_r, rf(wing_r - 60.0, cy - 8.0, wing_r, cy + 8.0), if st.t_paused { GRAY } else { ORANGE });
+            } else if claude_ativo() {
+                // música tocando e o Claude trabalhando: a estrela no lugar das barrinhas
+                claude_spark(dc, br, pt(wing_r - 8.0, cy), (closed_h * 0.32).clamp(5.0, 7.0), CLAUDE_COR, claude_tempo());
             } else {
                 draw_bars(dc, br, rf(wing_r - 18.0, cy - 6.0, wing_r, cy + 6.0));
             }
@@ -11028,6 +12450,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             }
         }
         Mode::Open if ia().grande => draw_painel(dc, br, b, t),
+        Mode::Open if ia().medio => draw_medio(dc, br, b, t),
         Mode::Open => {
             let mut old = Default::default();
             dc.GetTransform(&mut old);
@@ -11056,7 +12479,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 TAB_CLIP => draw_clip(dc, br, b, y0),
                 TAB_SHELF => draw_shelf(dc, br, b, y0),
                 TAB_FLOW => draw_flow(dc, br, b, y0),
-                TAB_CLAUDE => draw_claude(dc,br,b,y0),
+                TAB_CLAUDE => draw_claude(dc, br, b, y0),
                 TAB_QUOTA => draw_ia_quota(dc, br, b, y0),
                 TAB_T3 => draw_t3(dc, br, b, y0),
                 TAB_CAPTURE => draw_capture_panel(dc, br, rf(b.left + 12.0, y0, b.right - 12.0, b.bottom - 12.0)),
@@ -11198,6 +12621,15 @@ fn paint() {
         st.s.foto_pos = fp;
     }
     let Some(dc) = ui::gpu_begin(&mut st.s, (wmax() * k).round() as i32, (hmax() * k).round() as i32, k) else { return };
+    // dispositivo da interface recriado (driver reiniciado, jogo, troca de placa): a capa do álbum e os ícones da
+    // prateleira eram do dispositivo morto, e todo EndDraw falhava com 88990015 (recurso de outro dispositivo)
+    let ger = ui::gpu_geracao();
+    if st.ger_ui != ger {
+        st.ger_ui = ger;
+        st.art_gen_ui = u32::MAX;
+        st.art = None;
+        st.shelf_icons.clear();
+    }
     if st.m.art_gen != st.art_gen_ui {
         st.art_gen_ui = st.m.art_gen;
         st.art = if st.m.art.is_empty() { None } else { ui::bitmap(&dc.cast().unwrap(), st.m.aw, st.m.ah, &st.m.art) };
@@ -11544,6 +12976,7 @@ pub fn activate(aumid: &str) -> bool {
 static DE_PASSAGEM: AtomicBool = AtomicBool::new(false);
 fn close() {
     escrita_fim();
+    ia().medio_menu = false;
     let st = s();
     st.open_on = false;
     if notch() { st.hub_music = false; }
@@ -11619,6 +13052,9 @@ fn click_hit(h: Hit, p: Ponto) {
         HitId::ChatOuvir => px_ouvir(h.arg),
         HitId::TemaIlha => px_tema_escolhe(h.arg),
         HitId::Tab => set_tab(h.arg as usize),
+        HitId::MedioBtn => { ia().medio_menu = !ia().medio_menu; start_frames(); },
+        HitId::MedioBg => { ia().medio_menu = false; start_frames(); },
+        HitId::MedioTab => { ia().medio_menu = false; set_tab(h.arg as usize); start_frames(); },
         HitId::CaptureTool => match h.arg {
             20 => shell::set_setting("captura_grabar_microfono", if shell::setting("captura_grabar_microfono", "0") == "1" { "0" } else { "1" }),
             21 => shell::set_setting("captura_grabar_audio_sistema", if shell::setting("captura_grabar_audio_sistema", "0") == "1" { "0" } else { "1" }),
@@ -11868,6 +13304,7 @@ fn click_hit(h: Hit, p: Ponto) {
             }
         }
         HitId::Gear => {
+            ia().medio_menu = false;
             close();
             shell::open_settings("ilha");
         }
@@ -11986,6 +13423,9 @@ fn click_hit(h: Hit, p: Ponto) {
                 st.t_left = timer_left();
                 st.t_paused = true;
             }
+            let left = timer_left();
+            let prog = if st.t_total > 0.0 { (left / st.t_total) as f32 } else { 0.0 };
+            crate::isla_bridge::push_timer(&tr("Timer"), &clock(left / 1000.0), prog, st.t_paused);
             update_timers();
         }
         HitId::TStop => timer_stop(),
@@ -12254,6 +13694,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             return LRESULT(0);
         }
         WM_IL_MEDIA => {
+            if wp.0 == 0 {
+                MEDIA_NA_FILA.store(false, Ordering::Release); // o próximo aviso da thread da mídia pode entrar na fila
+            }
             let was = st.m.playing;
             let md = with_m(|x| x.md.clone());
             // a mídia "sumiu": muitos apps passam um instante por "sem sessão" ao trocar de faixa; só vale depois de 1,5 s
@@ -12266,6 +13709,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 st.music_compact_on = false;
             }
             st.m = md;
+            LETRA_ATIVA.store(st.letra_on && st.m.has, Ordering::Relaxed);
             // #342: faixa nova, letra nova. A busca online só é feita com a letra ligada.
             if st.letra_on && st.m.has {
                 crate::letra::pedir(&st.m.title, &st.m.artist, if st.m.len > 1.0 { st.m.len } else { 0.0 });
@@ -12282,6 +13726,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 st.pause_hold = false;
             }
             update();
+            if wp.0 == 2 {
+                menubar::update();
+            }
             if !st.running {
                 paint();
             }
@@ -12674,7 +14121,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         if !st.running { paint(); }
                     }
                 }
-                TM_CLAUDE => { if claude_anima() { paint(); } return LRESULT(0); }
+                TM_CLAUDE => { if claude_anima() || !st.running { paint(); } return LRESULT(0); }
                 TM_T3 => {
                     if st.shown && !st.running {
                         paint();
@@ -12731,6 +14178,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         if st.mode == Mode::Claude { st.tab = TAB_CLAUDE; }
                         if st.mode == Mode::Timer {
                             st.tab = TAB_TIMER;
+                        } else if st.mode == Mode::Claude {
+                            st.tab = TAB_CLAUDE;
                         }
                         st.open_on = true;
                         DE_PASSAGEM.store(true, Ordering::Relaxed);
@@ -12996,6 +14445,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         crate::isla_bridge::dismiss_timer();
                         st.t_run = false;
                         let _ = KillTimer(h, TM_TICK);
+                        crate::isla_bridge::dismiss_timer();
                         shell::sound(&px_som_timer()); // o som escolhido no Timer do painel
                         log!("ilha: timer concluído");
                         if st.on {
@@ -13445,6 +14895,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     st.tab = TAB_T3;
                 }
                 let _ = KillTimer(h, TM_HOVER);
+                if st.mode == Mode::Claude {
+                    st.tab = TAB_CLAUDE;
+                }
                 st.open_on = true;
                 update();
             }
@@ -13795,6 +15248,7 @@ pub fn reload() {
     }
     vidro_segue();
     st.letra_on = shell::setting("ilha_letra", "0") == "1"; // desligada até a pessoa pedir (a busca usa a internet)
+    LETRA_ATIVA.store(st.letra_on && st.m.has, Ordering::Relaxed);
     {
         // a IA (desligada por padrão; precisa de um serviço escolhido em Apple Intelligence e Siri)
         let a = ia();
@@ -13832,6 +15286,7 @@ pub fn reload() {
             st.panel_scroll = 0.0;
         }
         CAPA_BUSCA.store(shell::setting("ilha_capa_busca", "1") != "0", Ordering::Relaxed);
+        crate::isla_bridge::probe();
     }
     if st.foto.is_none() {
         if !ia().on {
@@ -13878,6 +15333,8 @@ pub fn reload() {
     CONTORNO.store(shell::setting("ilha_contorno", "0") == "1", Ordering::Relaxed);
     TODOS.store(shell::setting("ilha_monitor", "principal") == "todos", Ordering::Relaxed);
     PRIV_SEM_WACOS.store(shell::setting("privacidade_sem_wacos", "0") == "1", Ordering::Relaxed);
+    st.claude_on = shell::setting("ilha_claude", "0") == "1";
+    claude_liga();
     let th = theme_now();
     if th != st.theme || st.fonts.is_none() {
         st.theme = th;
@@ -13941,6 +15398,9 @@ pub fn reload() {
 /// a tela cheia que esconde o Dock e a barra: um app da Loja continua "maximizado com título" em tela cheia, e uma janela
 /// média por cima do vídeo fazia a Ilha ficar. Janela nula: Direct3D exclusivo ou apresentação
 fn janela_cheia() -> Option<HWND> {
+    if let Some(h) = crate::mydockfinder::launchpad_on(mon_ilha()) {
+        return Some(h);
+    }
     unsafe {
         if let Ok(q) = SHQueryUserNotificationState() {
             if q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE {
@@ -14051,6 +15511,7 @@ fn hide_now() {
             ui::frame_clock(st.wnd, WM_IL_FRAME, false);
         }
         let _ = ShowWindow(st.wnd, SW_HIDE);
+        let _ = ShowWindow(st.faixa, SW_HIDE);
     }
     st.shown = false;
     st.rgn = RECT::default();
@@ -14094,6 +15555,10 @@ pub fn set_fullscreen(locked: bool) {
     if st.wnd.0.is_null() || !st.on {
         return;
     }
+    if let Some(h) = crate::mydockfinder::launchpad_on(mon_ilha()) {
+        apply_full(Some(h));
+        return;
+    }
     let agora = unsafe { GetTickCount64() };
     if agora - st.full_checado < 250 {
         if !st.full_pendente {
@@ -14110,6 +15575,11 @@ pub fn set_fullscreen(locked: bool) {
 pub fn raise() {
     let st = s();
     if st.wnd.0.is_null() || !st.on || !st.shown || st.foto.is_some() {
+        return;
+    }
+    if crate::mydockfinder::launchpad_on(mon_ilha()).is_some() {
+        st.full = true;
+        hide_now();
         return;
     }
     unsafe {
@@ -14224,9 +15694,11 @@ fn letra_h() -> f32 {
 pub fn letra_toggle() {
     let st = s();
     st.letra_on = !st.letra_on;
+    LETRA_ATIVA.store(st.letra_on && st.m.has, Ordering::Relaxed);
+    media_wake(false);
     shell::set_setting("ilha_letra", if st.letra_on { "1" } else { "0" });
     if st.letra_on && st.m.has {
-        crate::letra::pedir(&st.m.title, &st.m.artist, if st.m.len > 1.0 { st.m.len } else { 0.0 });
+        crate::letra::tentar_novamente(&st.m.title, &st.m.artist, if st.m.len > 1.0 { st.m.len } else { 0.0 });
     }
     update();
     menubar::update();
@@ -14235,7 +15707,13 @@ pub fn letra_toggle() {
     }
 }
 pub fn letra_pronta() {
+    media_wake(false);
     post(WM_IL_LETRA, 0, 0);
+}
+/// As barras só consultam lyrics em baixa frequência enquanto a opção está ligada e há letra carregada.
+pub fn letra_ativa() -> bool {
+    let st = s();
+    st.letra_on && st.m.has && crate::letra::tem()
 }
 /// a linha da letra agora (vazio: sem faixa, sem letra ou desligada)
 pub fn letra_texto() -> String {
@@ -14441,6 +15919,25 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
             st.peek = Peek { title: "olá".into(), ola: true, ..Default::default() };
             st.peek_on = true;
         }
+        // o Claude na Ilha: trabalhando (fechada), com música, a aba aberta e a seção do painel grande; com --exemplo,
+        // números inventados; sem, os do PC (uma leitura só dos arquivos locais)
+        "claude" | "claude-musica" | "claude-aberta" | "claude-painel" => {
+            st.claude_on = true;
+            st.cl = if crate::foto::exemplo() { crate::ilha_claude::exemplo() } else { crate::ilha_claude::ler_uma_vez() };
+            st.cl.ativo = true;
+            st.cl.n_ativos = st.cl.n_ativos.max(1);
+            if modo == "claude-musica" {
+                st.m = musica();
+            }
+            if modo == "claude-aberta" || modo == "claude-painel" {
+                st.open_on = true;
+                st.tab = TAB_CLAUDE;
+            }
+            if modo == "claude-painel" {
+                let a = ia();
+                (a.grande, a.panel_z) = (true, PANEL_Z_GRANDE);
+            }
+        }
         // o painel do assistente (ilha_tamanho=grande): o Início ou a Música
         m if m.starts_with("painel-") && m != "painel-musica" => px_foto(m),
         "painel" | "painel-musica" => {
@@ -14476,38 +15973,6 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
 
 // ---- o painel: chat, memória, timer, copiados, Meu PC, Início, edição do campo e molas
 include!("ilha_painel.rs");
-
-pub fn ponto_no_topo(p: POINT) -> bool {
-    let st = s();
-    if !st.on || !st.shown || st.wnd.0.is_null() || st.foto.is_some() || st.mode == Mode::Hidden {
-        return false;
-    }
-    if matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia) {
-        return true;
-    }
-    unsafe {
-        let mut wr = RECT::default();
-        if GetWindowRect(st.wnd, &mut wr).is_err() {
-            return false;
-        }
-        let k = sc();
-        let b = box_of(st.mode);
-        let left = wr.left + (b.left * k).floor() as i32;
-        let right = wr.left + (b.right * k).ceil() as i32;
-        let bottom = wr.top + (b.bottom * k).ceil() as i32;
-        let margin = (8.0 * k).round() as i32;
-        point_in_top_span(p.x, p.y, left, right, wr.top, bottom, margin)
-    }
-}
-
-pub fn letra_ativa() -> bool {
-    let st = s();
-    st.letra_on && st.m.has && crate::letra::tem()
-}
-
-fn point_in_top_span(px: i32, py: i32, left: i32, right: i32, top: i32, bottom: i32, margin: i32) -> bool {
-    px >= left - margin && px <= right + margin && py >= top - 2 && py <= bottom
-}
 
 include!("ilha_claude_ui.rs");
 include!("ilha_ia_uso_ui.rs");

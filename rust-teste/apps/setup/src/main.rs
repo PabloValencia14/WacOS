@@ -57,7 +57,12 @@ fn lang_inicial() -> usize {
     if let Some(v) = comum::ajustes::ler_padrao().get("idioma") {
         return from_code(v);
     }
-    let lang = unsafe { comum::windows::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3FF;
+    let langid = unsafe { comum::windows::Win32::Globalization::GetUserDefaultUILanguage() };
+    // chinês: a sublíngua decide a escrita (zh-TW 0x0404, zh-HK 0x0C04, zh-MO 0x1404 = tradicional)
+    if matches!(langid, 0x0404 | 0x0C04 | 0x1404) {
+        return ZHTW;
+    }
+    let lang = langid & 0x3FF;
     match lang {
         0x16 => PT,
         0x0A => ES,
@@ -69,6 +74,7 @@ fn lang_inicial() -> usize {
         0x12 => KO,
         0x19 => RU,
         0x15 => PL,
+        0x1B => SK,
         0x1F => TR,
         0x2A => VI,
         _ => EN,
@@ -461,6 +467,11 @@ fn task_delete(name: &str) {
 }
 /// ao entrar no Windows, só este usuário, sem administrador, sem limite de tempo (como o Register-ScheduledTask do ps1)
 fn task_logon(name: &str, exe: &str, desc: &str) -> bool {
+    // o Shell pede os privilégios mais altos (o gancho do teclado só vê os programas elevados se também for elevado: UIPI);
+    // sem administrador o Windows nega e cai para o nível normal
+    task_logon_nivel(name, exe, desc, name == comum::edicao::TAREFA) || task_logon_nivel(name, exe, desc, false)
+}
+fn task_logon_nivel(name: &str, exe: &str, desc: &str, alto: bool) -> bool {
     let Some((svc, root)) = task_root() else { return false };
     (|| -> Result<()> {
         unsafe {
@@ -471,7 +482,7 @@ fn task_logon(name: &str, exe: &str, desc: &str) -> bool {
             def.RegistrationInfo()?.SetDescription(&BSTR::from(desc))?;
             let pr = def.Principal()?;
             pr.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
-            pr.SetRunLevel(TASK_RUNLEVEL_LUA)?;
+            pr.SetRunLevel(if alto { TASK_RUNLEVEL_HIGHEST } else { TASK_RUNLEVEL_LUA })?;
             let st = def.Settings()?;
             st.SetDisallowStartIfOnBatteries(VARIANT_BOOL(0))?;
             st.SetStopIfGoingOnBatteries(VARIANT_BOOL(0))?;
@@ -497,6 +508,78 @@ struct AppInfo {
     name: &'static str,
     on: bool,
 }
+const APP_LIST: [(&str, &str); 23] = [
+    ("WacOSFinder", "Finder"),
+    ("WacOSSettings", "System Settings"),
+    ("WacOSActivityMonitor", "Activity Monitor"),
+    ("WacOSTerminal", "Terminal"),
+    ("WacOSCalculator", "Calculator"),
+    ("WacOSNotes", "Notes"),
+    ("WacOSScreenshot", "Screenshot"),
+    ("WacOSPreview", "Preview"),
+    ("WacOSArchiveUtility", "Archive Utility"),
+    ("WacOSReminders", "Reminders"),
+    ("WacOSCalendar", "Calendar"),
+    ("WacOSTextEdit", "TextEdit"),
+    ("WacOSClock", "Clock"),
+    ("WacOSWeather", "Weather"),
+    ("WacOSMaps", "Maps"),
+    ("WacOSAppStore", "App Store"),
+    ("WacOSSafari", "Safari"),
+    ("WacOSContacts", "Contacts"),
+    ("WacOSPhotos", "Photos"),
+    ("WacOSTimeMachine", "Time Machine"),
+    ("WacOSMusic", "Music"),
+    ("WacOSQuickTime", "QuickTime Player"),
+    ("WacOSForceQuit", "Force Quit Applications"),
+];
+fn app_required(mode: Mode, exe: &str) -> bool {
+    mode == Mode::Full && exe.eq_ignore_ascii_case("WacOSSettings")
+}
+fn format_modo_txt(mode: Mode, choose_apps: bool, apps: &[AppInfo]) -> String {
+    let mut tx = format!("{}\r\n", MODE_ID[mode_idx(mode)]);
+    if matches!(mode, Mode::Apps | Mode::AppsBars) {
+        for ap in apps.iter().filter(|x| x.on) {
+            tx += &format!("{}\r\n", ap.exe);
+        }
+    } else if mode == Mode::Full && choose_apps && apps.iter().any(|x| !x.on && !app_required(mode, x.exe)) {
+        for ap in apps.iter().filter(|x| x.on || app_required(mode, x.exe)) {
+            tx += &format!("{}\r\n", ap.exe);
+        }
+    }
+    tx
+}
+fn parse_modo_excluded_exes(modo_text: &str) -> Vec<String> {
+    let ls: Vec<&str> = modo_text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    if ls.first().copied() != Some("completo") || ls.len() <= 1 {
+        return Vec::new();
+    }
+    APP_LIST
+        .iter()
+        .filter(|(exe, _)| !app_required(Mode::Full, exe) && !ls[1..].iter().any(|x| x.eq_ignore_ascii_case(exe)))
+        .map(|(exe, _)| format!("{exe}.exe").to_lowercase())
+        .collect()
+}
+fn selected_excluded_exes(mode: Mode, choose_apps: bool, apps: &[AppInfo]) -> Vec<String> {
+    if mode != Mode::Full || !choose_apps {
+        return Vec::new();
+    }
+    apps.iter()
+        .filter(|ap| !ap.on && !app_required(mode, ap.exe))
+        .map(|ap| format!("{}.exe", ap.exe).to_lowercase())
+        .collect()
+}
+fn is_excluded_bin_path(path: &str, excluded: &[String]) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    let dir = parent(path);
+    if !leaf(&dir).eq_ignore_ascii_case("bin") {
+        return false;
+    }
+    let name = leaf(path).to_lowercase();
+    excluded.iter().any(|e| e == &name)
+}
 const OUR_PROCS: [&str; 24] = [
     "WacOSFinder.exe", "WacOSSettings.exe", "WacOSActivityMonitor.exe", "WacOSTerminal.exe", "WacOSCalculator.exe", "WacOSNotes.exe", "WacOSScreenshot.exe", "WacOSWindow32Host.exe", "WacOSPreview.exe", "WacOSArchiveUtility.exe", "WacOSReminders.exe", "WacOSCalendar.exe", "WacOSTextEdit.exe", "WacOSClock.exe",
     "WacOSWeather.exe", "WacOSMaps.exe", "WacOSAppStore.exe", "WacOSSafari.exe", "WacOSContacts.exe", "WacOSPhotos.exe", "WacOSTimeMachine.exe", "WacOSMusic.exe", "WacOSQuickTime.exe", "WacOSForceQuit.exe",
@@ -515,6 +598,7 @@ fn mode_idx(m: Mode) -> usize {
 }
 struct Choices {
     mode: Mode,
+    choose_apps: bool,
     autostart: bool,
     cursor: bool,
     fonts: bool,
@@ -574,66 +658,80 @@ fn del_file(p_: &str) -> bool {
     let z = wz(p_);
     unsafe { DeleteFileW(pc(&z)).is_ok() }
 }
-/// copia; arquivo preso (exe aberto): renomeia o velho para a pasta de antigos e copia de novo
-fn copy_one(from: &str, to: &str) -> bool {
-    mk_dirs(&parent(to));
-    let st = app2d::local_now();
-    let stamp = unsafe { comum::windows::Win32::System::SystemInformation::GetTickCount64() };
-    let tmp = format!("{}\\.wacos-copy-{}-{stamp}.tmp", parent(to), st.wSecond);
-    if !copy_file(from, &tmp) {
-        del_file(&tmp);
-        return false;
-    }
-    if !exists(to) {
-        let (a_, b) = (wz(&tmp), wz(to));
-        let moved = unsafe { MoveFileExW(pc(&a_), pc(&b), MOVEFILE_COPY_ALLOWED).is_ok() };
-        if moved {
-            del_file(&format!("{to}:Zone.Identifier"));
-            return true;
-        }
-        del_file(&tmp);
-        return false;
-    }
-
-    let backup = format!("{}\\.wacos-copy-{}-{stamp}.bak", parent(to), st.wSecond);
-    if std::fs::copy(to, &backup).is_err() {
-        del_file(&tmp);
-        return false;
-    }
-    let (a_, b) = (wz(&tmp), wz(to));
-    if unsafe { MoveFileExW(pc(&a_), pc(&b), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED).is_ok() } {
-        del_file(&backup);
-        del_file(&format!("{to}:Zone.Identifier"));
-        return true;
-    }
-
-    // Um executável ainda preso pode aceitar a renomeação, como fazia a cópia anterior.
-    let old = format!("{}\\inst-{:02}{:02}{:02}-{}-{stamp}", old_dir(), st.wHour, st.wMinute, st.wSecond, leaf(to));
-    let (a_, b) = (wz(to), wz(&old));
-    let moved_old = unsafe { MoveFileExW(pc(&a_), pc(&b), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED).is_ok() };
-    if moved_old {
-        let (a_, b) = (wz(&tmp), wz(to));
-        if unsafe { MoveFileExW(pc(&a_), pc(&b), MOVEFILE_COPY_ALLOWED).is_ok() } {
-            del_file(&backup);
-            del_file(&format!("{to}:Zone.Identifier"));
-            return true;
-        }
-        let (a_, b) = (wz(&old), wz(to));
-        let _ = unsafe { MoveFileExW(pc(&a_), pc(&b), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) };
-    }
-    del_file(&tmp);
-    if exists(&backup) && !exists(to) {
-        let _ = std::fs::copy(&backup, to);
-    }
-    del_file(&backup);
-    false
+// Um executável ainda aberto pode deixar o .bak na pasta (inclusive quando a instalação fica em
+// outro volume). Duas cópias no mesmo tique do Windows não podem disputar esse nome.
+fn copy_paths(to: &str) -> Result<(String, String)> {
+    let base = format!("{}\\.wacos-copy-{:032x}", parent(to), GUID::new()?.to_u128());
+    Ok((format!("{base}.tmp"), format!("{base}.bak")))
 }
-fn copy_trees(trees: &[(String, String)], p0: f32, p1: f32) -> i32 {
+fn move_local(from: &str, to: &str) -> Result<()> {
+    let (src, dst) = (wz(from), wz(to));
+    // A janela acabou de fechar, mas um processo pode segurar o arquivo por mais alguns milissegundos.
+    let mut delays = [25, 50, 100, 200, 400].into_iter();
+    loop {
+        let Err(e) = (unsafe { MoveFileExW(pc(&src), pc(&dst), MOVE_FILE_FLAGS(0)) }) else { return Ok(()) };
+        let transient = [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_ACCESS_DENIED]
+            .iter().any(|code| e.code() == HRESULT::from_win32(code.0));
+        let Some(ms) = delays.next().filter(|_| transient) else { return Err(e) };
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+fn replace_file(from: &str, to: &str) -> Result<()> {
+    if same_file(from, to) {
+        return Ok(()); // não mexe nas DLLs que continuam em uso se o pacote não as alterou
+    }
+    mk_dirs(&parent(to));
+    let (tmp, backup) = copy_paths(to)?;
+    let (src, dst) = (wz(from), wz(&tmp));
+    if let Err(e) = unsafe { CopyFileW(pc(&src), pc(&dst), TRUE) } {
+        if e.code() != HRESULT::from_win32(ERROR_FILE_EXISTS.0) && e.code() != HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) {
+            del_file(&tmp);
+        }
+        return Err(e);
+    }
+    let had_old = exists(to);
+    if had_old {
+        if let Err(e) = move_local(to, &backup) {
+            del_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = move_local(&tmp, to) {
+        del_file(&tmp);
+        if had_old {
+            move_local(&backup, to)?;
+        }
+        return Err(e);
+    }
+    if had_old && !del_file(&backup) {
+        // O próprio instalador ainda está rodando. Tenta guardar o antigo fora da instalação.
+        let old = format!("{}\\inst-{}-{}", old_dir(), leaf(to), leaf(&backup));
+        let (a, b) = (wz(&backup), wz(&old));
+        let _ = unsafe { MoveFileExW(pc(&a), pc(&b), MOVEFILE_COPY_ALLOWED) };
+    }
+    del_file(&format!("{to}:Zone.Identifier"));
+    Ok(())
+}
+fn copy_one(from: &str, to: &str) -> bool {
+    match replace_file(from, to) {
+        Ok(()) => true,
+        Err(e) => {
+            anota(&format!("falha ao copiar {from} -> {to}: {e}"));
+            false
+        }
+    }
+}
+fn copy_trees_filtered(trees: &[(String, String)], excluded: &[String], p0: f32, p1: f32) -> i32 {
     let mut files = Vec::new();
     for (s, d) in trees {
         let mut f = Vec::new();
         list_files(s, "", &mut f);
-        files.extend(f.iter().map(|r| (format!("{s}\\{r}"), format!("{d}\\{r}"))));
+        for r in f {
+            let dst = format!("{d}\\{r}");
+            if !is_excluded_bin_path(&dst, excluded) {
+                files.push((format!("{s}\\{r}"), dst));
+            }
+        }
     }
     let mut fails = 0;
     for (i, (a_, b)) in files.iter().enumerate() {
@@ -648,7 +746,10 @@ fn copy_trees(trees: &[(String, String)], p0: f32, p1: f32) -> i32 {
     set_prog(p1);
     fails
 }
-fn update_file_pairs(src: &str, dest: &str) -> Vec<(String, String)> {
+fn copy_trees(trees: &[(String, String)], p0: f32, p1: f32) -> i32 {
+    copy_trees_filtered(trees, &[], p0, p1)
+}
+fn update_file_pairs(src: &str, dest: &str, excluded: &[String]) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     for d in ["bin", "icones", "sons", "tools"] {
         let from = format!("{src}\\{d}");
@@ -657,7 +758,12 @@ fn update_file_pairs(src: &str, dest: &str) -> Vec<(String, String)> {
         }
         let mut files = Vec::new();
         list_files(&from, "", &mut files);
-        pairs.extend(files.into_iter().map(|r| (format!("{from}\\{r}"), format!("{dest}\\{d}\\{r}"))));
+        for r in files {
+            let to = format!("{dest}\\{d}\\{r}");
+            if !is_excluded_bin_path(&to, excluded) {
+                pairs.push((format!("{from}\\{r}"), to));
+            }
+        }
     }
     let cursor = format!("{src}\\cursor-leopard\\Leopard");
     if is_dir(&cursor) {
@@ -850,6 +956,17 @@ fn close_everything() -> bool {
     }
     let app_pids: Vec<u32> = OUR_PROCS.iter().flat_map(|exe| pids(exe)).collect();
     request_close_pids(&app_pids);
+    // A janela pode estar aguardando "Salvar", ou o usuário pode ter cancelado.
+    // Um timeout nunca autoriza descartar o documento (inclusive ao desinstalar).
+    if !wait_our_apps_gone(20000) {
+        fail(&t("Salve o trabalho e feche os apps do WacOS antes de tentar de novo.", "Save your work and close WacOS apps before trying again."));
+        if !running("WacOSShell.exe") {
+            ensure_explorer();
+        }
+        return false;
+    }
+    let app_pids: Vec<u32> = OUR_PROCS.iter().flat_map(|exe| pids(exe)).collect();
+    request_close_pids(&app_pids);
     if !wait_our_apps_gone(20000) {
         fail(&t("Feche os aplicativos abertos do WacOS (como TextEdit/Terminal) e tente novamente.", "Close open WacOS apps (such as TextEdit/Terminal) and try again."));
         if !running("WacOSShell.exe") {
@@ -863,66 +980,14 @@ fn close_everything() -> bool {
 fn programs() -> String {
     known(&FOLDERID_Programs)
 }
-struct Assoc {
-    exe_name: &'static str,
-    prog: &'static str,
-    type_name: &'static str,
-    app: &'static str,
-    cap_key: &'static str,
-    reg_name: &'static str,
-    exts: &'static [&'static str],
-}
-// nomes em inglês (aparecem em Configurações > Aplicativos padrão e no "Abrir com"; issue #2)
-const ASSOC: [Assoc; 3] = [
-    Assoc { exe_name: "WacOSMusic.exe", prog: comum::edicao::PROG_MUSICA, type_name: "Audio File", app: "Music", cap_key: comum::edicao::CAP_MUSICA, reg_name: comum::edicao::REG_MUSICA, exts: &[".mp3", ".m4a", ".flac", ".wav", ".aac", ".ogg", ".wma", ".aif", ".aiff", ".opus"] },
-    // issue #442: a Pré-Visualização também se oferece para imagens (e PDF), como no Mac; o padrão quem escolhe é o usuário
-    Assoc { exe_name: "WacOSPreview.exe", prog: comum::edicao::PROG_PREVIEW, type_name: "Image", app: "Preview", cap_key: comum::edicao::CAP_PREVIEW, reg_name: comum::edicao::REG_PREVIEW, exts: &[".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".heic", ".ico", ".pdf"] },
-    Assoc { exe_name: "WacOSQuickTime.exe", prog: comum::edicao::PROG_QUICKTIME, type_name: "Movie", app: "QuickTime Player", cap_key: comum::edicao::CAP_QUICKTIME, reg_name: comum::edicao::REG_QUICKTIME, exts: &[".mp4", ".mov", ".m4v", ".mkv", ".avi", ".wmv", ".webm", ".mpg", ".mpeg", ".3gp"] },
-];
-const ANTIGOS_REG: [&str; 2] = ["Música (Sequoia)", "QuickTime Player (Sequoia)"];
-/// o mesmo que tools\musica-registrar.ps1 / quicktime-registrar.ps1 (HKCU; o padrão quem escolhe é o usuário)
+// os apps do WacOS em "Abrir com" (o mesmo registro dos Ajustes > Geral > Apps Padrão; o padrão quem escolhe é o usuário)
+use comum::associacoes::{Assoc, ASSOC};
 fn assoc_register(a_: &Assoc) {
-    let hk = HKEY_CURRENT_USER;
-    let exe = format!("{}\\bin\\{}", p().dest, a_.exe_name);
-    let cmd = format!("\"{exe}\" \"%1\"");
-    let cls = format!("Software\\Classes\\{}", a_.prog);
-    reg_set_str(hk, &cls, None, a_.type_name);
-    reg_set_str(hk, &cls, Some("FriendlyTypeName"), a_.type_name);
-    reg_set_str(hk, &format!("{cls}\\DefaultIcon"), None, &format!("\"{exe}\",0"));
-    reg_set_str(hk, &format!("{cls}\\shell\\open\\command"), None, &cmd);
-    let ap = format!("Software\\Classes\\Applications\\{}", a_.exe_name);
-    reg_set_str(hk, &ap, Some("FriendlyAppName"), a_.app);
-    reg_set_str(hk, &format!("{ap}\\shell\\open\\command"), None, &cmd);
-    reg_set_str(hk, a_.cap_key, Some("ApplicationName"), a_.app);
-    reg_set_str(hk, a_.cap_key, Some("ApplicationDescription"), &format!("{} (WacOS)", a_.app));
-    reg_set_str(hk, a_.cap_key, Some("ApplicationIcon"), &format!("\"{exe}\",0"));
-    for e in a_.exts {
-        reg_set_none(hk, &format!("Software\\Classes\\{e}\\OpenWithProgids"), a_.prog);
-        reg_set_str(hk, &format!("{ap}\\SupportedTypes"), Some(e), "");
-        reg_set_str(hk, &format!("{}\\FileAssociations", a_.cap_key), Some(e), a_.prog);
-    }
-    for antigo in ANTIGOS_REG {
-        reg_del_value(hk, "Software\\RegisteredApplications", antigo);
-    }
-    reg_set_str(hk, "Software\\RegisteredApplications", Some(a_.reg_name), a_.cap_key);
+    comum::associacoes::registrar(&format!("{}\\bin", p().dest), a_);
     anota(&format!("{} registrado em Abrir com (HKCU\\Software\\Classes\\{}; o desinstalar remove)", a_.app, a_.prog));
 }
 fn assoc_undo(a_: &Assoc) {
-    let hk = HKEY_CURRENT_USER;
-    for e in a_.exts {
-        reg_del_value(hk, &format!("Software\\Classes\\{e}\\OpenWithProgids"), a_.prog);
-    }
-    reg_del_tree(hk, &format!("Software\\Classes\\{}", a_.prog));
-    // Applications\<exe> tem o mesmo nome no WacOS do C++: só sai se aponta para esta instalação
-    let ap = format!("Software\\Classes\\Applications\\{}", a_.exe_name);
-    if reg_get_str(hk, &format!("{ap}\\shell\\open\\command"), None).to_lowercase().contains(&format!("{}\\bin\\", p().dest).to_lowercase()) {
-        reg_del_tree(hk, &ap);
-    }
-    reg_del_value(hk, "Software\\RegisteredApplications", a_.reg_name);
-    for antigo in ANTIGOS_REG {
-        reg_del_value(hk, "Software\\RegisteredApplications", antigo);
-    }
-    reg_del_tree(hk, &parent(a_.cap_key));
+    comum::associacoes::desfazer(&format!("{}\\bin", p().dest), a_);
 }
 const UNINST_KEY: &str = if comum::edicao::UNICA { "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WacOS" } else { "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WacOS-Rust" }; // comum::edicao::CHAVE_DESINSTALAR
 fn register_uninstall() {
@@ -965,13 +1030,18 @@ fn do_install_impl(update: bool, defer_done: bool) -> bool {
     mk_dirs(&dest);
     anota(&format!("{}{src} (WacOSSetup)", if update { "atualizando de " } else { "instalando de " }));
     let hk = HKEY_CURRENT_USER;
+    let excluded = if update {
+        parse_modo_excluded_exes(&read_text(&format!("{dest}\\modo.txt")))
+    } else {
+        selected_excluded_exes(a().ch.mode, a().ch.choose_apps, &a().apps)
+    };
     // 1. arquivos (quando a fonte não é a própria instalação)
     if !src.eq_ignore_ascii_case(&dest) {
         let mut trees: Vec<(String, String)> = ["bin", "icones", "sons", "tools"].iter().filter(|d| is_dir(&format!("{src}\\{d}"))).map(|d| (format!("{src}\\{d}"), format!("{dest}\\{d}"))).collect();
         if is_dir(&format!("{src}\\cursor-leopard\\Leopard")) {
             trees.push((format!("{src}\\cursor-leopard\\Leopard"), format!("{dest}\\cursor\\Leopard")));
         }
-        let mut fails = copy_trees(&trees, 0.05, 0.7);
+        let mut fails = copy_trees_filtered(&trees, &excluded, 0.05, 0.7);
         // o próprio instalador vai junto (Aplicativos instalados chama ele para desinstalar)
         if exists(&format!("{src}\\WacOSSetup.exe")) {
             if !copy_one(&format!("{src}\\WacOSSetup.exe"), &format!("{dest}\\WacOSSetup.exe")) {
@@ -1004,14 +1074,30 @@ fn do_install_impl(update: bool, defer_done: bool) -> bool {
     }
     set_prog(0.72);
     // 2. o que instalar (modo.txt; a atualização mantém o que estava)
-    let ch = &a().ch;
-    if !update {
-        let mut tx = format!("{}\r\n", MODE_ID[mode_idx(ch.mode)]);
-        if matches!(ch.mode, Mode::Apps | Mode::AppsBars) {
-            for ap in a().apps.iter().filter(|x| x.on) {
-                tx += &format!("{}\r\n", ap.exe);
+    if !update && !excluded.is_empty() {
+        let finder = format!("{dest}\\bin\\WacOSFinder.exe");
+        if excluded.iter().any(|e| e == "wacosfinder.exe") && exists(&finder) {
+            run_wait(&finder, "--quieto --padrao off", 30000, true);
+        }
+        for a_ in &ASSOC {
+            if excluded.iter().any(|e| e.eq_ignore_ascii_case(a_.exe_name)) {
+                assoc_undo(a_);
             }
         }
+        let mut removed = Vec::new();
+        for exe in &excluded {
+            let path = format!("{dest}\\bin\\{exe}");
+            if exists(&path) && del_file(&path) {
+                removed.push(exe.as_str());
+            }
+        }
+        if !removed.is_empty() {
+            anota(&format!("apps excluídos (WacOS completo): {}", removed.join(", ")));
+        }
+    }
+    let ch = &a().ch;
+    if !update {
+        let tx = format_modo_txt(ch.mode, ch.choose_apps, &a().apps);
         write_text(&format!("{dest}\\modo.txt"), &tx);
         anota(&format!("modo: {}", MODE_ID[mode_idx(ch.mode)]));
     }
@@ -1098,14 +1184,16 @@ fn do_install_impl(update: bool, defer_done: bool) -> bool {
     set_prog(0.86);
     status(&t("Criando os atalhos…", "Creating shortcuts…"));
     let progs = programs();
+    let finder_on = !excluded.iter().any(|e| e == "wacosfinder.exe");
     if full {
         // 5. ajustes de um PC novo: área de trabalho e pastas do Mac
         let cfg = format!("{}\\Shell", env("APPDATA"));
         let aj = format!("{cfg}\\ajustes.txt");
         if !exists(&aj) {
             mk_dirs(&cfg);
-            write_text(&aj, "explorer=fundo\r\nfinder_padrao=1\r\n");
-            anota(&format!("ajuste: {aj} (padrões: explorer=fundo, finder_padrao=1)"));
+            let fp = if finder_on { "1" } else { "0" };
+            write_text(&aj, &format!("explorer=fundo\r\nfinder_padrao={fp}\r\n"));
+            anota(&format!("ajuste: {aj} (padrões: explorer=fundo, finder_padrao={fp})"));
         }
     }
     if LANG_ESCOLHIDO.load(Ordering::SeqCst) && !update {
@@ -1140,7 +1228,7 @@ fn do_install_impl(update: bool, defer_done: bool) -> bool {
         let cfg = format!("{}\\Shell", env("APPDATA"));
         let aj = format!("{cfg}\\ajustes.txt");
         let finder = format!("{dest}\\bin\\WacOSFinder.exe");
-        if !read_text(&aj).contains("finder_padrao=0") && exists(&finder) {
+        if finder_on && !read_text(&aj).contains("finder_padrao=0") && exists(&finder) {
             run_wait(&finder, "--quieto --padrao on", 30000, true);
             anota("pastas no Finder: WacOSFinder.exe --padrao on");
         }
@@ -1193,10 +1281,10 @@ fn do_install_impl(update: bool, defer_done: bool) -> bool {
         anota(&format!("menu iniciar: {menu}"));
     }
     set_prog(0.94);
-    // 7. Música e QuickTime em "Abrir com"
+    // 7. Pré-Visualização, QuickTime, Música e TextEdit em "Abrir com"
     if ch.assoc {
         for a_ in &ASSOC {
-            let want = full || (apps && a().apps.iter().any(|x| x.on && format!("{}.exe", x.exe).eq_ignore_ascii_case(a_.exe_name)));
+            let want = (full && !excluded.iter().any(|e| e.eq_ignore_ascii_case(a_.exe_name))) || (apps && a().apps.iter().any(|x| x.on && format!("{}.exe", x.exe).eq_ignore_ascii_case(a_.exe_name)));
             if want && exists(&format!("{dest}\\bin\\{}", a_.exe_name)) {
                 assoc_register(a_);
             }
@@ -1598,7 +1686,40 @@ fn json_str(j: &str, key: &str, from: usize) -> Option<(String, usize)> {
     }
     Some((out.trim_start_matches('\u{FEFF}').to_string(), q))
 }
-/// sem a API (limite de 60 por hora por IP): a página pública da release tem o mesmo
+// The checked-in manifest points to GitLab. Only use its checksum for the identically
+// named GitHub release artifact. Never follow a URL supplied by this fallback.
+fn raw_release(j: &str, installed: &str) -> Option<(String, String, u64)> {
+    let tag = json_str(j, "tag_name", 0)?.0;
+    let digits = tag.strip_prefix("build-")?;
+    if digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let build = digits.parse::<u64>().ok()?;
+    if installed.strip_prefix("build-").and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n > build) {
+        return None;
+    }
+    let (src, sha, size) = select_release_zip(j, "https://gitlab.com/renzyx/WacOS/-/raw/downloads/")?;
+    if src != format!("https://gitlab.com/renzyx/WacOS/-/raw/downloads/WacOS-{tag}.zip")
+        || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((format!("https://github.com/renzyxreal/WacOS/releases/download/{tag}/WacOS-{tag}.zip"), sha, size))
+}
+
+#[test]
+fn raw_release_pins_package_and_rejects_stale_manifests() {
+    let j = r#"{"tag_name":"build-70","assets":[{"browser_download_url":"https://gitlab.com/renzyx/WacOS/-/raw/downloads/WacOS-build-70.zip","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":42}]}"#;
+    let (url, sha, size) = raw_release(j, "build-69").unwrap();
+    assert_eq!(url, "https://github.com/renzyxreal/WacOS/releases/download/build-70/WacOS-build-70.zip");
+    assert_eq!((sha, size), ("a".repeat(64), 42));
+    assert!(raw_release(j, "build-71").is_none());
+    for bad in ["build-70/..", "build-", "build-1.0"] {
+        assert!(raw_release(&j.replace("build-70", bad), "").is_none());
+    }
+    assert!(raw_release(&j.replace("sha256:", "bad:"), "").is_none());
+    assert!(raw_release(&j.replace("WacOS-build", "AuthUX-build"), "").is_none());
+}
+
 fn check_github() {
     if !comum::edicao::ATUALIZA_PELO_GITHUB {
         // edição em Rust: as releases do GitHub são do C++; instala só do pacote local (build-rust.ps1)
@@ -1608,9 +1729,10 @@ fn check_github() {
     // responder ou não tiver release, o atualizacao.json do GitLab (mesmo formato da API de releases do GitHub:
     // tag_name, published_at, body e assets[].browser_download_url/digest/size). Cada fonte só pode mandar baixar
     // do próprio projeto (GitLab #3: a conta antiga renzyxx foi suspensa e nunca é usada).
-    const FONTES: [(&str, &str, &str); 2] = [
+    const FONTES: [(&str, &str, &str); 3] = [
         ("api.github.com", "/repos/renzyxreal/WacOS/releases/latest", "https://github.com/renzyxreal/WacOS/releases/download/"),
         ("gitlab.com", "/renzyx/WacOS/-/raw/main/atualizacao.json", "https://gitlab.com/renzyx/WacOS/"),
+        ("raw.githubusercontent.com", "/renzyxreal/WacOS/main/atualizacao.json", ""),
     ];
     let mut j = String::new();
     let mut origem = "";
@@ -1641,7 +1763,12 @@ fn check_github() {
             r.notes.push(tt);
         }
     }
-    if let Some((url, sha, size)) = select_release_zip(&j, origem) {
+    let package = if origem.is_empty() {
+        raw_release(&j, &version_of(&p().dest))
+    } else {
+        select_release_zip(&j, origem)
+    };
+    if let Some((url, sha, size)) = package {
         r.url = url;
         r.sha = sha;
         r.size = size;
@@ -1782,8 +1909,61 @@ fn package_matches(published: &str, actual: &str) -> bool {
 }
 #[cfg(test)]
 mod tests {
-    use super::package_matches;
+    use super::{app_required, format_modo_txt, is_excluded_bin_path, package_matches, parse_modo_excluded_exes, select_release_zip, AppInfo, Mode, APP_LIST};
     const GOOD: &str = "debe85f48db809eaf93ae180e251699262a856ecc9ac49dda41976708137bd3b";
+    #[test]
+    fn copies_in_one_directory_do_not_share_staging_or_backup_names() {
+        let path = r"C:\WacOS\bin\app.exe";
+        let mut names = std::collections::HashSet::new();
+        for _ in 0..128 {
+            let (tmp, backup) = super::copy_paths(path).unwrap();
+            for name in [tmp, backup] {
+                assert_eq!(super::parent(&name), super::parent(path));
+                assert!(names.insert(name));
+            }
+        }
+    }
+
+    #[test]
+    fn update_skips_unchanged_locked_files_and_retries_a_short_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("wacos-test-{:?}", super::GUID::new().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let src = dir.join("package").to_string_lossy().into_owned();
+        let dst = dir.join("installed").to_string_lossy().into_owned();
+        std::fs::write(&src, b"before").unwrap();
+        super::replace_file(&src, &dst).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(super::FILE_SHARE_READ.0).open(&dst).unwrap();
+        super::replace_file(&src, &dst).unwrap();
+        std::fs::write(&src, b"after").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(lock);
+        });
+        super::replace_file(&src, &dst).unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"after");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_replacement_preserves_the_existing_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("wacos-test-{:?}", super::GUID::new().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let src = dir.join("package").to_string_lossy().into_owned();
+        let dst = dir.join("installed").to_string_lossy().into_owned();
+        std::fs::write(&src, b"after").unwrap();
+        std::fs::write(&dst, b"before").unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(super::FILE_SHARE_READ.0).open(&dst).unwrap();
+        assert!(super::replace_file(&src, &dst).is_err());
+        drop(lock);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"before");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn accepts_a_matching_digest_in_any_case() {
         assert!(package_matches(GOOD, GOOD));
@@ -1806,6 +1986,70 @@ mod tests {
     fn refuses_a_different_digest() {
         assert!(!package_matches(GOOD, &"0".repeat(64)));
     }
+    #[test]
+    fn prefers_wacos_zip_over_authux_source_zip() {
+        let json = r#"{
+          "tag_name": "build-68",
+          "body": "mentions \"assets\" in release notes",
+          "assets": [
+            {"name":"AuthUX-source-35f6109.tar.gz","uploader":{"login":"renzyxreal"},"size":1198567,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","browser_download_url":"https://github.com/renzyxreal/WacOS/releases/download/build-68/AuthUX-source-35f6109.tar.gz"},
+            {"name":"AuthUX-source-35f6109.zip","uploader":{"login":"renzyxreal"},"size":1310788,"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","browser_download_url":"https://github.com/renzyxreal/WacOS/releases/download/build-68/AuthUX-source-35f6109.zip"},
+            {"name":"WacOS-build-68.zip","uploader":{"login":"renzyxreal"},"size":203658407,"digest":"sha256:b73af2a5d4ceef9f097b983f7c3f7187ce2a9af2dcc903ebdf4915aebf8b0328","browser_download_url":"https://github.com/renzyxreal/WacOS/releases/download/build-68/WacOS-build-68.zip"}
+          ]
+        }"#;
+        let (url, sha, size) = select_release_zip(json, ORIG).expect("should select WacOS zip");
+        assert!(url.ends_with("/WacOS-build-68.zip"));
+        assert_eq!(sha, "b73af2a5d4ceef9f097b983f7c3f7187ce2a9af2dcc903ebdf4915aebf8b0328");
+        assert_eq!(size, 203658407);
+    }
+    #[test]
+    fn refuses_authux_only_or_foreign_origin_zip() {
+        let authux_only = r#"{"assets":[{"name":"AuthUX-source-35f6109.zip","size":1310788,"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","browser_download_url":"https://github.com/renzyxreal/WacOS/releases/download/build-68/AuthUX-source-35f6109.zip"}]}"#;
+        assert!(select_release_zip(authux_only, ORIG).is_none());
+
+        let foreign = r#"{"assets":[{"name":"WacOS-build-68.zip","size":100,"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","browser_download_url":"https://evil.example/WacOS-build-68.zip"}]}"#;
+        assert!(select_release_zip(foreign, ORIG).is_none());
+    }
+    #[test]
+    fn does_not_bleed_digest_from_following_asset() {
+        let json = r#"{"assets":[
+          {"name":"WacOS-build-68.zip","size":203658407,"browser_download_url":"https://github.com/renzyxreal/WacOS/releases/download/build-68/WacOS-build-68.zip"},
+          {"name":"AuthUX-source-35f6109.zip","size":1310788,"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","browser_download_url":"https://github.com/renzyxreal/WacOS/releases/download/build-68/AuthUX-source-35f6109.zip"}
+        ]}"#;
+        let (url, sha, size) = select_release_zip(json, ORIG).expect("should select WacOS zip");
+        assert!(url.ends_with("/WacOS-build-68.zip"));
+        assert_eq!(sha, "");
+        assert_eq!(size, 203658407);
+    }
+    #[test]
+    fn selective_full_mode_modo_txt_roundtrip_and_filtering() {
+        let mut apps: Vec<AppInfo> = APP_LIST.iter().map(|(exe, name)| AppInfo { exe, name, on: true }).collect();
+        assert_eq!(format_modo_txt(Mode::Full, false, &apps), "completo\r\n");
+        assert_eq!(format_modo_txt(Mode::Full, true, &apps), "completo\r\n");
+        assert!(parse_modo_excluded_exes("completo\r\n").is_empty());
+
+        for ap in &mut apps {
+            if matches!(ap.exe, "WacOSFinder" | "WacOSNotes" | "WacOSSettings") {
+                ap.on = false;
+            }
+        }
+        let txt = format_modo_txt(Mode::Full, true, &apps);
+        assert!(txt.starts_with("completo\r\n"));
+        assert!(txt.contains("WacOSSettings\r\n"));
+        assert!(!txt.contains("WacOSFinder\r\n"));
+        assert!(!txt.contains("WacOSNotes\r\n"));
+
+        let excluded = parse_modo_excluded_exes(&txt);
+        assert_eq!(excluded, vec!["wacosfinder.exe".to_string(), "wacosnotes.exe".to_string()]);
+        assert!(is_excluded_bin_path(r"C:\Users\u\AppData\Local\Programs\WacOS\bin\WacOSNotes.exe", &excluded));
+        assert!(!is_excluded_bin_path(r"C:\Users\u\AppData\Local\Programs\WacOS\icones\WacOSNotes.png", &excluded));
+        assert!(!is_excluded_bin_path(r"C:\Users\u\AppData\Local\Programs\WacOS\bin\WacOSShell.exe", &excluded));
+
+        assert!(app_required(Mode::Full, "WacOSSettings"));
+        assert!(!app_required(Mode::Apps, "WacOSSettings"));
+        let apps_only = format_modo_txt(Mode::Apps, false, &apps);
+        assert!(parse_modo_excluded_exes(&apps_only).is_empty());
+    }
 }
 fn split_url(u: &str) -> (String, String) {
     let hs = u.find("://").map(|x| x + 3).unwrap_or(0);
@@ -1822,16 +2066,59 @@ fn valid_extraction(root: &str) -> bool {
     let exes: Vec<_> = files.iter().filter(|f| ext_of(f) == ".exe").collect();
     !exes.is_empty() && exes.iter().all(|f| std::fs::metadata(format!("{root}\\bin\\{f}")).map(|m| m.len() > 0).unwrap_or(false))
 }
+// Os vigias também se chamam WacOSShell.exe. Só a janela da instância
+// principal desta instalação confirma que a fila de mensagens funciona.
+fn responsive_pid(exe: &str) -> Option<u32> {
+    let class = if exe.eq_ignore_ascii_case("WacOSShell.exe") { w!("ShellMensagens") } else { w!("WacOSBarrasDeTitulo") };
+    unsafe {
+        let hwnd = FindWindowW(class, None).ok()?;
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if !pids(exe).contains(&pid) || SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 500, None).0 == 0 {
+            return None;
+        }
+        Some(pid)
+    }
+}
+
+#[derive(Default)]
+struct StartupProbe {
+    first: Option<(u32, u64)>,
+}
+impl StartupProbe {
+    fn observe(&mut self, pid: Option<u32>, elapsed_ms: u64) -> bool {
+        match (self.first, pid) {
+            (Some((prev, since)), Some(now)) if prev == now => elapsed_ms.saturating_sub(since) >= 5000,
+            _ => {
+                self.first = pid.map(|p| (p, elapsed_ms));
+                false
+            }
+        }
+    }
+}
+
+#[test]
+fn restart_needs_one_responsive_instance() {
+    let mut probe = StartupProbe::default();
+    assert!(!probe.observe(None, 0));
+    assert!(!probe.observe(Some(11), 100));
+    assert!(!probe.observe(None, 4900));
+    assert!(!probe.observe(Some(11), 5100));
+    assert!(!probe.observe(Some(12), 10100));
+    assert!(!probe.observe(Some(12), 15099));
+    assert!(probe.observe(Some(12), 15100));
+}
+
 fn wait_running(exe: &str, ms: u32) -> bool {
-    let mut waited = 0;
-    while waited < ms {
-        if running(exe) {
+    let start = std::time::Instant::now();
+    let mut probe = StartupProbe::default();
+    while start.elapsed() < std::time::Duration::from_millis(ms.into()) {
+        if probe.observe(responsive_pid(exe), start.elapsed().as_millis() as u64) {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
-        waited += 250;
     }
-    running(exe)
+    false
 }
 fn relaunch_checked(exe: &str) -> bool {
     if !exists(exe) {
@@ -1852,7 +2139,12 @@ fn apply_update(root: &str) -> bool {
         return false;
     }
     let dest = p().dest.clone();
-    let pairs = update_file_pairs(root, &dest);
+    if !comum::versao::newer(&version_of(root), &version_of(&dest)) {
+        fail(&t("O pacote não é mais novo que a instalação atual.", "The package is not newer than the installed build."));
+        return false;
+    }
+    let excluded = parse_modo_excluded_exes(&read_text(&format!("{dest}\\modo.txt")));
+    let pairs = update_file_pairs(root, &dest, &excluded);
     let mut targets: Vec<String> = pairs.iter().map(|(_, to)| to.clone()).collect();
     targets.push(format!("{dest}\\bin\\WacOSWindow32Host.exe"));
     let mut seen = Vec::new();
@@ -2175,33 +2467,21 @@ fn hit(r: RectF, id: i32) {
 }
 fn button(r: RectF, s: &str, id: i32, primary: bool, enabled: bool) {
     let (hov, pr) = (a().hover == id && enabled, a().press == id && enabled);
-    let dark = a().dark;
-    if primary {
-        let c = if !enabled {
-            hx(0x8E8E93, 0.5)
-        } else if pr {
-            c1(0x0060DF)
-        } else if hov {
-            c1(0x2B95FF)
-        } else {
-            accent()
-        };
-        fill(r, 6.0, c);
-        text(s, r, 13.0, c1(0xFFFFFF), DWRITE_FONT_WEIGHT_MEDIUM, false, CENTER, true);
-    } else {
-        fill(
-            r,
-            6.0,
-            if dark {
-                hx(0xFFFFFF, if pr { 0.22 } else if hov { 0.17 } else { 0.12 })
-            } else {
-                c1(if pr { 0xD4D4D8 } else if hov { 0xE6E6EA } else { 0xFFFFFF })
-            },
-        );
-        if !dark {
-            stroke(r, 6.0, hx(0, 0.12), 0.8);
+    // o Setup tem o seu próprio alvo de desenho e fonte (CJK); o kit desenha neles
+    let rt_ = rt();
+    if let (Some(b), Some(f)) = (unsafe { brush(&rt_, c1(0x000000)) }, fmt(13.0, DWRITE_FONT_WEIGHT_MEDIUM, false, CENTER)) {
+        unsafe {
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
-        text(s, r, 13.0, if enabled { fg() } else { fg2() }, REG, false, CENTER, true);
+        comum::kit::Botao::novo(r, s, if primary { comum::kit::Papel::Principal } else { comum::kit::Papel::Normal })
+            .ativo(enabled)
+            .hover(hov || pr)
+            .destaque(accent())
+            .tema(a().dark, false)
+            .raio(6.0)
+            .em(&rt_, &b)
+            .formato(&f)
+            .desenhar();
     }
     if enabled {
         hit(r, id);
@@ -2260,7 +2540,7 @@ fn steps() -> (Vec<String>, usize) {
             }
             s.push(t("Introdução", "Introduction"));
             s.push(t("Tipo de Instalação", "Installation Type"));
-            let apps = matches!(a().ch.mode, Mode::Apps | Mode::AppsBars);
+            let apps = matches!(a().ch.mode, Mode::Apps | Mode::AppsBars) || (a().ch.mode == Mode::Full && a().ch.choose_apps);
             if apps {
                 s.push("Apps".into());
             }
@@ -2417,7 +2697,7 @@ fn paint() {
             heading(&format!("WacOS {}", a().inst_ver), &mut yy);
             para(&t("O WacOS já está instalado neste PC. O que você quer fazer?", "WacOS is already installed on this PC. What would you like to do?"), 13.5, fg(), &mut yy);
             yy += 4.0;
-            let novo = a().from_pkg && a().pkg_ver != a().inst_ver && !a().pkg_ver.is_empty();
+            let novo = a().from_pkg && comum::versao::newer(&a().pkg_ver, &a().inst_ver);
             let upd = if novo { format!("{}{}", t("Atualizar para ", "Update to "), a().pkg_ver) } else { t("Procurar atualizações", "Check for updates") };
             let upd_d = if novo { t("Troca os programas por estes, com os seus ajustes e escolhas mantidos.", "Replaces the programs with these ones; your settings and choices stay.") } else { t("Procura a versão mais nova e instala, com os seus ajustes mantidos.", "Looks for the latest version and installs it; your settings stay.") };
             let hs = a().home_sel;
@@ -2447,22 +2727,27 @@ fn paint() {
             let bars = matches!(mode, Mode::Bars | Mode::AppsBars);
             let src = p().src.clone();
             let ch = &a().ch;
-            let (au, cu, fo, as_) = (ch.autostart, ch.cursor, ch.fonts, ch.assoc);
+            let (au, cu, fo, as_, ca) = (ch.autostart, ch.cursor, ch.fonts, ch.assoc, ch.choose_apps);
+            let step = if full { 24.0 } else { 28.0 };
             if full || bars {
                 check_box(l, yy, &if full { t("Abrir o WacOS ao entrar no Windows", "Open WacOS when you sign in") } else { t("Ligar as barras de título ao entrar no Windows", "Turn on the title bars when you sign in") }, au, B_CHK0, 400.0);
-                yy += 28.0;
+                yy += step;
             }
             if full && is_dir(&format!("{src}\\cursor")) {
                 check_box(l, yy, &t("Usar o cursor do Mac", "Use the Mac cursor"), cu, B_CHK0 + 1, 400.0);
-                yy += 28.0;
+                yy += step;
             }
             if is_dir(&format!("{src}\\fontes")) {
                 check_box(l, yy, &t("Instalar as fontes SF Pro (o visual fica igual ao do Mac)", "Install the SF Pro fonts (for the exact Mac look)"), fo, B_CHK0 + 2, 400.0);
-                yy += 28.0;
+                yy += step;
             }
             if mode != Mode::Bars {
-                check_box(l, yy, &t("Pôr o Música e o QuickTime em \"Abrir com\"", "Add Music and QuickTime to \"Open with\""), as_, B_CHK0 + 3, 400.0);
-                yy += 28.0;
+                check_box(l, yy, &t("Pôr os apps do WacOS em \"Abrir com\"", "Add WacOS apps to \"Open with\""), as_, B_CHK0 + 3, 400.0);
+                yy += step;
+            }
+            if full {
+                check_box(l, yy, &t("Escolher quais apps instalar", "Choose which apps to install"), ca, B_CHK0 + 7, 420.0);
+                yy += step;
             }
             if any_running() {
                 para(&t("O WacOS e os apps dele que estiverem abertos vão ser fechados durante a instalação.", "WacOS and its apps will be closed during installation."), 11.5, fg2(), &mut yy);
@@ -2471,21 +2756,25 @@ fn paint() {
         Page::Apps => {
             heading(&t("Escolha os apps", "Choose the apps"), &mut yy);
             let cw = (r_ - l) / 2.0;
-            let mut n = 0;
+            let mode = a().ch.mode;
             let src = p().src.clone();
-            for i in 0..a().apps.len() {
-                if !exists(&format!("{src}\\bin\\{}.exe", a().apps[i].exe)) {
-                    continue;
-                }
-                let (x, y2) = (l + (n % 2) as f32 * cw, yy + (n / 2) as f32 * 27.0);
-                let (nm, on) = (a().apps[i].name, a().apps[i].on);
-                check_box(x, y2, nm, on, B_APP0 + i as i32, cw - 10.0);
-                n += 1;
+            let vis: Vec<usize> = (0..a().apps.len()).filter(|&i| exists(&format!("{src}\\bin\\{}.exe", a().apps[i].exe))).collect();
+            let row_h = if vis.len() > 20 { 24.0 } else { 27.0 };
+            for (n, &i) in vis.iter().enumerate() {
+                let (x, y2) = (l + (n % 2) as f32 * cw, yy + (n / 2) as f32 * row_h);
+                let req = app_required(mode, a().apps[i].exe);
+                let on = a().apps[i].on || req;
+                let nm = if req { format!("{} ({})", a().apps[i].name, t("obrigatório", "required")) } else { a().apps[i].name.to_string() };
+                check_box(x, y2, &nm, on, B_APP0 + i as i32, cw - 10.0);
             }
-            yy += ((n + 1) / 2) as f32 * 27.0 + 8.0;
+            yy += ((vis.len() + 1) / 2) as f32 * row_h + 6.0;
             button(rf(l, yy, l + 140.0, yy + 26.0), &t("Marcar todos", "Select All"), B_ALL, false, true);
             button(rf(l + 150.0, yy, l + 290.0, yy + 26.0), &t("Desmarcar todos", "Select None"), B_NONE, false, true);
-            next_on = a().apps.iter().any(|x| x.on);
+            if mode == Mode::Full && src.eq_ignore_ascii_case(&p().dest) && a().apps.iter().any(|ap| !exists(&format!("{src}\\bin\\{}.exe", ap.exe))) {
+                yy += 34.0;
+                para(&t("Apps removidos antes podem ser reinstalados rodando o WacOSSetup de um pacote.", "Previously removed apps can be reinstalled by running WacOSSetup from a release package."), 11.5, fg2(), &mut yy);
+            }
+            next_on = mode == Mode::Full || a().apps.iter().any(|x| x.on);
             next = t("Instalar", "Install");
         }
         Page::UpdCheck => {
@@ -2503,7 +2792,10 @@ fn paint() {
             } else if !relerr.is_empty() {
                 para(&relerr, 13.5, fg(), &mut yy);
                 next = t("Tentar de novo", "Try Again");
-            } else if relr.tag == a().inst_ver {
+            } else if comum::versao::build(&relr.tag).is_none() || comum::versao::build(&a().inst_ver).is_none() {
+                para(&t("Não foi possível comparar as versões.", "Could not compare the build numbers."), 13.5, fg(), &mut yy);
+                next = t("Tentar de novo", "Try Again");
+            } else if !comum::versao::newer(&relr.tag, &a().inst_ver) {
                 para(&format!("{}{}).", t("O WacOS está atualizado (", "WacOS is up to date ("), a().inst_ver), 13.5, fg(), &mut yy);
                 next = t("Fechar", "Close");
             } else {
@@ -2678,7 +2970,7 @@ fn next() {
         }
         Page::Home => match a().home_sel {
             0 => {
-                if a().from_pkg && a().pkg_ver != a().inst_ver && !a().pkg_ver.is_empty() {
+                if a().from_pkg && comum::versao::newer(&a().pkg_ver, &a().inst_ver) {
                     a().flow = Flow::Update;
                     start_work(|| do_install(true));
                 } else {
@@ -2692,9 +2984,18 @@ fn next() {
                 if let Some(m) = l.first().and_then(|m| MODE_ID.iter().position(|x| *x == m.trim())) {
                     a().ch.mode = MODES[m];
                 }
-                if l.len() > 1 {
+                if a().ch.mode == Mode::Full {
+                    a().ch.choose_apps = l.len() > 1;
                     for ap in a().apps.iter_mut() {
-                        ap.on = l[1..].iter().any(|x| x.trim() == ap.exe);
+                        ap.on = if l.len() > 1 {
+                            app_required(Mode::Full, ap.exe) || l[1..].iter().any(|x| x.trim().eq_ignore_ascii_case(ap.exe))
+                        } else {
+                            true
+                        };
+                    }
+                } else if l.len() > 1 {
+                    for ap in a().apps.iter_mut() {
+                        ap.on = l[1..].iter().any(|x| x.trim().eq_ignore_ascii_case(ap.exe));
                     }
                 }
                 a().ch.autostart = task_exists(if a().ch.mode == Mode::Full { comum::edicao::TAREFA } else { comum::edicao::TAREFA_BARRAS });
@@ -2705,7 +3006,14 @@ fn next() {
             }
         },
         Page::Type => {
-            if matches!(a().ch.mode, Mode::Apps | Mode::AppsBars) {
+            if matches!(a().ch.mode, Mode::Apps | Mode::AppsBars) || (a().ch.mode == Mode::Full && a().ch.choose_apps) {
+                if a().ch.mode == Mode::Full {
+                    for ap in a().apps.iter_mut() {
+                        if app_required(Mode::Full, ap.exe) {
+                            ap.on = true;
+                        }
+                    }
+                }
                 a().page = Page::Apps;
             } else {
                 start_work(|| do_install(false));
@@ -2714,9 +3022,9 @@ fn next() {
         Page::Apps => start_work(|| do_install(false)),
         Page::UpdCheck => {
             let (r, e) = rel();
-            if !e.is_empty() {
+            if !e.is_empty() || comum::versao::build(&r.tag).is_none() || comum::versao::build(&a().inst_ver).is_none() {
                 start_check();
-            } else if r.tag == a().inst_ver {
+            } else if !comum::versao::newer(&r.tag, &a().inst_ver) {
                 unsafe {
                     let _ = PostMessageW(a().hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
@@ -2791,8 +3099,9 @@ fn click(id: i32) {
         B_NEXT => return next(),
         B_BACK => return back(),
         B_ALL | B_NONE => {
+            let mode = a().ch.mode;
             for ap in a().apps.iter_mut() {
-                ap.on = id == B_ALL;
+                ap.on = id == B_ALL || app_required(mode, ap.exe);
             }
         }
         _ if (B_MODE0..B_MODE0 + 4).contains(&id) => {
@@ -2805,8 +3114,11 @@ fn click(id: i32) {
         _ if (B_HOME0..B_HOME0 + 3).contains(&id) => a().home_sel = id - B_HOME0,
         _ if (B_LANG0..B_LANG0 + comum::idioma::COUNT as i32).contains(&id) => set_lang((id - B_LANG0) as usize),
         _ if (B_APP0..B_APP0 + 100).contains(&id) => {
+            let mode = a().ch.mode;
             let ap = &mut a().apps[(id - B_APP0) as usize];
-            ap.on = !ap.on;
+            if !app_required(mode, ap.exe) {
+                ap.on = !ap.on;
+            }
         }
         B_CHK0 => ch.autostart = !ch.autostart,
         _ if id == B_CHK0 + 1 => ch.cursor = !ch.cursor,
@@ -2815,6 +3127,7 @@ fn click(id: i32) {
         _ if id == B_CHK0 + 4 => ch.del_settings = !ch.del_settings,
         _ if id == B_CHK0 + 5 => ch.clean_cache = !ch.clean_cache,
         _ if id == B_CHK0 + 6 => ch.launch = !ch.launch,
+        _ if id == B_CHK0 + 7 => ch.choose_apps = !ch.choose_apps,
         _ => {}
     }
     invalidate();
@@ -3077,35 +3390,8 @@ fn main() {
         hits: Vec::new(),
         hover: -1,
         press: -1,
-        ch: Choices { mode: Mode::Full, autostart: true, cursor: true, fonts: true, assoc: false, launch: true, del_settings: false, clean_cache: false },
-        apps: [
-            ("WacOSFinder", "Finder"),
-            ("WacOSSettings", "System Settings"),
-            ("WacOSActivityMonitor", "Activity Monitor"),
-            ("WacOSTerminal", "Terminal"),
-            ("WacOSCalculator", "Calculator"),
-            ("WacOSNotes", "Notes"),
-            ("WacOSScreenshot", "Screenshot"),
-            ("WacOSPreview", "Preview"),
-            ("WacOSArchiveUtility", "Archive Utility"),
-            ("WacOSReminders", "Reminders"),
-            ("WacOSCalendar", "Calendar"),
-            ("WacOSTextEdit", "TextEdit"),
-            ("WacOSClock", "Clock"),
-            ("WacOSWeather", "Weather"),
-            ("WacOSMaps", "Maps"),
-            ("WacOSAppStore", "App Store"),
-            ("WacOSSafari", "Safari"),
-            ("WacOSContacts", "Contacts"),
-            ("WacOSPhotos", "Photos"),
-            ("WacOSTimeMachine", "Time Machine"),
-            ("WacOSMusic", "Music"),
-            ("WacOSQuickTime", "QuickTime Player"),
-            ("WacOSForceQuit", "Force Quit Applications"),
-        ]
-        .into_iter()
-        .map(|(exe, name)| AppInfo { exe, name, on: true })
-        .collect(),
+        ch: Choices { mode: Mode::Full, choose_apps: false, autostart: true, cursor: true, fonts: true, assoc: false, launch: true, del_settings: false, clean_cache: false },
+        apps: APP_LIST.into_iter().map(|(exe, name)| AppInfo { exe, name, on: true }).collect(),
     });
     if want_uninst {
         a().flow = Flow::Uninstall;

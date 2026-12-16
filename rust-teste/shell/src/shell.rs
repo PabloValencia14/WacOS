@@ -152,7 +152,26 @@ pub fn geracao() -> u64 {
 pub fn setting(key: &str, def: &str) -> String {
     SETTINGS.read().unwrap().get(key).cloned().unwrap_or_else(|| def.to_string())
 }
-fn settings_path() -> std::path::PathBuf {
+fn display_allowed(omit: &str, name: &str) -> bool {
+    name.is_empty() || !omit.split('|').any(|d| d.eq_ignore_ascii_case(name))
+}
+pub fn mirror_on(mon: HMONITOR, key: &str) -> bool {
+    use comum::windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW};
+    let omit = setting(key, "");
+    if omit.is_empty() { return true; }
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(mon, &mut mi.monitorInfo) }.as_bool() { return true; }
+    display_allowed(&omit, String::from_utf16_lossy(&mi.szDevice).trim_end_matches('\0'))
+}
+fn app_matches(list: &str, path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+    !name.is_empty() && list.split('|').any(|item| item == name)
+}
+pub fn native_for(h: HWND, key: &str) -> bool {
+    let list = setting(key, "");
+    !list.is_empty() && app_matches(&list, &crate::apps::exe_of_window(h))
+}fn settings_path() -> std::path::PathBuf {
     data_path("ajustes.txt")
 }
 /// espera a gravação na fila (até 3 s)

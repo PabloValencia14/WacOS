@@ -1338,8 +1338,31 @@ fn layout() {
     let h = win_h();
     let hide = (1.0 - anim::ease_in_out(st.reveal)) * (st.tile + pad_top() + pad_bottom() + margin() + 2.0);
     let bottom = h - margin() + hide;
-    let largura = if st.magnify && st.mouse_x >= 0.0 && st.mag_amt < 0.999 && !st.dragging { total.max(total_cheio) } else { total };
+    // entrando na ampliação: o fundo (outra janela, um quadro atrás) vai um quadro À FRENTE dos ícones, não direto ao
+    // tamanho final. Com o tamanho final as bordas corriam na frente e o Dock parecia fora de sincronia com os ícones
+    // (Discord, 15/12/2026). ~30% do que falta = um quadro de 60 Hz da curva de 50 ms da ampliação (issue #532 continua
+    // resolvida: nenhum ícone passa da borda)
+    let largura = if st.magnify && st.mouse_x >= 0.0 && st.mag_amt < 0.999 && !st.dragging && total_cheio > total {
+        total + (total_cheio - total) * 0.3
+    } else {
+        total
+    };
     st.bg = rf((w - largura) / 2.0, bottom - (st.tile + pad_top() + pad_bottom()), (w + largura) / 2.0, bottom);
+    // Dock na lateral (issue #567): ampliado, o Dock passava do topo da janela (logo abaixo da barra de menus) e os ícones
+    // de cima saíam cortados. Como no Mac, ícones e fundo deslizam para dentro (até onde cabem)
+    if vert() {
+        // o começo (x = 0) é o topo, colado na barra de menus: ele tem prioridade; o fim é o pé da tela
+        let desl = if st.bg.left < 0.0 { -st.bg.left } else if st.bg.right > w { (w - st.bg.right).max(-st.bg.left) } else { 0.0 };
+        if desl != 0.0 {
+            st.bg.left += desl;
+            st.bg.right += desl;
+            for it in st.items.iter_mut() {
+                if it.cx > -999.0 {
+                    it.cx += desl;
+                }
+            }
+        }
+    }
 }
 fn reset_bmps(rt: &ID2D1RenderTarget) {
     let k = ui::chave_alvo(rt);
@@ -1663,7 +1686,7 @@ fn menus_por_cima() {
             GetWindowThreadProcessId(w, Some(&mut pid));
             if pid == comum::windows::Win32::System::Threading::GetCurrentProcessId() && IsWindowVisible(w).as_bool() {
                 let c = shell::class_name(w);
-                if c == "MenuTahoePopup" || c == "MenuTestePopup" || c == "ShellMenuMac" {
+                if c == "MenuTahoePopup" || c == "MenuTestePopup" || c == "ShellMenuMac" || c == "WacOSDockPrevia" {
                     menus.push(w);
                 }
             }
@@ -3092,8 +3115,10 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         {
             let iw = up(ir);
             rt.SetTransform(&base);
+            let cal_vidro = com_lentes && b.is_some() && mac && it.kind == Kind::App && is_calendar_app(&l[it.app as usize]);
             draw_backdrop(iw, mac);
-            if let Some(bb) = &b {
+            if cal_vidro {
+            } else if let Some(bb) = &b {
                 draw_dock_pair(rt, Some(bb), tinted_b.as_ref(), iw, st.tint_amt);
             } else if it.kind == Kind::App {
                 if l[it.app as usize].finder {
@@ -3109,7 +3134,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                 ui::draw_trash(rt, iw, st.trash_full);
             }
             if b.is_some() && mac && !leo && it.kind == Kind::App && is_calendar_app(&l[it.app as usize]) {
-                draw_calendar_date(rt, &br, iw, false); // issue #357
+                draw_calendar_date(rt, &br, iw, cal_vidro); // issue #357
             }
             if it.kind == Kind::App {
                 let n = badge_count(&l[it.app as usize]);
@@ -3118,9 +3143,18 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                     draw_badge(rt, &br, rf(iw.left + m, iw.top + m, iw.right - m, iw.bottom - m), n);
                 }
             }
-            if leo && (pressed || drop_hl) {
-                br.SetColor(&col(0.0, 0.0, 0.0, if drop_hl { 0.25 } else { 0.35 }));
-                rt.FillRoundedRectangle(&comum::rr(iw, art * 0.22, art * 0.22), &br);
+            if (i as i32 == st.press && !st.dragging && GetKeyState(VK_LBUTTON.0 as i32) < 0) || i as i32 == st.drop_hit {
+                br.SetColor(&col(0.0, 0.0, 0.0, if i as i32 == st.drop_hit { 0.25 } else { 0.35 }));
+                if let Some(bb) = &b {
+                    // como no Mac, só o desenho do ícone escurece: o quadrado arredondado por cima aparecia como uma sombra
+                    // em volta dos ícones que não enchem a caixa (redondos, recortados)
+                    let modo = rt.GetAntialiasMode();
+                    rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    rt.FillOpacityMask(bb, &br, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&iw), None);
+                    rt.SetAntialiasMode(modo);
+                } else {
+                    rt.FillRoundedRectangle(&comum::rr(iw, art * 0.22, art * 0.22), &br);
+                }
             }
             rt.SetTransform(&dock_t);
         }
@@ -4168,6 +4202,8 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             if hv != st.hover {
                 atualiza_previa(hv);
                 prepara_menus(hv);
+            } else if hv >= 0 && st.items.get(hv as usize).is_some_and(|it| it.kind == Kind::App) && crate::previa::fechando() {
+                atualiza_previa(hv);
             }
             if hv != st.hover || st.magnify {
                 // no próximo quadro da tela, não a cada movimento: um mouse de 1000 Hz pintava o Dock várias vezes por
@@ -4506,6 +4542,17 @@ unsafe extern "system" fn def_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
 pub fn hwnd() -> HWND {
     d().icons
 }
+/// a janela pertence a algum Dock (principal ou dos outros monitores)
+pub fn eh_dock(h: HWND) -> bool {
+    if h.0.is_null() {
+        return false;
+    }
+    let p = primary();
+    if p.icons == h || p.back == h || p.thumb_wnd == h {
+        return true;
+    }
+    EXTRA.get().iter().any(|b| b.icons == h || b.back == h || b.thumb_wnd == h)
+}
 pub fn fundo() -> HWND {
     d().back
 }
@@ -4779,7 +4826,7 @@ fn sync_displays() {
             let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut mons as *mut _ as isize));
         }
         let principal = { let _g = UseView::new(0); dock_mon().0 as isize };
-        mons.retain(|&m| m != principal);
+        mons.retain(|&m| m != principal && shell::mirror_on(HMONITOR(m as _), "dock_omit"));
     }
     let mut mudou = false;
     // os que saíram (monitor desligado ou a opção desligada)
@@ -5368,5 +5415,30 @@ mod dock_physics_tests {
         assert!(!st.bmps.contains_key("proprio:app:changed"));
         assert!(st.custom_icon.contains_key("app:keep"));
         assert!(!st.custom_icon.contains_key("app:changed"));
+    }
+
+    #[test]
+    fn eh_dock_recognizes_primary_and_secondary_dock_windows() {
+        let _trava = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_primary = primary().icons;
+        let prev_extra = EXTRA.get().len();
+        let h_prim = HWND(0x1111 as *mut c_void);
+        let h_sec = HWND(0x2222 as *mut c_void);
+        let h_sec_back = HWND(0x2223 as *mut c_void);
+        let h_other = HWND(0x3333 as *mut c_void);
+        primary().icons = h_prim;
+        let mut sec = new_d();
+        sec.icons = h_sec;
+        sec.back = h_sec_back;
+        EXTRA.get().push(Box::new(sec));
+
+        assert!(eh_dock(h_prim));
+        assert!(eh_dock(h_sec));
+        assert!(eh_dock(h_sec_back));
+        assert!(!eh_dock(h_other));
+        assert!(!eh_dock(HWND::default()));
+
+        EXTRA.get().truncate(prev_extra);
+        primary().icons = prev_primary;
     }
 }

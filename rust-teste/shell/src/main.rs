@@ -24,6 +24,7 @@ mod executar; // a Executar (Win+R) do Windows no visual do Mac (executar_mac=1)
 mod apps;
 mod atalhos;
 mod bloqueio;
+mod bloqueio_midia;
 mod atualizacao;
 mod configuracoes; // o nosso Ajustes no lugar das Configurações do Windows (ajustes_no_lugar_windows)
 mod copiados; // histórico da área de transferência no Win+V (pedido do Discord), historico_copiar
@@ -63,6 +64,7 @@ mod mesas;
 mod memoria;
 mod migrar;
 mod missioncontrol;
+mod mydockfinder;
 mod mouse_atalhos;
 mod notarapida;
 mod notificacoes;
@@ -101,11 +103,13 @@ mod shell;
 mod sobre;
 mod novidades; // "Novidades do WacOS" depois de atualizar
 mod siri;
+mod siri_ondas; // o efeito visual da Siri: as ondas do Siri do iOS 27 (siri_efeito=classico volta ao brilho da borda)
 mod som;
 mod sombras;
 mod spot_cursor;
 mod spotlight;
 mod tempo;
+mod tempo_tela; // Tempo de Tela: mede o uso dos apps em segundo plano
 mod ui;
 mod vidro;
 mod voz;
@@ -194,6 +198,7 @@ fn main() {
         }
     }
     // o Shell de verdade (barras, ganchos, janelas); os módulos que faltam portar estão em pendente.rs (sem efeito)
+    tempo_tela::iniciar();
     std::process::exit(principal::rodar(&args));
 }
 

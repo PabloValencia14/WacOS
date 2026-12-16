@@ -1789,7 +1789,7 @@ unsafe fn draw_reply(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal
     br.SetColor(&if on { azul } else { p.chip });
     dc.FillRoundedRectangle(&comum::rr(botao, REP_H / 2.0, REP_H / 2.0), br);
     let tp = tf(TF_PILL);
-    text(dc, br, &match comum::idioma::code() { "es" => "Copiar", "pt" => "Copiar", _ => "Copy" }.to_string(), &tp, botao, if on { col(1.0, 1.0, 1.0, 1.0) } else { p.text2 }, CENTER, false);
+    text(dc, br, &tr_pick("Responder", "Reply"), &tp, botao, if on { col(1.0, 1.0, 1.0, 1.0) } else { p.text2 }, CENTER, false);
 }
 unsafe fn draw_circle_button(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal, r: RectF, gear: bool, hover: bool) {
     let rad = (r.right - r.left) / 2.0;
@@ -2312,12 +2312,13 @@ fn active_monitor() -> HMONITOR {
 }
 fn place() {
     let st = n();
-    let k = sc();
     unsafe {
         let mon = active_monitor();
+        // a escala é a do monitor de destino: a da janela ainda é a do anterior (o 1º abrir saía cortado)
+        let k = if st.foto.is_some() { sc() } else { ui::scale_mon(mon) };
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(mon, &mut mi);
-        let tp = mi.rcMonitor.top + menubar::top_inset();
+        let tp = mi.rcMonitor.top + menubar::top_inset_on(mon);
         let (w_, h) = ((COL_W * k).round() as i32, 100.max(mi.rcWork.bottom - tp));
         let x = mi.rcMonitor.right - w_;
         let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, tp, w_, h, SWP_NOACTIVATE);
@@ -2998,11 +2999,12 @@ fn ban_any_in() -> bool {
 }
 fn banner_place() {
     let st = n();
-    let k = ui::scale(st.bwnd);
     unsafe {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(active_monitor(), &mut mi);
-        let tp = mi.rcMonitor.top + menubar::top_inset();
+        let mon = active_monitor();
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        let k = ui::scale_mon(mon);
+        let tp = mi.rcMonitor.top + menubar::top_inset_on(mon);
         let (w_, h) = ((COL_W * k).round() as i32, (banner_h() * k).round() as i32);
         let x = mi.rcMonitor.right - w_;
         st.bh_px = h;
@@ -3162,7 +3164,7 @@ fn checar_avisos() {
             return;
         }
         let id = AVISO_ID + (SEQ.fetch_add(1, Ordering::Relaxed) + 1 & 0xFF_FFFF);
-        due.push((key, Note { picture: None, reply: None, id, aumid: format!("{dir}\\{exe}"), app: tr(app), title, body, time: now_ft() }));
+        due.push((key, Note { id, aumid: format!("{dir}\\{exe}"), app: tr(app), title, body, time: now_ft(), ..Default::default() }));
     };
     for v in read_tsv(&shell_data("lembretes.txt")) {
         // R id lista feito data título notas sinal
@@ -3402,7 +3404,9 @@ fn rep_enviar(i: usize) {
     if !comum::util::clipboard_set_text(owner, &texto) { return; }
     rep_cancel();
     banner_out(i);
-    let _ = open_app(&nt);
+    if open_app(&nt) {
+        remove_ids(&[nt.id]);
+    }
 }
 
 unsafe extern "system" fn banner_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -3611,7 +3615,21 @@ fn is_toast(h: HWND) -> bool {
     if !matches!(exe.rsplit('\\').next(), Some("shellexperiencehost.exe" | "explorer.exe" | "shellhost.exe")) {
         return false;
     }
+    gancho_do_toast(pid);
     true
+}
+/// 10/12/2026 (WhatsApp por cima do Hogwarts Legacy): no modo jogo o gancho de posição geral fica desligado (jogo.rs), e a
+/// animação de entrada do Windows trazia o toast de volta para a tela depois de ele ser jogado para fora. Este gancho só
+/// escuta o processo que mostra o toast, então é barato e continua valendo no modo jogo.
+static TOAST_PID: AtomicU32 = AtomicU32::new(0);
+fn gancho_do_toast(pid: u32) {
+    if pid == 0 || TOAST_PID.swap(pid, Ordering::Relaxed) == pid {
+        return;
+    }
+    unsafe {
+        let _ = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_toast), pid, 0, WINEVENT_OUTOFCONTEXT);
+    }
+    log!("notificações: gancho de posição no processo do toast do Windows (pid {pid})");
 }
 unsafe extern "system" fn on_toast(_: HWINEVENTHOOK, event: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
     if obj != OBJID_WINDOW.0 || h.0.is_null() || !LISTENER_READY.load(Ordering::Acquire) { return; }
@@ -3845,7 +3863,7 @@ pub struct Brief {
 fn exemplos() -> Vec<Note> {
     let agora = now_ft();
     let min = 600_000_000i64;
-    let nota = |id: u32, aumid: &str, app: &str, title: &str, body: &str, mins: i64| Note { picture: None, reply: None, id, aumid: aumid.into(), app: app.into(), title: title.into(), body: body.into(), time: agora - mins * min };
+    let nota = |id: u32, aumid: &str, app: &str, title: &str, body: &str, mins: i64| Note { id, aumid: aumid.into(), app: app.into(), title: title.into(), body: body.into(), time: agora - mins * min, ..Default::default() };
     vec![
         nota(1, "exemplo.mensagens", &tr("Mensagens"), "Ana", &tr("Chego em 10 minutos, pode ir pedindo o café."), 2),
         nota(2, "exemplo.mensagens", &tr("Mensagens"), "Ana", &tr("Você viu o e-mail da reunião?"), 15),

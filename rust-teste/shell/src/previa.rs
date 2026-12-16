@@ -68,6 +68,7 @@ struct S {
     closing_at: u64,
     wheel: i32,
     aberto: bool,
+    fechando: bool,
     rastreando: bool,
     /// o ponteiro sobre o botão de fechar da miniatura em `hover`
     x_hover: bool,
@@ -93,6 +94,10 @@ fn tamanho_de(pref: &str) -> f32 {
 /// a prévia está na tela (o Dock a faz acompanhar o ícone)
 pub fn aberta() -> bool {
     s().aberto
+}
+/// o temporizador de fechar está contando (ponteiro saiu do painel ou do ícone)
+pub fn fechando() -> bool {
+    s().fechando
 }
 /// ligado nos Ajustes (Mesa e Dock > Prévia das janelas)
 pub fn ligado() -> bool {
@@ -264,6 +269,7 @@ pub fn esconde() {
     }
     st.quer.clear();
     st.aberto = false;
+    st.fechando = false;
     st.hover = -1;
     unsafe {
         let _ = KillTimer(st.wnd, T_ABRE);
@@ -356,6 +362,7 @@ fn esconde_ja() {
     st.por_pagina = 0;
     st.nav_hover = NAV_NONE;
     st.aberto = false;
+    st.fechando = false;
     st.hover = -1;
     st.rastreando = false;
     st.alfa = 0.0;
@@ -486,6 +493,8 @@ fn mostra() {
         st.nav_hover = NAV_NONE;
         st.x_hover = false;
         st.aberto = true;
+        st.fechando = false;
+        let _ = KillTimer(st.wnd, T_FECHA);
         SetTimer(st.wnd, T_VIGIA, 250, None);
         // já na tela (outro ícone, ou sumindo): só muda e volta a 1, sem piscar; nova: entra do 0
         let visivel = IsWindowVisible(st.wnd).as_bool() && st.alfa > 0.01;
@@ -766,8 +775,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 let _ = GetCursorPos(&mut c);
                 let sob = WindowFromPoint(c);
                 let raiz = GetAncestor(sob, GA_ROOT);
-                let dock = crate::dock::hwnd();
-                if !ponteiro_dentro() && sob != dock && raiz != dock {
+                let no_dock = crate::dock::eh_dock(sob) || crate::dock::eh_dock(raiz);
+                if !ponteiro_dentro() && !no_dock && !st.fechando {
                     log!("dock: prévia fechada (o ponteiro saiu sem aviso)");
                     esconde();
                 }

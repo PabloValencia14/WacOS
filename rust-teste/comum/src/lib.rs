@@ -8,8 +8,11 @@
 
 pub use windows;
 
+pub mod abrircom;
 pub mod ado;
 pub mod edicao;
+pub mod versao;
+pub mod associacoes; // os apps do WacOS em "Abrir com" e em Aplicativos padrão do Windows
 pub mod ajustes;
 pub mod ampliacao;
 pub mod barravideo;
@@ -27,6 +30,7 @@ pub mod modernos; // comandos do menu moderno do Windows 11 (issue #559)
 pub mod gpu;
 pub mod google_calendar;
 pub mod icones_online;
+pub mod kit; // botão, interruptor, caixa, progresso e segmentos que todos os apps usam
 pub mod idioma;
 pub mod leopard;
 pub mod nomes;
@@ -42,6 +46,7 @@ pub mod squircle;
 pub mod tahoe;
 pub mod tema;
 pub mod temperatura;
+pub mod tempodetela;
 pub mod touch_keyboard;
 pub mod url_busca; // URLs que o Shell aceita buscar (fontes da Ilha)
 pub mod util;

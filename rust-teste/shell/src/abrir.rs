@@ -47,7 +47,7 @@ static TAHOE: AtomicBool = AtomicBool::new(false);
 
 /// ms, vezes a velocidade das animações (Ajustes > Mesa e Dock)
 fn dur() -> f64 {
-    (if TAHOE.load(Ordering::Relaxed) { 195.0 } else { 180.0 }) * anim::velocidade() as f64
+    (if TAHOE.load(Ordering::Relaxed) { 220.0 } else { 200.0 }) * anim::velocidade() as f64
 }
 fn ov() -> HWND {
     HWND(OV.load(Ordering::Relaxed) as *mut _)

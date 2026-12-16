@@ -3131,3 +3131,45 @@ mod testes {
         }
     }
 }
+
+/// Animate desktop widgets into view after switching virtual desktops.
+pub fn workspace_enter() {
+    const SCALES: [f32; 21] = [
+        0.850, 0.870, 0.894, 0.919, 0.944,
+        0.967, 0.986, 1.001, 1.011, 1.017,
+        1.018, 1.017, 1.014, 1.010, 1.007,
+        1.004, 1.002, 1.001, 1.000, 1.000,
+        1.000,
+    ];
+    const ALPHAS: [f32; 21] = [
+        0.00, 0.05, 0.12, 0.21, 0.32,
+        0.44, 0.56, 0.67, 0.77, 0.85,
+        0.91, 0.96, 0.99, 1.00, 1.00,
+        1.00, 1.00, 1.00, 1.00, 1.00,
+        1.00,
+    ];
+    let st = s();
+    let reduce = !anim::workspace_anims() || st.windows_reduce_motion || weather_sky::windows_reduces_motion();
+    let step_ms = 16.0 * anim::velocidade().max(0.5);
+    for (i, widget) in st.w.iter().filter(|w| w.on && !w.wnd.0.is_null() && unsafe { IsWindowVisible(w.wnd).as_bool() }).enumerate() {
+        let scale = ui::scale(widget.wnd);
+        let (cx, cy) = (widget.w * scale * 0.5, widget.h * scale * 0.5);
+        if reduce {
+            ui::gpu_motion(&widget.s, 1.0, cx, cy, 1.0);
+            if widget.glass { backdrop::fade(widget.back, 1.0, 1.0, cx, cy); }
+            continue;
+        }
+        let delay = i.min(5) * 3;
+        let len = delay + SCALES.len();
+        let mut sizes = [0.85f32; 36];
+        let mut alpha = [0.0f32; 36];
+        sizes[delay..len].copy_from_slice(&SCALES);
+        alpha[delay..len].copy_from_slice(&ALPHAS);
+        ui::gpu_motion_anim(&widget.s, cx, cy, &sizes[..len], &alpha[..len], step_ms);
+        if widget.glass { backdrop::fade_anim(widget.back, cx, cy, &sizes[..len], &alpha[..len], step_ms); }
+    }
+}
+/// Whether a widget is currently being dragged or resized.
+pub fn movendo() -> bool {
+    s().dragging
+}

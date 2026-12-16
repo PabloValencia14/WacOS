@@ -4,7 +4,8 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-const LINGUAS: [&str; 15] = ["pt", "en", "es", "fr", "de", "it", "ja", "zh", "ko", "ru", "pl", "tr", "vi", "ar", "zh_tw"];
+// "zh_tw" (com _): o nome da constante gerada é T_ZH_TW; o código do idioma= é "zh-tw" (idioma.rs)
+const LINGUAS: [&str; 16] = ["pt", "en", "es", "fr", "de", "it", "ja", "zh", "ko", "ru", "pl", "tr", "vi", "ar", "zh_tw", "sk"];
 
 /// Lê um literal L"..." do C a partir de `i` (aponta para o L). Devolve (texto, posição depois das aspas).
 fn literal(b: &[char], mut i: usize) -> (String, usize) {
@@ -102,10 +103,10 @@ fn main() {
     for l in LINGUAS {
         let p = raiz.join(format!("idioma_{l}.inc"));
         println!("cargo:rerun-if-changed={}", p.display());
-        // Portuguese and Arabic can be supplied solely by the Rust catalog.
+        // Idiomas sem uma base C++ usam o dicionário Rust (ar, pt, sk, zh_tw): sem o dicionário do C++, vale só o complemento de rust-teste/comum/idioma
         let (mut v, missing_base) = match std::fs::read_to_string(&p) {
             Ok(t) => (pares(t.trim_start_matches('\u{feff}')), false),
-            Err(e) if matches!(l, "ar" | "pt" | "zh_tw") && e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
+            Err(e) if matches!(l, "ar" | "pt" | "zh_tw" | "sk") && e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
             Err(e) => panic!("{}: {e}", p.display()),
         };
         // complemento: traduções que entraram no main do C++ depois do ponto do porte (rust-teste/comum/idioma)

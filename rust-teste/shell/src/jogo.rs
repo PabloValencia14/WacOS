@@ -55,6 +55,8 @@ const NOT_GAMES: &[&str] = &[
     "epicgameslauncher.exe", "explorer.exe", "applicationframehost.exe", "riot client.exe", "riotclientux.exe", "riotclientuxrender.exe", "riotclientservices.exe", "eadesktop.exe", "ealauncher.exe", "upc.exe", "ubisoftconnect.exe",
     "leagueclient.exe", "leagueclientux.exe", "leagueclientuxrender.exe",
     "battle.net.exe", "galaxyclient.exe", "rockstarlauncher.exe", "epicwebhelper.exe", "hoyoplay.exe",
+    // MyDockFinder também é distribuído pelo Steam. Suas janelas e o Launchpad são parte da mesa.
+    "dock_64.exe", "mydock.exe", "dockmod.exe", "dockmod64.exe",
     // o Wallpaper Engine fica em steamapps\common, mas é app de papel de parede: com a janela dele na frente o modo jogo
     // ligava e o vidro real ficava fosco (PR #262)
     "wallpaperui.exe", "wallpaper32.exe", "wallpaper64.exe", "webwallpaper32.exe", "webwallpaper64.exe",
@@ -424,6 +426,13 @@ pub fn use_windows_switcher(prefer_mac_for_games: bool) -> bool {
 mod switching_tests {
     use super::*;
     use comum::windows::core::w;
+
+    #[test]
+    fn steam_desktop_dock_processes_are_excluded_from_game_detection() {
+        for exe in ["dock_64.exe", "mydock.exe", "dockmod.exe", "dockmod64.exe"] {
+            assert!(NOT_GAMES.contains(&exe));
+        }
+    }
 
     #[test]
     fn prefers_the_minimized_game_over_its_launcher() {
