@@ -96,11 +96,10 @@ pub fn current() -> Style {
 pub fn liquid() -> bool {
     STYLE.get().liquid && !STYLE.get().reduce
 }
-/// a peça única de um painel, com a tinta e o raio (px) prontos: vidro real com o fosco mínimo do material, ou o fosco
-/// do compositor sem ele
-pub fn painel(h: HWND, w: f32, hgt: f32, raio: f32, tinta: Cor, fosco: f32) {
-    if crate::liquid::on() && real() {
-        set_pieces(h, w, hgt, &[Piece { r: rf(0.0, 0.0, w, hgt), radius: raio, ..Default::default() }], tinta, fosco);
+/// a peça única de um painel da barra: o vidro real com a tinta comum, ou o fosco do compositor na `tinta` do tema
+pub fn painel(h: HWND, w: f32, hgt: f32, raio: f32, tinta: Cor) {
+    if liquid() && real() {
+        set_pieces(h, w, hgt, &[Piece { r: rf(0.0, 0.0, w, hgt), radius: raio, ..Default::default() }], surface_tint(true), PANEL_FROST);
     } else {
         set(h, w, hgt, raio, tinta);
     }
@@ -215,7 +214,7 @@ struct Entry {
     /// Capture failed during this visible interval; keep the frost until the next reveal.
     real_retry_blocked: bool,
     /// #420: sem um primeiro quadro completo, mantém o fosco até fechar este menu.
-    menu_frost: bool,
+    slide_y: i32,
     /// issue #538: queria o vidro real, mas está noutro monitor (a montagem é só do principal): fica o fosco até voltar
     real_fora: bool,
     surf: Option<CompositionDrawingSurface>,
@@ -381,7 +380,6 @@ fn build_liquid(e: &mut Entry) -> Result<()> {
     if e.liquid_built {
         return Ok(());
     }
-    e.liquid_built = true;
     let comp = st().comp.clone().ok_or(Error::from(E_FAIL))?;
     let kids = e.root.Children()?;
     e.base_brush = make_frost().ok(); // o vidro todo (o fundo não pode ser transformado: sem anéis de lente)
@@ -390,13 +388,17 @@ fn build_liquid(e: &mut Entry) -> Result<()> {
     sb.SetStartPoint(v2(0.0, 0.0))?;
     sb.SetEndPoint(v2(0.0, 1.0))?;
     sheen.SetBrush(&sb)?;
-    kids.InsertAbove(&sheen, &e.tint)?;
     let rim = comp.CreateShapeVisual()?;
     rim.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-    kids.InsertAtTop(&rim)?;
+    kids.InsertAbove(&sheen, &e.tint)?;
+    if let Err(error) = kids.InsertAtTop(&rim) {
+        let _ = kids.Remove(&sheen);
+        return Err(error);
+    }
     e.sheen = Some(sheen);
     e.sheen_brush = Some(sb);
     e.rim = Some(rim);
+    e.liquid_built = true;
     Ok(())
 }
 fn set_liquid_visible(e: &Entry, on: bool) -> Result<()> {
@@ -496,7 +498,7 @@ fn apply(e: &mut Entry) -> Result<()> {
     build_liquid(e)?;
     set_liquid_visible(e, true)?;
     // vidro real (captura + refração) quando ligado; senão fica o fosco do make_frost
-    rg::use_(e, s.real && !e.menu_frost);
+    rg::use_(e, s.real);
     if !e.pieces.is_empty() {
         // várias peças: a tinta e o contorno são de cada peça (desenhados por quem pediu)
         e.tint_brush.SetColor(ucol(0.0, 0.0, 0.0, 0.0))?;
@@ -733,6 +735,25 @@ pub fn adjust_alpha(mut a: f32) -> f32 {
     }
     a.clamp(0.0, 1.0)
 }
+fn glass_sigma(tint: f32, floor: f32, scale: f32) -> f32 {
+    // Keep a small readability floor on panels without letting legacy blur
+    // presets (up to 32 DIP) overpower the shared material.
+    (0.45 + 8.0 * tint.clamp(0.0, 1.0)).max(floor.clamp(0.0, 4.5)) * scale
+}
+
+pub const PANEL_FROST: f32 = 4.5;
+pub fn panel_dark() -> bool { liquid() || ui::dark() }
+
+fn neutral(tint: Cor) -> Cor {
+    if !liquid() || tint.a <= 0.001 { return tint; }
+    // Preserve foreground contrast for surfaces which use dark lettering.
+    surface_tint(tint.g < 0.5)
+}
+
+pub fn surface_tint(dark: bool) -> Cor {
+    if dark { col(0.18, 0.19, 0.21, 0.34) } else { col(0.87, 0.89, 0.93, 0.32) }
+}
+
 pub fn adjust_tint(mut c: Cor) -> Cor {
     c.a = adjust_alpha(c.a);
     c
@@ -772,7 +793,7 @@ pub fn attach(h: HWND) -> bool {
         let geo = comp.CreateRoundedRectangleGeometry()?;
         root.SetClip(&comp.CreateGeometricClipWithGeometry(&geo)?)?;
         target.SetRoot(&root)?;
-        let e = Entry {
+        let mut e = Entry {
             hwnd: h,
             target: Some(target),
             root,
@@ -807,7 +828,7 @@ pub fn attach(h: HWND) -> bool {
             dock_capture_gate: shell::class_name(h) == "ShellDockFundo",
             real_pending: false,
             real_retry_blocked: false,
-            menu_frost: false,
+            slide_y: 0,
             real_fora: false,
             surf: None,
             surf_brush: None,
@@ -817,7 +838,12 @@ pub fn attach(h: HWND) -> bool {
             rg_gen: 0,
             ws_glass_cache: Vec::new(),
         };
-        s.entries.insert(h.0 as isize, e);
+        // Create the lightweight material tree while the host is still hidden.
+        // Capture sessions and pixel surfaces are only allocated on demand.
+        if liquid() {
+            let _ = build_liquid(&mut e);
+        }
+        st().entries.insert(h.0 as isize, e);
         if STYLE.get().real && !rg::active() {
             rg::set_active(true); // o ajuste foi lido antes do primeiro vidro existir
         }
@@ -933,6 +959,40 @@ pub fn content_end(h: HWND) {
     }
 }
 /// animação: opacidade e escala em volta de (cx, cy) px
+pub fn anticipate(area: RECT) {
+    if liquid() && real() && !crate::leve::economia() && !crate::leve::tela_apagada() {
+        rg::anticipate(area);
+    }
+}
+
+pub fn prepare_panel(h: HWND) -> bool {
+    !liquid() || !real() || rg::prepare_menu(h)
+}
+
+pub fn panel_ready(h: HWND) -> bool {
+    !real() || rg::panel_ready(h)
+}
+
+// Keep foreground and refraction on the same physical pixel throughout entry.
+pub fn panel_motion(h: HWND, surface: &ui::GpuSurface, scale: f32, cx: f32, dpi: f32, elapsed: f64) {
+    let y = if liquid() && !crate::anim::reduce_motion() {
+        -18.0 * dpi * (1.0 - (elapsed / 200.0).clamp(0.0, 1.0) as f32).powi(3)
+    } else { 0.0 };
+    ui::gpu_scale_offset(surface, scale, cx, 0.0, y);
+    offset_y(h, y);
+}
+
+pub fn offset_y(h: HWND, y: f32) {
+    if let Some(e) = entry(h) {
+        let _ = e.root.SetOffset(Vector3 { X: 0.0, Y: y, Z: 0.0 });
+        let pixel = y.round() as i32;
+        if pixel != e.slide_y {
+            e.slide_y = pixel;
+            if e.real { rg::redraw_se_mudou(e); }
+        }
+    }
+}
+
 pub fn fade(h: HWND, opacity: f32, scale: f32, cx: f32, cy: f32) {
     let Some(e) = entry(h) else { return };
     let _ = e.root.StopAnimation(&HSTRING::from("Opacity"));
@@ -989,6 +1049,7 @@ pub fn fade_out_anim(h: HWND, ms_: i32) {
 /// px
 pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
     let Some(e) = entry(h) else { return };
+    let tint = neutral(tint);
     let same_tint = e.tint_in.r == tint.r && e.tint_in.g == tint.g && e.tint_in.b == tint.b && e.tint_in.a == tint.a;
     if e.has_set && e.w == w && e.h == hgt && e.radius == radius && same_tint && e.pieces.is_empty() {
         // abriu noutro monitor: o material (vidro real / fosco) troca já neste quadro
@@ -1003,6 +1064,7 @@ pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
         return;
     }
     e.pieces.clear();
+    e.piece_frost = 0.0;
     let size_only = e.has_set && same_tint && e.radius == radius;
     e.w = w;
     e.h = hgt;
@@ -1017,21 +1079,23 @@ pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
 }
 /// Os dois tipos de menu recebem o fundo antes de aparecer. Não troca de material no meio da abertura.
 pub fn set_menu(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_frost: f32) {
-    if liquid() && real() && !rg::prepare_menu(h) {
-        if let Some(e) = entry(h) {
-            e.menu_frost = true;
-        }
-    }
+    // A cold capture must not pin the menu to the fallback for its lifetime.
+    prepare_panel(h);
     set_pieces(h, w, hgt, pieces, tint, min_frost);
 }
 /// várias peças de vidro soltas numa janela só (módulos da Central): cada uma com a tinta; o contorno é de quem desenha
 pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_frost: f32) {
     let Some(e) = entry(h) else { return };
+    let tint = neutral(tint);
+    let min_frost = if liquid() && min_frost > 0.0 { PANEL_FROST } else { min_frost };
     let same = e.has_set
         && e.w == w
         && e.h == hgt
         && e.pieces.len() == pieces.len()
         && e.piece_tint.r == tint.r
+        && e.piece_tint.g == tint.g
+        && e.piece_tint.b == tint.b
+        && e.piece_frost == min_frost
         && e.piece_tint.a == tint.a
         && e.pieces.iter().zip(pieces).all(|(a, b)| a.r.left == b.r.left && a.r.top == b.r.top && a.r.right == b.r.right && a.r.bottom == b.r.bottom && a.radius == b.radius && a.goo == b.goo && a.broken == b.broken && a.circ.len() == b.circ.len());
     if same {
@@ -1052,6 +1116,9 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
     e.tint_in = col(0.0, 0.0, 0.0, 0.0);
     e.has_set = true;
     e.pieces = pieces.to_vec();
+    if liquid() {
+        for piece in &mut e.pieces { piece.piso = piece.piso.min(tint.a); }
+    }
     e.piece_tint = tint;
     e.piece_frost = min_frost;
     let _ = apply(e);

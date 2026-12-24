@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 #![allow(dead_code)]
 
+mod native_video;
 mod sqlite_ro;
 mod abrir;
 mod appearance;

@@ -353,7 +353,7 @@ fn parse(n: &UserNotification) -> Note {
 }
 fn refresh_delay(visible: bool, subscribed: bool, retry: bool) -> Duration {
     match (visible, subscribed, retry) {
-        (_, false, true) => Duration::from_millis(850),
+        (_, _, true) => Duration::from_millis(850),
         (true, false, _) => Duration::from_secs(3),
         _ => Duration::from_secs(60),
     }
@@ -384,6 +384,36 @@ fn wait_for_refresh(delay: Duration) -> bool {
     let g = DADOS.lock().unwrap();
     let (g, _) = CV.wait_timeout_while(g, delay, |d| !d.wake).unwrap();
     !g.wake
+}
+
+// Missing WinRT events must not delay a banner until the full fallback.
+// Only query WinRT early when the read-only toast fingerprint changed.
+fn wait_for_toast(delay: Duration, previous: Option<&str>) -> bool {
+    let Some(previous) = previous else { return wait_for_refresh(delay) };
+    if delay <= Duration::from_secs(1) { return wait_for_refresh(delay); }
+    let db = std::env::var_os("LOCALAPPDATA").and_then(|root| {
+        crate::sqlite_ro::Db::open_ro(crate::sqlite_ro::sqlite_api()?, &std::path::PathBuf::from(root)
+            .join(r"Microsoft\Windows\Notifications\wpndatabase.db"))
+    });
+    let mut version = None;
+    let deadline = Instant::now() + delay;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left <= Duration::from_secs(1) { return wait_for_refresh(left); }
+        if !wait_for_refresh(Duration::from_secs(1)) { return false; }
+        // Compare data_version on the same connection without keeping a read transaction open.
+        let next = db.as_ref().and_then(|db| {
+            let stmt = db.prepare("PRAGMA data_version")?;
+            stmt.step_row().then(|| stmt.col_i64(0))
+        });
+        if next.is_some() && next == version { continue; }
+        version = next;
+        match toast_revision() {
+            Some(current) if current == previous => continue,
+            Some(_) => return true,
+            None => return wait_for_refresh(deadline.saturating_duration_since(Instant::now())),
+        }
+    }
 }
 
 fn worker() {
@@ -453,7 +483,7 @@ fn worker() {
                 if can_reuse_snapshot(timer, revision.as_deref(), current.as_deref(), last_read.elapsed()) {
                     let w = WND.load(Ordering::Relaxed);
                     let visible = w != 0 && unsafe { IsWindowVisible(HWND(w as *mut c_void)).as_bool() };
-                    timer = wait_for_refresh(refresh_delay(visible, subscription.is_some(), false));
+                    timer = wait_for_toast(refresh_delay(visible, subscription.is_some(), false), revision.as_deref());
                     continue;
                 }
                 let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.get()) else {
@@ -538,7 +568,7 @@ fn worker() {
         let w = WND.load(Ordering::Relaxed);
         let visible = w != 0 && unsafe { IsWindowVisible(HWND(w as *mut c_void)).as_bool() };
         let retry = TOAST_RECHECK.swap(false, Ordering::AcqRel);
-        timer = wait_for_refresh(refresh_delay(visible, subscription.is_some(), retry)) && !retry;
+        timer = wait_for_toast(refresh_delay(visible, subscription.is_some(), retry), revision.as_deref()) && !retry;
     }
 }
 fn wake() {
@@ -2531,6 +2561,10 @@ fn exe_do_item(parsing: &str) -> String {
     String::new()
 }
 fn open_app(nt: &Note) -> bool {
+    if nt.id >= AVISO_ID && nt.app == "Quick Share" {
+        shell::abrir(Some("open"), &nt.aumid, "", "", SW_SHOWNORMAL);
+        return true;
+    }
     if nt.aumid == "WacOS.Atualizacao" {
         shell::open_settings("atualizacao");
         return true;
@@ -3258,6 +3292,20 @@ fn checar_avisos() {
         }
     }
 }
+pub(crate) fn quick_share_received(folder: &std::path::Path, title: String, body: String) {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let id = AVISO_ID + 0x0100_0000 + (NEXT.fetch_add(1, Ordering::Relaxed) & 0x00ff_ffff);
+    let note = Note { id, app: "Quick Share".into(), aumid: folder.to_string_lossy().into_owned(),
+        title, body, time: now_ft(), ..Default::default() };
+    {
+        let mut data = DADOS.lock().unwrap();
+        data.avisos.push(note.clone());
+        data.data.push(note);
+        DATA_REV.fetch_add(1, Ordering::Relaxed);
+    }
+    wnd_post(WM_NC_DATA, 0);
+    wnd_post(WM_NC_NEW, id as isize);
+}
 fn local_tm(secs: i64) -> SYSTEMTIME {
     // segundos Unix → FILETIME (100 ns desde 1601) → hora local
     ft_to_st((secs + 11_644_473_600) * 10_000_000)
@@ -3958,9 +4006,9 @@ mod notification_refresh_tests {
     }
 
     #[test]
-    fn only_unsubscribed_listeners_need_a_toast_retry_or_panel_polling() {
+    fn toast_retry_also_covers_early_subscription_events() {
         assert_eq!(refresh_delay(true, false, false), Duration::from_secs(3));
         assert_eq!(refresh_delay(false, false, true), Duration::from_millis(850));
-        assert_eq!(refresh_delay(true, true, true), Duration::from_secs(60));
+        assert_eq!(refresh_delay(true, true, true), Duration::from_millis(850));
     }
 }

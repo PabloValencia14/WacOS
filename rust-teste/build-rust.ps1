@@ -38,7 +38,9 @@ if (-not $SemRecursos) {
     Push-Location $res
     try {
         foreach ($f in Get-ChildItem *.rc) {
-            $rcArgs = @('/nologo') + ($incs | ForEach-Object { "/i`"$_`"" }) + @("/fo$($f.BaseName).res", $f.Name)
+            $rcArgs = @('/nologo')
+            foreach ($include in $incs) { $rcArgs += @('/I', $include) }
+            $rcArgs += @('/fo', "$($f.BaseName).res", $f.Name)
             & $rc.FullName @rcArgs | Out-Null
             if ($LASTEXITCODE) { throw "rc falhou em $($f.Name)" }
         }

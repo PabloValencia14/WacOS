@@ -17,7 +17,6 @@ use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW
 use comum::windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
-use comum::windows::Win32::UI::Shell::ShellExecuteW;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
@@ -986,9 +985,7 @@ fn on_click(what: Hit, pos: Ponto, shift: bool) {
             let q = if q.trim().is_empty() { p.mi_query.as_str() } else { q.as_str() };
             let url = icones_online::macosicons_web_url(q);
             if url.starts_with("https://macosicons.com/") {
-                unsafe {
-                    ShellExecuteW(None, w!("open"), &HSTRING::from(url.as_str()), None, None, SW_SHOWNORMAL);
-                }
+                shell_open(&url, None);
             }
         }
         Hit::Tile(idx) => {

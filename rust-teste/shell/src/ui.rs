@@ -892,9 +892,14 @@ pub fn comp_curve(v: &[f32], dur: f32) -> Option<IDCompositionAnimation> {
     }
 }
 pub fn gpu_scale(s: &GpuSurface, scale: f32, cx: f32, cy: f32) {
+    gpu_scale_offset(s, scale, cx, cy, 0.0);
+}
+pub fn gpu_scale_offset(s: &GpuSurface, scale: f32, cx: f32, cy: f32, dy: f32) {
     let (Some(v), Some(g)) = (&s.visual, comp()) else { return };
     unsafe {
-        let _ = v.SetTransform2(&mat::scale(scale, scale, cx, cy));
+        let mut transform = mat::scale(scale, scale, cx, cy);
+        transform.M32 += dy;
+        let _ = v.SetTransform2(&transform);
         let _ = g.Commit();
     }
 }
@@ -1049,6 +1054,7 @@ struct Clock {
     pending: AtomicBool,
     acks: AtomicBool,
     posted_at: AtomicU32,
+    period_ms: std::sync::atomic::AtomicU64,
     // medições (desempenho.rs): classe da janela, pedido desta corrida, último quadro tratado e último aviso (ms, QPC)
     nome: String,
     pedido: std::sync::atomic::AtomicU64,
@@ -1061,21 +1067,29 @@ fn ms_set(a: &std::sync::atomic::AtomicU64, v: f64) {
 fn ms_get(a: &std::sync::atomic::AtomicU64) -> f64 {
     f64::from_bits(a.load(Ordering::Relaxed))
 }
-static CLOCKS: Global<Vec<&'static Clock>> = Global::new(Vec::new());
+impl Drop for Clock {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(HANDLE(self.wake as *mut c_void)); }
+    }
+}
+
+// Message hooks and window owners can run on different threads.
+static CLOCKS: Mutex<Vec<std::sync::Arc<Clock>>> = Mutex::new(Vec::new());
+fn clocks() -> std::sync::MutexGuard<'static, Vec<std::sync::Arc<Clock>>> {
+    CLOCKS.lock().unwrap_or_else(|e| e.into_inner())
+}
 /// no começo do tratamento do quadro: o próximo só vem depois deste (sem fila)
 pub fn frame_ack(hwnd: HWND, msg: u32) {
-    for c in CLOCKS.get().iter() {
-        if c.hwnd == hwnd.0 as isize && c.msg == msg {
-            c.acks.store(true, Ordering::Relaxed);
-            c.pending.store(false, Ordering::Relaxed);
-            if crate::desempenho::ligado() {
-                let agora = crate::anim::now();
-                let (ult, ped) = (ms_get(&c.ultimo), ms_get(&c.pedido));
-                ms_set(&c.ultimo, agora);
-                ms_set(&c.pedido, 0.0);
-                crate::desempenho::quadro(&c.nome, if ult > 0.0 { agora - ult } else { 0.0 }, (agora - ms_get(&c.aviso)).max(0.0), if ped > 0.0 { agora - ped } else { 0.0 });
-            }
-            return;
+    let clock = clocks().iter().find(|c| c.hwnd == hwnd.0 as isize && c.msg == msg).cloned();
+    if let Some(c) = clock {
+        c.acks.store(true, Ordering::Relaxed);
+        c.pending.store(false, Ordering::Relaxed);
+        if crate::desempenho::ligado() {
+            let agora = crate::anim::now();
+            let (ult, ped) = (ms_get(&c.ultimo), ms_get(&c.pedido));
+            ms_set(&c.ultimo, agora);
+            ms_set(&c.pedido, 0.0);
+            crate::desempenho::quadro(&c.nome, ms_get(&c.period_ms), if ult > 0.0 { agora - ult } else { 0.0 }, (agora - ms_get(&c.aviso)).max(0.0), if ped > 0.0 { agora - ped } else { 0.0 });
         }
     }
 }
@@ -1083,7 +1097,7 @@ unsafe extern "system" fn quadro_saiu(code: i32, w: WPARAM, l: LPARAM) -> LRESUL
     if code >= 0 && w.0 == PM_REMOVE.0 as usize && l.0 != 0 {
         let m = &*(l.0 as *const MSG);
         if m.message >= WM_USER {
-            for c in CLOCKS.get().iter() {
+            for c in clocks().iter() {
                 if c.hwnd == m.hwnd.0 as isize && c.msg == m.message {
                     c.pending.store(false, Ordering::Relaxed);
                     break;
@@ -1104,7 +1118,7 @@ pub fn frame_clock_for(hwnd: HWND, msg: u32, on: bool, target: HWND) {
         return;
     }
     let target = if target.0.is_null() { hwnd } else { target };
-    for c in CLOCKS.get().iter() {
+    for c in clocks().iter() {
         if c.hwnd == hwnd.0 as isize && c.msg == msg {
             if on {
                 c.target.store(target.0 as isize, Ordering::Relaxed);
@@ -1126,8 +1140,8 @@ pub fn frame_clock_for(hwnd: HWND, msg: u32, on: bool, target: HWND) {
         return;
     }
     unsafe {
-        let wake = CreateEventW(None, false, false, PCWSTR::null()).unwrap_or_default();
-        let c: &'static Clock = Box::leak(Box::new(Clock {
+        let Ok(wake) = CreateEventW(None, false, false, PCWSTR::null()) else { return };
+        let c = std::sync::Arc::new(Clock {
             hwnd: hwnd.0 as isize,
             target: AtomicIsize::new(target.0 as isize),
             msg,
@@ -1136,11 +1150,12 @@ pub fn frame_clock_for(hwnd: HWND, msg: u32, on: bool, target: HWND) {
             pending: AtomicBool::new(false),
             acks: AtomicBool::new(false),
             posted_at: AtomicU32::new(0),
+            period_ms: std::sync::atomic::AtomicU64::new(0),
             nome: crate::desempenho::nome_janela(hwnd),
             pedido: std::sync::atomic::AtomicU64::new(crate::anim::now().to_bits()),
             ultimo: std::sync::atomic::AtomicU64::new(0),
             aviso: std::sync::atomic::AtomicU64::new(0),
-        }));
+        });
         thread_local!(static GANCHO: std::cell::Cell<isize> = const { std::cell::Cell::new(0) });
         let me = GetCurrentThreadId();
         if GetWindowThreadProcessId(hwnd, None) == me {
@@ -1151,7 +1166,16 @@ pub fn frame_clock_for(hwnd: HWND, msg: u32, on: bool, target: HWND) {
             }
             c.acks.store(GANCHO.with(|g| g.get()) != 0, Ordering::Relaxed);
         }
-        CLOCKS.get().push(c);
+        {
+            let mut registry = clocks();
+            if let Some(existing) = registry.iter().find(|x| x.hwnd == c.hwnd && x.msg == msg) {
+                existing.target.store(target.0 as isize, Ordering::Relaxed);
+                existing.on.store(true, Ordering::Relaxed);
+                let _ = SetEvent(HANDLE(existing.wake as *mut c_void));
+                return;
+            }
+            registry.push(c.clone());
+        }
         std::thread::spawn(move || {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             let (mut since, mut frames, mut skip) = (GetTickCount(), 0u32, 0u32);
@@ -1161,7 +1185,14 @@ pub fn frame_clock_for(hwnd: HWND, msg: u32, on: bool, target: HWND) {
             let h = HWND(c.hwnd as *mut c_void);
             loop {
                 if !c.on.load(Ordering::Relaxed) {
-                    WaitForSingleObject(HANDLE(c.wake as *mut c_void), INFINITE);
+                    if WaitForSingleObject(HANDLE(c.wake as *mut c_void), 30_000) != WAIT_OBJECT_0 {
+                        // Serialize retirement with reactivation so no wake-up is lost.
+                        let mut registry = clocks();
+                        if !c.on.load(Ordering::Relaxed) {
+                            registry.retain(|x| !std::sync::Arc::ptr_eq(x, &c));
+                            return;
+                        }
+                    }
                     since = GetTickCount();
                     frames = 0;
                     skip = 0;
@@ -1178,7 +1209,8 @@ pub fn frame_clock_for(hwnd: HWND, msg: u32, on: bool, target: HWND) {
                 if !c.on.load(Ordering::Relaxed) {
                     continue;
                 }
-                let next_stride = if crate::leve::ativo() { frame_timing::light_mode_stride(hz) } else { 1 };
+                let battery_limit = crate::leve::economia() && GetTickCount().wrapping_sub(since) > 2000;
+                let next_stride = frame_timing::frame_stride(hz, crate::leve::ativo(), battery_limit);
                 if monitor != target || stride != next_stride {
                     monitor = target;
                     stride = next_stride;
@@ -1189,10 +1221,8 @@ pub fn frame_clock_for(hwnd: HWND, msg: u32, on: bool, target: HWND) {
                     continue;
                 }
                 skip = stride - 1;
-                // issue #490: na bateria, um relógio ligado há mais de 2 s (visualizador, mola que não assenta, painel
-                // animado) vai a ~30 quadros por segundo; as animações curtas (abrir, Dock) continuam inteiras
-                if crate::leve::economia() && GetTickCount().wrapping_sub(since) > 2000 && GetTickCount().wrapping_sub(c.posted_at.load(Ordering::Relaxed)) < 30 {
-                    continue;
+                if crate::desempenho::ligado() {
+                    ms_set(&c.period_ms, 1000.0 * f64::from(stride) / hz.max(1.0));
                 }
                 if c.acks.load(Ordering::Relaxed) && c.pending.load(Ordering::Relaxed) && GetTickCount().wrapping_sub(c.posted_at.load(Ordering::Relaxed)) < 250 {
                     crate::desempenho::perdido(&c.nome);
@@ -1201,7 +1231,10 @@ pub fn frame_clock_for(hwnd: HWND, msg: u32, on: bool, target: HWND) {
                 ms_set(&c.aviso, crate::anim::now());
                 c.pending.store(true, Ordering::Relaxed);
                 c.posted_at.store(GetTickCount(), Ordering::Relaxed);
-                let _ = PostMessageW(h, c.msg, WPARAM(0), LPARAM(0));
+                if PostMessageW(h, c.msg, WPARAM(0), LPARAM(0)).is_err() {
+                    c.pending.store(false, Ordering::Relaxed);
+                    continue;
+                }
                 frames += 1;
                 if frames == 60 * 20 {
                     log!("relógio de quadros: msg {} ligado há {} s", c.msg, GetTickCount().wrapping_sub(since) / 1000);
@@ -1579,14 +1612,16 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
             let (g_r, g_g, g_b) = if tinted {
                 let grad_fg = 1.05 - 0.16 * yy;
                 let hi = ((t - 0.72) / 0.28).clamp(0.0, 1.0) * 0.42 + edge * 0.14;
-                let base_s = (0.42 + 0.62 * t) * grad_fg;
+                // Lift the dark ramp so the selected accent stays legible on the graphite glass tile.
+                let base_s = (0.58 + 0.52 * t) * grad_fg;
+                let lift = 0.22 + 0.10 * (1.0 - t).clamp(0.0, 1.0);
                 let r0 = (tr * base_s).clamp(0.0, 1.0);
                 let g0 = (tg * base_s).clamp(0.0, 1.0);
                 let b0 = (tb * base_s).clamp(0.0, 1.0);
                 (
-                    r0 + (1.0 - r0) * hi,
-                    g0 + (1.0 - g0) * hi,
-                    b0 + (1.0 - b0) * hi,
+                    r0 + (1.0 - r0) * (lift + hi).min(1.0),
+                    g0 + (1.0 - g0) * (lift + hi).min(1.0),
+                    b0 + (1.0 - b0) * (lift + hi).min(1.0),
                 )
             } else {
                 let gv = ((0.94 - 0.26 * yy) * (0.55 + 0.48 * t) + edge * 0.08).clamp(0.32, 0.98);
@@ -1876,16 +1911,31 @@ pub fn format_face(face: &str, size: f32, wt: DWRITE_FONT_WEIGHT) -> IDWriteText
     }
 }
 pub fn text_width(tf: &IDWriteTextFormat, s: &str) -> f32 {
-    unsafe {
-        let ws = w(s);
-        match dw().CreateTextLayout(&ws, tf, 10000.0, 100.0) {
-            Ok(tl) => {
-                let mut m = DWRITE_TEXT_METRICS::default();
-                let _ = tl.GetMetrics(&mut m);
-                m.widthIncludingTrailingWhitespace
-            }
-            Err(_) => 0.0,
+    // Keep short, recurring UI measurements local to each drawing thread.
+    // Retaining the format prevents COM address reuse from matching a different font.
+    thread_local! {
+        static WIDTHS: std::cell::RefCell<std::collections::VecDeque<(IDWriteTextFormat, String, f32)>> = Default::default();
+    }
+    let short = s.len() <= 96;
+    if short {
+        if let Some(width) = WIDTHS.with(|cache| cache.borrow().iter().rev()
+            .find(|(format, label, _)| format == tf && label == s).map(|v| v.2)) {
+            return width;
         }
+    }
+    unsafe {
+        let Ok(tl) = dw().CreateTextLayout(&w(s), tf, 10000.0, 100.0) else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if tl.GetMetrics(&mut m).is_err() { return 0.0; }
+        let width = m.widthIncludingTrailingWhitespace;
+        if short {
+            WIDTHS.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.len() >= 96 { cache.pop_front(); }
+                cache.push_back((tf.clone(), s.to_owned(), width));
+            });
+        }
+        width
     }
 }
 /// texto num retângulo (com recorte)

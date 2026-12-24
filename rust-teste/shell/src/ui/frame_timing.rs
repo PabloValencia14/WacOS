@@ -99,6 +99,18 @@ pub(super) fn light_mode_stride(hz: f64) -> u32 {
     }
 }
 
+// Use an integral number of refreshes instead of a coarse millisecond gate.
+// In particular, never stack a battery cap on top of the light-mode divisor.
+pub(super) fn frame_stride(hz: f64, light: bool, battery_limit: bool) -> u32 {
+    if battery_limit {
+        (hz / 30.0).round().max(1.0) as u32
+    } else if light {
+        light_mode_stride(hz)
+    } else {
+        1
+    }
+}
+
 /// Owned by one frame-clock thread. Retains the selected output across frames
 /// and animation runs, with no display queries while parked.
 pub(crate) struct VBlankClock {
@@ -185,6 +197,16 @@ mod tests {
     fn light_mode_uses_the_refresh_rate_of_the_source() {
         for (hz, stride) in [(60.0, 1), (75.0, 1), (120.0, 2), (144.0, 2), (165.0, 3), (240.0, 4)] {
             assert_eq!(light_mode_stride(hz), stride);
+        }
+    }
+
+    #[test]
+    fn battery_cadence_uses_whole_refreshes() {
+        for (hz, stride) in [(60.0, 2), (77.0, 3), (84.0, 3), (120.0, 4), (165.0, 6)] {
+            assert_eq!(frame_stride(hz, false, false), 1);
+            assert_eq!(frame_stride(hz, true, false), light_mode_stride(hz));
+            assert_eq!(frame_stride(hz, false, true), stride);
+            assert_eq!(frame_stride(hz, true, true), stride);
         }
     }
 

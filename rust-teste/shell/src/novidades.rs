@@ -500,8 +500,10 @@ fn paint() {
         let dark = ui::dark() && !leo();
         let tint = if leo() {
             col(232.0 / 255.0, 232.0 / 255.0, 232.0 / 255.0, 1.0)
+        } else if dark {
+            col(0.12, 0.12, 0.13, 0.74)
         } else {
-            comum::material::receita(comum::material::Material::Painel, dark).tinta
+            col(0.96, 0.96, 0.97, 0.62)
         };
         backdrop::set_pieces(st.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: radius() * k, ..Default::default() }], tint, if leo() { 0.0 } else { 30.0 });
     }

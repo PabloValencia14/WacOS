@@ -613,6 +613,8 @@ struct S {
     mute: bool,
     caps: bool,
     bat_pct: i32,
+    charge_start: u64,
+    saver: bool,
     bat_ac: bool,
     priv_: i32,
     priv_reg: i32,
@@ -746,6 +748,8 @@ fn s() -> &'static mut S {
         mute: false,
         caps: false,
         bat_pct: 0,
+        charge_start: 0,
+        saver: false,
         bat_ac: false,
         priv_: 0,
         priv_reg: 0,
@@ -1791,6 +1795,9 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
             5 => ses.TryChangePlaybackPositionAsync(((v + start_now) * 1e7) as i64).and_then(|a| a.get()),
             _ => continue,
         };
+        if matches!(c, 2 | 3) && matches!(result, Ok(false)) {
+            crate::central::skip_fallback(c == 2);
+        }
         if c == 5 {
             if !matches!(result, Ok(true)) { log!("ilha: media session rejected seek"); }
             else { accepted_seek = Some(v); std::thread::sleep(std::time::Duration::from_millis(120)); }
@@ -2032,6 +2039,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
                                 m.md.art = hi.px;
                                 m.md.art_gen = m.md.art_gen.wrapping_add(1);
                                 m.art_hash = hi_hash;
+                                crate::central::media_changed();
                                 upgraded = true;
                             }
                         });
@@ -2092,7 +2100,7 @@ fn media_thread() {
             m.wake = false;
             let r = m.rebind;
             m.rebind = false;
-            if timeline_only {
+            if timeline_only && !r && m.cmds.is_empty() {
                 (false, Vec::new(), true)
             } else {
                 (r, std::mem::take(&mut m.cmds), false)
@@ -2111,7 +2119,7 @@ fn media_thread() {
         if rebind {
             let pick = pick_session(&mgr);
             let same = match (&pick, &ses) {
-                (Some(a), Some(b)) => a.SourceAppUserModelId().ok() == b.SourceAppUserModelId().ok(),
+                (Some(a), Some(b)) => a == b,
                 _ => false,
             };
             if !same {
@@ -2135,6 +2143,11 @@ fn media_thread() {
                 false
             }
         };
+        if !ok && ses.is_none() && !with_m(|m| m.md.has) {
+            // An unchanged empty session needs no widget or notch repaint.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        }
         if !ok {
             // sem sessão, ou ela fechando (o Windows devolve objetos nulos)
             with_m(|m| {
@@ -2149,6 +2162,7 @@ fn media_thread() {
             MEDIA_NA_FILA.store(false, Ordering::Release);
         }
         crate::widgets::musica_mudou();
+        crate::central::media_changed();
         // e no máximo ~20 leituras por segundo: os eventos que chegarem neste meio tempo viram uma leitura só
         let gasto = unsafe { GetTickCount64() } - lido_at;
         if gasto < 50 {
@@ -2982,7 +2996,7 @@ static CAPTURE_TOOLS_OPEN: AtomicBool = AtomicBool::new(false);
 static CAPTURE_PAUSE: Global<u64> = Global::new(0);
 
 pub(crate) fn capture_recording_changed(status: u8, elapsed_seconds: u32) {
-    if !(1..=5).contains(&status) {
+    if !(1..=6).contains(&status) {
         return;
     }
     let recording = CAPTURE_RECORDING.get();
@@ -10016,8 +10030,8 @@ unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let mut slot_box = b;
     slot_box.right -= if st.priv_ != 0 { 14.0 } else { 0.0 };
     if crate::cafeina::ligada() {
-        sym(dc, br, "cup.and.saucer.fill", around(slot_box.right - 13.0, cy, 13.0, 12.0), ORANGE);
-        slot_box.right -= 20.0;
+        // para dentro do espaço da direita, que fica no lugar (o clique do tempo mede a partir da borda)
+        sym(dc, br, "cup.and.saucer.fill", around(slot_box.right - idle_slot_width(false) - 12.0, cy, 13.0, 12.0), ORANGE);
     }
     if !t3_active() {
         let _ = draw_idle_slot(dc, br, slot_box, cy, true);
@@ -10637,6 +10651,47 @@ fn boring_media_length() -> (f64, bool) {
     let lyrics = crate::letra::duracao_faixa(&m.title, &m.artist);
     if lyrics > 1.0 { (lyrics, true) } else { (m.len.max(0.0), true) }
 }
+// Keep the companion's samples authoritative; extrapolate only between short polls.
+#[derive(Default)]
+struct PlaybackCursor {
+    raw: f64,
+    shown: f64,
+    changed: f64,
+    last: f64,
+}
+impl PlaybackCursor {
+    fn sample(&mut self, pos: f64, now: f64, playing: bool) -> f64 {
+        let dt = now - self.last;
+        let delta = pos - self.raw;
+        if !playing || !(0.0..=0.25).contains(&dt) || !(0.0..=0.25).contains(&delta) {
+            self.shown = pos;
+            self.changed = now;
+        } else {
+            if delta > 0.0 { self.changed = now; }
+            let projected = pos + (now - self.changed).clamp(0.0, 0.12);
+            let next = self.shown + dt;
+            self.shown = (next + (projected - next) * (1.0 - (-dt * 16.0).exp()))
+                .clamp(pos, pos + 0.12);
+        }
+        self.raw = pos;
+        self.last = now;
+        self.shown
+    }
+}
+#[test]
+fn playback_cursor_tracks_frames_and_seeks() {
+    let mut c = PlaybackCursor::default();
+    for frame in 0..165 {
+        let t = frame as f64 / 165.0;
+        let raw = 40.0 + (t / 0.06).floor() * 0.06;
+        let value = c.sample(raw, 10.0 + t, true);
+        assert!((value - 40.0 - t).abs() < 0.012);
+    }
+    assert_eq!(c.sample(5.0, 11.0, true), 5.0);
+    assert_eq!(c.sample(17.0, 11.01, true), 17.0);
+    assert_eq!(c.sample(17.0, 11.02, false), 17.0);
+    assert!(c.sample(17.0, 11.20, true) <= 17.12);
+}
 fn boring_media_pos() -> f64 {
     let st = s();
     let (len, _) = boring_media_length();
@@ -10645,7 +10700,12 @@ fn boring_media_pos() -> f64 {
         return len * preview as f64 / 10000.0;
     }
     if st.foto.is_none() {
-        if let Some((pos, _)) = simpmusic::clock(&st.m.aumid, None) { return pos; }
+        if let Some((pos, duration)) = simpmusic::clock(&st.m.aumid, None) {
+            static CURSOR: Global<PlaybackCursor> = Global::new(PlaybackCursor {
+                raw: 0.0, shown: 0.0, changed: 0.0, last: 0.0,
+            });
+            return CURSOR.get().sample(pos, anim::now() * 0.001, st.m.playing).min(duration);
+        }
     }
     let elapsed = if st.m.playing && st.foto.is_none() { ((anim::now() - st.m.at) / 1000.0).max(0.0) } else { 0.0 };
     let p = (st.m.pos + elapsed).max(0.0);
@@ -10828,6 +10888,7 @@ struct LyricInk {
     line: String,
     width: f32,
     blur: ID2D1Effect,
+    last: (f32, f32),
     opacity: ID2D1Effect,
 }
 unsafe fn draw_lyric_ink(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, line: &str, tf: &IDWriteTextFormat, r: RectF, alpha: f32, sigma: f32) {
@@ -10835,7 +10896,7 @@ unsafe fn draw_lyric_ink(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, lin
     let width = r.right - r.left;
     let context = dc.as_raw() as usize;
     let cache = CACHE.get();
-    let entry = cache.iter().find(|entry| entry.context == context && entry.line == line && entry.width == width).cloned();
+    let entry = cache.iter().position(|entry| entry.context == context && entry.line == line && entry.width == width);
     let entry = entry.or_else(|| {
         // A separate render target keeps the active panel's transforms and clip stack intact.
         let surface = dc.CreateCompatibleRenderTarget(Some(&D2D_SIZE_F { width, height: r.bottom - r.top }), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE).ok()?;
@@ -10850,19 +10911,77 @@ unsafe fn draw_lyric_ink(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, lin
         blur.SetInput(0, &bitmap, true);
         let opacity = dc.CreateEffect(&CLSID_D2D1Opacity).ok()?;
         opacity.SetInput(0, &blur.GetOutput().ok()?, true);
-        let entry = LyricInk { context, line: line.into(), width, blur, opacity };
-        if cache.len() >= 16 { cache.clear(); }
-        cache.push(entry.clone());
-        Some(entry)
+        // Retain the filtered texture across frames until its radius changes.
+        let _ = blur.SetValue(D2D1_PROPERTY_CACHED.0 as u32, D2D1_PROPERTY_TYPE_BOOL, &1u32.to_le_bytes());
+        let entry = LyricInk { context, line: line.into(), width, blur, opacity, last: (-1.0, -1.0) };
+        if cache.len() >= 16 { cache.remove(0); }
+        cache.push(entry);
+        Some(cache.len() - 1)
     });
-    if let Some(entry) = entry {
-        let _ = entry.blur.SetValue(0, D2D1_PROPERTY_TYPE_FLOAT, &sigma.to_le_bytes());
-        let _ = entry.opacity.SetValue(0, D2D1_PROPERTY_TYPE_FLOAT, &alpha.to_le_bytes());
+    if let Some(index) = entry {
+        let entry = &mut cache[index];
+        if entry.last.0 != sigma {
+            let _ = entry.blur.SetValue(0, D2D1_PROPERTY_TYPE_FLOAT, &sigma.to_le_bytes());
+        }
+        if entry.last.1 != alpha {
+            let _ = entry.opacity.SetValue(0, D2D1_PROPERTY_TYPE_FLOAT, &alpha.to_le_bytes());
+        }
+        entry.last = (sigma, alpha);
         if let Ok(image) = entry.opacity.GetOutput() {
             dc.DrawImage(&image, Some(&pt(r.left, r.top)), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
         }
     } else { text(dc, br, line, tf, r, col(1.0, 1.0, 1.0, alpha)); }
 }
+// Enhanced LRC uses absolute times. DirectWrite indexes UTF-16 code units.
+fn split_word_times(raw: String) -> (String, Vec<(f64, u32)>) {
+    if !raw.contains('<') { return (raw, Vec::new()); }
+    let mut text = String::with_capacity(raw.len());
+    let mut times = Vec::new();
+    let mut units = 0;
+    let mut rest = raw.as_str();
+    while let Some(i) = rest.find('<') {
+        text.push_str(&rest[..i]);
+        units += rest[..i].encode_utf16().count() as u32;
+        rest = &rest[i + 1..];
+        let stamp = rest.split_once('>').and_then(|(tag, tail)| {
+            let (m, s) = tag.split_once(':')?;
+            let minutes = m.parse::<u32>().ok()?;
+            let seconds = s.parse::<f64>().ok()?;
+            (s.len() >= 2 && (0.0..60.0).contains(&seconds)).then_some((minutes as f64 * 60.0 + seconds, tail))
+        });
+        if let Some((time, tail)) = stamp {
+            times.push((time, units));
+            rest = tail;
+        } else {
+            text.push('<');
+            units += 1;
+        }
+    }
+    text.push_str(rest);
+    if times.windows(2).any(|w| w[0].0 > w[1].0) { times.clear(); }
+    (text, times)
+}
+
+fn lyric_cursor(times: &[(f64, u32)], pos: f64, end: f64, units: u32, fallback: f32) -> f32 {
+    if times.is_empty() { return fallback * units as f32; }
+    let i = times.partition_point(|v| v.0 <= pos);
+    if i == 0 { return 0.0; }
+    let (start, from) = times[i - 1];
+    let (stop, to) = times.get(i).copied().unwrap_or((end.min(start + 1.15), units));
+    let fraction = ((pos - start) / (stop - start).max(0.01)).clamp(0.0, 1.0);
+    from as f32 + (to - from) as f32 * fraction as f32
+}
+
+#[test]
+fn enhanced_lyrics_keep_text_and_utf16_positions() {
+    let (line, times) = split_word_times("<00:06.84>Hi <00:07.08>you <3".into());
+    assert_eq!(line, "Hi you <3");
+    assert_eq!(times.len(), 2);
+    assert_eq!(times[1].1, 3);
+    assert_eq!(lyric_cursor(&times, 7.08, 8.0, 9, 0.0), 3.0);
+    assert_eq!(lyric_cursor(&[], 0.0, 1.0, 10, 0.5), 5.0);
+}
+
 unsafe fn boring_lyrics(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let st = s();
     let pos = boring_media_pos();
@@ -10877,41 +10996,124 @@ unsafe fn boring_lyrics(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: R
         return;
     }
     mark_menu_status(STATUS_LYRICS);
-    let current_at = lines.iter().find(|(_, _, offset)| *offset == 0).map(|(t, _, _)| *t).unwrap_or(pos);
-    let phase = if anim::reduce_motion() || !st.m.playing { 1.0 } else { ((pos - current_at) / 0.45).clamp(0.0, 1.0) as f32 };
-    let phase = anim::ease_out(phase);
-    // Three wrapped lyric rows fit inside each slot at this size. Keep the current line
-    // emphasized while giving longer phrases room to continue on a second or third line.
-    let row = 62.0;
-    let cy = b.top + (b.bottom - b.top) * 0.36;
-    static LYRIC_FORMAT: Global<Option<IDWriteTextFormat>> = Global::new(None);
-    let tf = LYRIC_FORMAT.get().get_or_insert_with(|| {
-        let tf = fmt(16.5, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false);
-        let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_WRAP);
-        unsafe {
-            let _ = tf.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_NONE, delimiter: 0, delimiterCount: 0 }, None);
-        }
-        tf
-    }).clone();
-    dc.PushAxisAlignedClip(&b, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    let can_jump = boring_seekable();
-    for (time, line, offset) in lines {
-        if line.is_empty() { continue; }
-        let y = cy + offset as f32 * row + (1.0 - phase) * row;
-        let rr = rf(b.left + 5.0, y - row / 2.0, b.right - 5.0, y + row / 2.0);
-        let alpha = match offset { 0 => 0.50 + 0.50 * phase, -1 => 0.94 - 0.70 * phase, 1 => 0.42, _ => 0.18 };
-        let sigma = match offset { 0 => 2.0 * (1.0 - phase), -1 => 2.0 * phase, 1 => 2.0, _ => 3.5 };
-        let stamp = (time * 1000.0).round() as i32;
-        let interactive = can_jump && time.is_finite() && time >= 0.0;
-        if interactive {
-            let visible = clip_hit_rect(rr, b);
-            if visible.bottom > visible.top && visible.right > visible.left {
-                add_hit(HitId::LyricJump, visible, stamp);
+    // Estimate a final word's duration only when the source has no closing cue.
+    // Keep an instrumental break separate from the last sung syllable.
+    type CueWindow = (Vec<(f64, String, i32)>, Vec<(f64, String, Vec<(f64, u32)>)>);
+    static CUES: Global<CueWindow> = Global::new((Vec::new(), Vec::new()));
+    let (source, expanded) = CUES.get();
+    if *source != lines {
+        expanded.clear();
+        for (i, (time, raw, _)) in lines.iter().enumerate() {
+            let (line, times) = split_word_times(raw.clone());
+            let next = lines.get(i + 1).map(|v| v.0);
+            let last = times.last().copied();
+            let gap = match (last, next) {
+                (Some((at, index)), Some(stop)) if times.len() > 1 => {
+                    let finish = if index == line.encode_utf16().count() as u32 { at } else { at + 1.15 };
+                    (stop - finish >= 2.5).then_some((finish, stop))
+                }
+                _ => None,
+            };
+            expanded.push((*time, line, times));
+            if let Some((finish, stop)) = gap {
+                let start = (stop - 2.4).max(finish);
+                expanded.push((start, "• • •".into(), Vec::new()));
             }
         }
-        let highlighted = interactive && hover(HitId::LyricJump, stamp);
-        let edge = ((y - b.top) / 30.0).clamp(0.0, 1.0).min(((b.bottom - y) / 30.0).clamp(0.0, 1.0));
-        draw_lyric_ink(dc, br, &line, &tf, rr, if highlighted { 1.0 } else { alpha * edge }, if highlighted || anim::reduce_motion() { 0.0 } else { sigma });
+        *source = lines;
+    }
+    let active = expanded.partition_point(|v| v.0 <= pos).saturating_sub(1);
+    let current_at = expanded[active].0;
+    let phase = if anim::reduce_motion() || !st.m.playing { 1.0 } else { ((pos - current_at) / 0.45).clamp(0.0, 1.0) as f32 };
+    let phase = anim::ease_out(phase);
+    static LYRIC_FORMAT: Global<Option<IDWriteTextFormat>> = Global::new(None);
+    let tf = LYRIC_FORMAT.get().get_or_insert_with(|| {
+        let tf = fmt(20.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+        let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_WRAP);
+        let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        let _ = tf.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_NONE, delimiter: 0, delimiterCount: 0 }, None);
+        tf
+    });
+    let width = (b.right - b.left - 12.0).max(1.0);
+    // Keep wrapping identical for the dim base, the moving highlight and the blur.
+    static SHAPES: Global<Vec<(String, f32, IDWriteTextLayout, f32)>> = Global::new(Vec::new());
+    let shapes = SHAPES.get();
+    let mut rows = Vec::new();
+    for (i, (time, line, times)) in expanded.iter().enumerate() {
+        let offset = i as i32 - active as i32;
+        if offset < -1 { continue; }
+        if line.is_empty() { continue; }
+        let cached = shapes.iter().find(|e| e.0 == *line && e.1 == width);
+        let (layout, height) = if let Some(e) = cached {
+            (e.2.clone(), e.3)
+        } else {
+            let Ok(layout) = ui::dw().CreateTextLayout(&w(&line), &*tf, width, 4096.0) else { continue };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_err() { continue; }
+            let height = metrics.height.ceil() + 3.0;
+            if shapes.len() >= 24 { shapes.clear(); }
+            shapes.push((line.clone(), width, layout.clone(), height));
+            (layout, height)
+        };
+        rows.push((*time, line, offset, layout, height, times));
+    }
+    let previous = rows.iter().find(|r| r.2 == -1).map_or(0.0, |r| r.4 + 34.0);
+    let end = rows.iter().find(|r| r.0 > current_at && r.2 > 0).map_or(current_at + 4.0, |r| r.0);
+    let progress = ((pos - current_at) / (end - current_at).max(0.01)).clamp(0.0, 1.0) as f32;
+    let mut top = b.top + 26.0 - phase * previous;
+    dc.PushAxisAlignedClip(&b, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let can_jump = boring_seekable();
+    for (time, line, offset, layout, height, times) in rows {
+        if top >= b.bottom { break; }
+        let rr = rf(b.left + 6.0, top, b.right - 6.0, top + height);
+        top += height + 34.0;
+        if rr.bottom <= b.top { continue; }
+        let stamp = (time * 1000.0).round() as i32;
+        let interactive = can_jump && time.is_finite() && time >= 0.0;
+        if interactive { add_hit(HitId::LyricJump, clip_hit_rect(rr, b), stamp); }
+        let hovered = interactive && hover(HitId::LyricJump, stamp);
+        if offset != 0 {
+            let distance = if offset < 0 { phase } else { offset as f32 + 1.0 - phase };
+            let alpha = if hovered { 1.0 } else { 0.95 * (-1.15 * distance).exp() };
+            let sigma = if hovered || anim::reduce_motion() { 0.0 } else { (1.35 * distance).min(5.0) };
+            draw_lyric_ink(dc, br, &line, tf, rr, alpha, sigma);
+            continue;
+        }
+        let origin = pt(rr.left, rr.top);
+        br.SetColor(&col(1.0, 1.0, 1.0, if hovered || anim::reduce_motion() { 1.0 } else { 0.37 }));
+        dc.DrawTextLayout(origin, &layout, br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        if anim::reduce_motion() || hovered {
+            draw_lyric_ink(dc, br, line, tf, rr, 0.68, 3.2);
+            continue;
+        }
+        // Fall back to line timing only for tracks without word cues.
+        let units = line.encode_utf16().count() as u32;
+        let at = lyric_cursor(&times, pos, end, units, progress);
+        let mut hit = DWRITE_HIT_TEST_METRICS::default();
+        let (mut x, mut y) = (0.0, 0.0);
+        if layout.HitTestTextPosition((at as u32).min(units.saturating_sub(1)), false, &mut x, &mut y, &mut hit).is_err() { continue; }
+        let fraction = ((at - hit.textPosition as f32) / hit.length.max(1) as f32).clamp(0.0, 1.0);
+        let edge = rr.left + hit.left + hit.width * fraction;
+        // A single cached white halo follows the sung prefix, including completed rows.
+        let pad = 7.0;
+        for glow in [
+            rf(rr.left - pad, rr.top - pad, rr.right + pad, rr.top + hit.top),
+            rf(rr.left - pad, if hit.top == 0.0 { rr.top - pad } else { rr.top + hit.top },
+                edge + 2.0, rr.top + hit.top + hit.height + pad),
+        ] {
+            if glow.bottom <= glow.top || (hit.top == 0.0 && glow.bottom == rr.top) { continue; }
+            dc.PushAxisAlignedClip(&glow, D2D1_ANTIALIAS_MODE_ALIASED);
+            draw_lyric_ink(dc, br, line, tf, rr, 0.68, 3.2);
+            dc.PopAxisAlignedClip();
+        }
+        br.SetColor(&WHITE);
+        for clip in [rf(rr.left, rr.top, rr.right, rr.top + hit.top),
+                     rf(rr.left, rr.top + hit.top, edge, rr.top + hit.top + hit.height)] {
+            if clip.right <= clip.left || clip.bottom <= clip.top { continue; }
+            dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            dc.DrawTextLayout(origin, &layout, br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            dc.PopAxisAlignedClip();
+        }
     }
     dc.PopAxisAlignedClip();
 }
@@ -11157,8 +11359,7 @@ unsafe fn hub_card(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF,
     let bg = if hot { col(1.0, 1.0, 1.0, 0.095) } else { col(1.0, 1.0, 1.0, 0.052) };
     let bd = if hot { col(1.0, 1.0, 1.0, 0.19) } else { col(1.0, 1.0, 1.0, 0.09) };
     br.SetColor(&tinta(&bg));
-    // concêntrico com o canto do notch (24, a 12 da borda)
-    let rad = comum::material::raio_interno(26.0, 12.0).min((r.bottom - r.top) / 2.0);
+    let rad = 14f32.min((r.bottom - r.top) / 2.0);
     dc.FillRoundedRectangle(&comum::rr(r, rad, rad), br);
     br.SetColor(&tinta(&bd));
     dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), rad - 0.5, rad - 0.5), br, 0.9, None);
@@ -11371,7 +11572,7 @@ unsafe fn draw_capture_panel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let width = ((right - left - 2.0 * gap) / 3.0).max(1.0);
     for (row, title, actions) in [
         (0, notch_text("Captura de tela", "Screenshot", "Captura de pantalla"), [3, 6, 4]),
-        (1, notch_text("Gravação de tela", "Screen recording", "Grabación de pantalla"), [15, 14, 13]),
+
     ] {
         let y = b.top + 6.0 + row as f32 * 76.0;
         text(dc, br, &title, &f.title, rf(left, y, right, y + 22.0), WHITE);
@@ -11392,20 +11593,12 @@ unsafe fn draw_capture_panel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     text(dc, br, &notch_text("Extrair texto", "Extract text", "Extraer texto"), &f.sub, ocr,
         if hover(HitId::CaptureTool,7) { WHITE } else { ui::accent() });
     add_hit(HitId::CaptureTool,ocr,7);
-    let audio_y = b.top + 164.0;
-    let half = ((right - left - gap) / 2.0).max(1.0);
-    for (i, action, label, active, icon) in [
-        (0, 20, notch_text("Microfone", "Microphone", "Micrófono"), shell::setting("captura_grabar_microfono", "0") == "1", "mic.fill"),
-        (1, 21, notch_text("Áudio do sistema", "System audio", "Audio del sistema"), shell::setting("captura_grabar_audio_sistema", "0") == "1", "speaker.wave.2.fill"),
-    ] {
-        let rect = rf(left + i as f32 * (half + gap), audio_y, left + i as f32 * (half + gap) + half, audio_y + 34.0);
-        hub_card(dc, br, rect, active || hover(HitId::CaptureTool, action));
-        sym(dc, br, icon, around(rect.left + 18.0, audio_y + 17.0, 15.0, 15.0), if active { GREEN } else { GRAY });
-        let state = if active { notch_text("Ligado", "On", "Activado") } else { notch_text("Desligado", "Off", "Desactivado") };
-        text(dc, br, &label, &f.sub, rf(rect.left + 33.0, rect.top, rect.right - 88.0, rect.bottom), WHITE);
-        text(dc, br, &state, &f.small_r, rf(rect.right - 88.0, rect.top, rect.right - 10.0, rect.bottom), if active { GREEN } else { GRAY });
-        add_hit(HitId::CaptureTool, rect, action);
-    }
+    let video = rf(left, b.top + 94.0, right, b.top + 142.0);
+    hub_card(dc, br, video, hover(HitId::CaptureTool, 13));
+    sym(dc, br, "record.circle", around(left + 24.0, b.top + 118.0, 20.0, 20.0), RED);
+    text(dc, br, &notch_text("Gravar com a Ferramenta de Captura", "Record with Snipping Tool", "Grabar con Recortes"), &f.title, rf(left+46.0,video.top,right-8.0,video.bottom),WHITE);
+    add_hit(HitId::CaptureTool,video,13);
+    text(dc,br,&notch_text("Selecione a área e o áudio no Windows", "Select the area and audio in Windows", "Selecciona el área y el audio en Windows"), &f.sub, rf(left,b.top+150.0,right,b.top+182.0),GRAY);
 }
 
 unsafe fn draw_capture_recording(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
@@ -11416,17 +11609,18 @@ unsafe fn draw_capture_recording(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBr
         2 => "Paused",
         3 => "Recording saved",
         4 => "Recording discarded",
+        6 => "Snipping Tool",
         _ => "Could not record",
     };
     let inner = rf(b.left + 18.0, b.top + 10.0, b.right - 18.0, b.bottom - 10.0);
     hub_card(dc, br, inner, false);
-    sym(dc, br, if recording.status == 1 { "record.circle" } else { "checkmark.circle.fill" }, rf(inner.left + 12.0, inner.top + 12.0, inner.left + 34.0, inner.top + 34.0), if recording.status == 1 { RED } else { GREEN });
+    sym(dc, br, match recording.status { 1 => "record.circle", 2 => "pause.fill", 6 => "video.fill", _ => "checkmark.circle.fill" }, rf(inner.left + 12.0, inner.top + 12.0, inner.left + 34.0, inner.top + 34.0), match recording.status { 1 => RED, 2 | 6 => WHITE, _ => GREEN });
     text(dc, br, &tr(title), &f.title, rf(inner.left + 44.0, inner.top + 8.0, inner.right - 8.0, inner.top + 31.0), WHITE);
     if recording.status <= 2 {
         let elapsed_ms = recording.elapsed_ms + if recording.status == 1 { unsafe { GetTickCount64() }.saturating_sub(recording.changed_at) } else { 0 };
         let elapsed = elapsed_ms / 1000;
         text(dc, br, &format!("{}:{:02}", elapsed / 60, elapsed % 60), &f.small, rf(inner.left + 44.0, inner.top + 32.0, inner.left + 110.0, inner.bottom - 4.0), GRAY);
-        for (i, (action, label, icon)) in [(17, if recording.status == 2 { "Resume" } else { "Pause" }, "pause.fill"), (16, "Save", "stop.fill"), (18, "Discard", "xmark")].into_iter().enumerate() {
+        for (i, (action, label, icon)) in [(17, if recording.status == 2 { "Resume" } else { "Pause" }, if recording.status == 2 { "play.fill" } else { "pause.fill" }), (16, "Stop", "stop.fill"), (18, "Discard", "xmark")].into_iter().enumerate() {
             let left = inner.right - 153.0 + i as f32 * 46.0;
             let r = rf(left, inner.top + 10.0, left + 40.0, inner.bottom - 10.0);
             hub_card(dc, br, r, hover(HitId::CaptureTool, action));
@@ -12433,13 +12627,29 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 }
                 Hud::Bat => {
                     if st.has_battery && (0..=100).contains(&st.bat_pct) { mark_menu_status(STATUS_BATTERY); }
-                    let c = if st.bat_ac {
+                    let c = if st.bat_pct <= 20 {
+                        RED
+                    } else if st.bat_ac && st.saver {
+                        col(1.0, 0.55, 0.08, 1.0)
+                    } else if st.bat_ac {
                         GREEN
                     } else if st.bat_pct <= 20 {
                         RED
                     } else {
                         WHITE
                     };
+                    if st.bat_ac {
+                        let t = (GetTickCount64().saturating_sub(st.charge_start) as f32 / 2200.0).min(1.0);
+                        let envelope = (t * std::f32::consts::PI).sin().max(0.0);
+                        for i in 0..72 {
+                            let u = i as f32 / 71.0;
+                            let x = b.left + 12.0 + u * (b.right - b.left - 24.0);
+                            let wave = (-32.0 * (u - 1.5*t + 0.25).powi(2)).exp() * envelope;
+                            let y = cy + (u * 10.0 - t * 15.0).sin() * wave * 4.0;
+                            br.SetColor(&col(c.r,c.g,c.b,0.11*wave));
+                            dc.FillEllipse(&ell(pt(x,y), 7.0, 4.0+wave*5.0), br);
+                        }
+                    }
                     sym(dc, br, if st.bat_ac { "bolt.fill" } else { "battery.50percent" }, rf(wing_l + 2.0, cy - 6.5, wing_l + if st.bat_ac { 12.0 } else { 24.0 }, cy + 6.5), c);
                     text(dc, br, &format!("{}%", st.bat_pct), &f.wing_r, rf(rr - 60.0, cy - 8.0, rr, cy + 8.0), c);
                 }
@@ -13009,6 +13219,13 @@ fn frame() {
 }
 
 // ================= interação
+fn weather_at(p: Ponto) -> bool {
+    if !notch() || s().mode != Mode::Idle { return false; }
+    let b = box_of(Mode::Idle);
+    let left = p.x < (b.left+b.right)*0.5;
+    inside(&b,p) && (!left || !t3_active()) && idle_slot_kind(left) == "clima"
+        && (if left { p.x-b.left } else { b.right-p.x }) <= 68.0
+}
 fn lp(l: LPARAM) -> Ponto {
     let k = sc();
     pt(get_x_lparam(l) as f32 / k, get_y_lparam(l) as f32 / k)
@@ -13125,7 +13342,7 @@ fn click_hit(h: Hit, p: Ponto) {
         HitId::CaptureTool => match h.arg {
             20 => shell::set_setting("captura_grabar_microfono", if shell::setting("captura_grabar_microfono", "0") == "1" { "0" } else { "1" }),
             21 => shell::set_setting("captura_grabar_audio_sistema", if shell::setting("captura_grabar_audio_sistema", "0") == "1" { "0" } else { "1" }),
-            13..=15 => crate::principal::capture_action(h.arg, shell::setting("captura_grabar_microfono", "0") == "1", shell::setting("captura_grabar_audio_sistema", "0") == "1"),
+            13..=15 => { close(); crate::principal::capture_request(13,0); }
             16..=18 => crate::principal::capture_action(h.arg, false, false),
             _ => crate::principal::screenshot(h.arg, false),
         },
@@ -13699,6 +13916,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         WM_TIMER if wp.0 == TM_CAPTURE_TOOLS => {
             let until = *CAPTURE_PAUSE.get();
             let recording = CAPTURE_RECORDING.get();
+            crate::native_video::visible(st.mode == Mode::CaptureTools && IsWindowVisible(h).as_bool() && matches!(recording.status, 1 | 2));
             if recording.status != 0 {
                 if recording.status > 2 && GetTickCount64().saturating_sub(recording.changed_at) >= 3000 {
                     recording.status = 0;
@@ -14181,7 +14399,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     if ac != st.bat_ac || low {
                         st.bat_ac = ac;
                         st.bat_pct = pct;
-                        if !notch() || idle_pc_battery() { show_hud(Hud::Bat, 2500); }
+                        st.saver = ps.SystemStatusFlag != 0;
+                        if ac {
+                            st.charge_start = GetTickCount64();
+                            SetTimer(h, 7291, 16, None);
+                        }
+                        show_hud(Hud::Bat, 2500);
                     }
                     st.bat_pct = pct;
                     if notch() && st.mode == Mode::Idle && !st.running { paint(); }
@@ -14191,6 +14414,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_TIMER => {
             match wp.0 {
+                7291 => {
+                    if !st.hud_on || st.hud != Hud::Bat || !st.bat_ac || GetTickCount64().saturating_sub(st.charge_start) >= 2200 {
+                        let _ = KillTimer(h, 7291);
+                    }
+                    if !st.running { paint(); }
+                }
                 TM_CAPTURE_RECORDING => {
                     let _ = KillTimer(h, TM_CAPTURE_RECORDING);
                     if CAPTURE_RECORDING.get().status > 2 {
@@ -14783,7 +15012,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut t);
                 if st.hover_open && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Hud | Mode::Ia | Mode::FlowLive | Mode::T3Prompt | Mode::CaptureTools) {
-                    SetTimer(h, TM_HOVER, 300, None); // Boring Notch default hover duration
+                    if !weather_at(lp(l)) { SetTimer(h, TM_HOVER, 300, None); }
                 }
             }
             let _ = KillTimer(h, TM_LEAVE);
@@ -14921,6 +15150,20 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_LBUTTONUP => {
             let p = lp(l);
+            if weather_at(p) {
+                let b = box_of(Mode::Idle);
+                {
+                    let _ = KillTimer(h, TM_HOVER);
+                    if GetCapture() == h { let _ = ReleaseCapture(); }
+                    st.press_hit = HitId::None;
+                    let mut win = RECT::default();
+                    let _ = GetWindowRect(h, &mut win);
+                    let x = (win.left + win.right)/2;
+                    let y = win.top + (b.bottom * sc()) as i32;
+                    crate::clima_barra::toggle_notch(RECT {left:x, right:x, top:y, bottom:y});
+                    return LRESULT(0);
+                }
+            }
             let (pressed, parg) = (st.press_hit, st.press_arg);
             st.press_hit = HitId::None;
             if GetCapture() == h {
@@ -15134,7 +15377,7 @@ fn vidro_k() -> f32 {
     }
 }
 fn vidro_tinta() -> Cor {
-    comum::material::receita(comum::material::Material::Ilha, true).tinta
+    crate::backdrop::surface_tint(true)
 }
 /// o contorno da forma (o mesmo do shape_ex) em pontos, para o recorte da janela de vidro; `d` recua a borda para dentro
 fn contorno_pts(p: RectF, rt: f32, rb: f32, d: f32) -> Vec<Ponto> {
@@ -15254,7 +15497,7 @@ fn vidro_pinta() {
     }
     if let Some(r) = v.peca {
         let pc = crate::backdrop::Piece { r, radius: 0.0, ..Default::default() };
-        crate::backdrop::set_pieces(v.back, wmax() * k, hmax() * k, &[pc], vidro_tinta(), comum::material::receita(comum::material::Material::Ilha, true).fosco);
+        crate::backdrop::set_pieces(v.back, wmax() * k, hmax() * k, &[pc], vidro_tinta(), crate::backdrop::PANEL_FROST);
     }
     // o vidro fica inteiro embaixo do preto: quem faz a troca é o preto do corpo da ilha (que anda no mesmo quadro)
     crate::backdrop::fade(v.back, if st.vid.x > 0.001 { st.a.x.clamp(0.0, 1.0) } else { 0.0 }, 1.0, 0.0, 0.0);

@@ -342,19 +342,13 @@ pub fn open(i: i32) {
         match crate::conflito::pergunta_executavel(s().hwnd, &e.label) {
             crate::conflito::Exec::Abrir => {}
             crate::conflito::Exec::Admin => {
-                let (v, p, d) = (wz("runas"), wz(&e.path), wz(&s().folder));
-                unsafe {
-                    ShellExecuteW(s().hwnd, pc(&v), pc(&p), PCWSTR::null(), pc(&d), SW_SHOWNORMAL);
-                }
+                comum::explorer_launch::open(&e.path, "", &s().folder, "runas", 1);
                 return;
             }
             crate::conflito::Exec::Cancelar => return,
         }
     }
-    let (p, d) = (wz(&e.path), wz(&s().folder));
-    unsafe {
-        ShellExecuteW(s().hwnd, PCWSTR::null(), pc(&p), PCWSTR::null(), pc(&d), SW_SHOWNORMAL);
-    }
+    comum::explorer_launch::open(&e.path, "", &s().folder, "", 1);
 }
 pub fn open_selection() {
     let sel: Vec<i32> = (0..s().items.len() as i32).filter(|&i| s().items[i as usize].sel).collect();

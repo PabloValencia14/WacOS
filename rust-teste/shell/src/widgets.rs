@@ -2752,7 +2752,7 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     paint(i);
                 }
             }
-            if shell::setting("barra_clima", "0") == "1" {
+            if crate::menubar::secondary_has("barra_clima") || shell::setting("barra_clima", "0") == "1" {
                 crate::menubar::render_all(); // o tempo da barra de menus
             }
             LRESULT(0)

@@ -869,6 +869,15 @@ fn mon_wall_identity(m: &Mon) -> (usize, bool) {
     }
 }
 
+// Reuse existing desktop pixels without copying an entire virtual desktop.
+pub(crate) fn secondary_walls() -> Vec<(RECT, usize, Arc<Vec<u32>>)> {
+    s().mons.iter().filter(|m| !m.primary).filter_map(|m| {
+        let size = (m.r.right - m.r.left) as usize * (m.r.bottom - m.r.top) as usize;
+        let pixels = m.wall_px.as_ref().filter(|v| size > 0 && v.len() == size)?;
+        Some((m.r, mon_wall_identity(m).0, pixels.clone()))
+    }).collect()
+}
+
 pub fn papel_identity() -> Option<(usize, RECT, bool)> {
     let p = primary()?;
     if p.wall.is_invalid() || p.wall_dc.is_invalid() {
@@ -5428,6 +5437,17 @@ pub fn watchdog(args: &[String]) -> bool {
                 let _ = writeln!(f, "{:02}:{:02}:{:02} vigia da mesa: {t}", st.wHour, st.wMinute, st.wSecond);
             }
         };
+        // Keep lifecycle evidence outside the rotating render log.
+        let lifecycle = |reason: &str| {
+            use std::io::Write;
+            let path = std::path::Path::new(&exe).with_file_name("shell-lifecycle.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+                let t = GetLocalTime();
+                let _ = writeln!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02} pid={pid} {reason}",
+                    t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+            }
+        };
+        lifecycle(&format!("monitor started process={} event={}", !proc_.is_invalid(), !ev.is_invalid()));
         let shell_window = || {
             let mut h = HWND::default();
             loop {
@@ -5617,6 +5637,9 @@ pub fn watchdog(args: &[String]) -> bool {
             }
             let _ = UnregisterHotKey(None, 1);
             let saiu_direito = WaitForSingleObject(ev, 0) == WAIT_OBJECT_0;
+            let mut status = 0u32;
+            let read = GetExitCodeProcess(proc_, &mut status).is_ok();
+            lifecycle(&format!("wait={} requested={saiu_direito} watchdog={done} status_known={read} status=0x{status:08X}", r.0));
             if !saiu_direito {
                 let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
             }

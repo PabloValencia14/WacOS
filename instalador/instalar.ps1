@@ -272,7 +272,23 @@ if ($Atualizar) {  # só os arquivos; o resto (ajustes, fontes, cursor, atalho, 
     Anota 'atualização concluída'
     if ($barrasAbertas) { Start-Process (Join-Path $dest 'bin\WacOSTitleBars.exe') -WorkingDirectory (Join-Path $dest 'bin') }
     $exe = Join-Path $dest 'bin\WacOSShell.exe'
-    if ($shellAberto) { Start-Process $exe -WorkingDirectory (Split-Path $exe); Write-Host "`nAtualizado. O WacOS abriu de novo." }
+    if ($shellAberto) {
+        # Preserve the configured integrity level so elevated FancyZones can receive work-area changes.
+        try {
+            $task = Get-ScheduledTask -TaskPath '\' -TaskName 'WacOS' -ErrorAction Stop
+            if ($task.Principal.RunLevel -eq 'Highest' -and $task.State -eq 'Ready' -and
+                @($task.Actions).Count -eq 1 -and $task.Actions.Execute -eq $exe -and !$task.Actions.Arguments) {
+                Start-ScheduledTask -InputObject $task -ErrorAction Stop
+                for ($i = 0; $i -lt 40 -and !(Get-Process WacOSShell -ErrorAction SilentlyContinue); $i++) {
+                    Start-Sleep -Milliseconds 250
+                }
+            }
+        } catch { Anota "Scheduled restart unavailable: $($_.Exception.Message)" }
+        if (!(Get-Process WacOSShell -ErrorAction SilentlyContinue)) {
+            Start-Process $exe -WorkingDirectory (Split-Path $exe) -WindowStyle Hidden
+        }
+        Write-Host "`nAtualizado. O WacOS abriu de novo."
+    }
     elseif ($Silencioso) { Write-Host "`nAtualizado." }
     else { Write-Host "`nAtualizado."; if (Pergunta 'Abrir o WacOS agora?') { Start-Process $exe -WorkingDirectory (Split-Path $exe) } }
     exit 0

@@ -1027,23 +1027,9 @@ fn aceitar(admin: bool) {
     log!("executar: mandado para a Executar do Windows");
 }
 fn roda_como_admin(texto: &str) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    }
     let (prog, args) = separar_comando(texto, |c| std::path::Path::new(&expandir(c)).exists());
-    let (f, a) = (wz(&expandir(&prog)), wz(&expandir_env(&args)));
-    let mut sei = SHELLEXECUTEINFOW { cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC, lpVerb: w!("runas"), lpFile: pc(&f), lpParameters: if args.is_empty() { PCWSTR::null() } else { pc(&a) }, nShow: SW_SHOWNORMAL.0, ..Default::default() };
-    unsafe {
-        match ShellExecuteExW(&mut sei) {
-            Ok(()) => gravar_mru(texto),
-            Err(e) => {
-                const CANCELLED: i32 = 0x8007_04C7u32 as i32;
-                if e.code().0 != CANCELLED {
-                    log!("executar: como administrador não abriu ({:?})", e);
-                }
-            }
-        }
-        CoUninitialize();
+    if comum::explorer_launch::open(&expandir(&prog), &expandir_env(&args), "", "runas", SW_SHOWNORMAL.0) {
+        gravar_mru(texto);
     }
 }
 /// Abre o histórico RunMRU ancorado no campo de entrada (botão chevron ou Alt+Down)

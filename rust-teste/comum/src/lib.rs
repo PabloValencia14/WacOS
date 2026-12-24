@@ -7,6 +7,7 @@
 //! tradução direta que permite portar arquivo por arquivo sem reescrever a lógica.
 
 pub use windows;
+pub mod bar_profiles;
 
 pub mod abrircom;
 pub mod ado;
@@ -49,6 +50,7 @@ pub mod temperatura;
 pub mod tempodetela;
 pub mod touch_keyboard;
 pub mod url_busca; // URLs que o Shell aceita buscar (fontes da Ilha)
+pub mod explorer_launch;
 pub mod util;
 pub mod vidro;
 pub mod weather_sky;
@@ -82,4 +84,3 @@ macro_rules! cf {
 }
 
 pub mod live_text;
-pub mod material; // tinta, raio e fosco do Liquid Glass por tipo de superfície

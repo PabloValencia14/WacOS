@@ -2261,7 +2261,7 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         tile(c, icon, it.glyph, it.color, &sym, &it.id);
         a().tile_bare = false;
         // no Sequoia a letra começa 6 pt depois do ícone (medido numa captura 2x); a fonte já põe ~1 pt antes da letra
-        text(c, &it.name, rf(icon.right + if !tahoe && !leo() { 4.5 } else { 8.0 }, r.top, r.right - inset, r.bottom), &side_f, if sel { pal.side_sel_text } else { pal.text });
+        text(c, &navigation::title(&it.id, &it.name), rf(icon.right + if !tahoe && !leo() { 4.5 } else { 8.0 }, r.top, r.right - inset, r.bottom), &side_f, if sel { pal.side_sel_text } else { pal.text });
         a().hits.push(hit(H::Side, r, i as i32, -1));
         y += height;
     }
@@ -2999,7 +2999,7 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
         let right = if sections { sw - 138.0 } else { sw - 52.0 };
         if sections {
             let rect = rf(sw - 131.0, 10.0, sw - 46.0, 40.0);
-            let name = navigation::local("Sections", "Apartados", "Seções");
+            let name = navigation::local("Sections", "Secciones", "Seções");
             text_literal(&c, name, rf(rect.left, rect.top, rect.right - 13.0, rect.bottom), &a().f.center.clone(), pal.text2);
             br.SetColor(&pal.text2);
             polyline(&c, &[pt(rect.right - 15.0, 23.0), pt(rect.right - 11.0, 27.0), pt(rect.right - 7.0, 23.0)], 1.4);
@@ -3719,6 +3719,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 sombra_update();
                 return DefWindowProcW(h, m, w_, l); // WM_SIZE e WM_MOVE (sem isso, maximizada, o desenho ficava do tamanho antigo no canto)
             }
+            WM_DISPLAYCHANGE => rebuild(),
             WM_SETTINGCHANGE => {
                 if a().page.refresh_when_idle.is_some() {
                     invalidate();

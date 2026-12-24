@@ -730,10 +730,7 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
                 } else {
                     (p.clone(), String::new())
                 };
-                let (vw, fw, aw, dw) = (wz(verb), wz(&file), wz(&args), wz(&dir));
-                unsafe {
-                    ShellExecuteW(hwnd, pc(&vw), pc(&fw), if args.is_empty() { PCWSTR::null() } else { pc(&aw) }, pc(&dw), SW_SHOWNORMAL);
-                }
+                comum::explorer_launch::open(&file, &args, &dir, verb, 1);
             }
         }
         M_OTHER => {
@@ -813,10 +810,7 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
             if term.exists() {
                 shell_open(&term.to_string_lossy(), Some(&format!("--pasta \"{folder}\"")));
             } else {
-                let (f, d) = (wz("powershell.exe"), wz(folder));
-                unsafe {
-                    ShellExecuteW(None, w!("open"), pc(&f), w!("-NoExit"), pc(&d), SW_SHOWNORMAL);
-                }
+                comum::explorer_launch::open("powershell.exe", "-NoExit", folder, "open", 1);
             }
         }
         M_MORE => {

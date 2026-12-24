@@ -75,11 +75,11 @@ pub fn perdido(nome: &str) {
 }
 /// relógio de quadros: a interface começou a tratar um quadro. `intervalo` desde o quadro anterior tratado (0 = o
 /// primeiro desta corrida), `atraso` entre o aviso e o tratamento, `desde_pedido` > 0 no 1º quadro da corrida
-pub fn quadro(nome: &str, intervalo: f64, atraso: f64, desde_pedido: f64) {
+pub fn quadro(nome: &str, expected_ms: f64, intervalo: f64, atraso: f64, desde_pedido: f64) {
     if !ligado() {
         return;
     }
-    let per = periodo_ms();
+    let per = if expected_ms > 0.0 { expected_ms } else { periodo_ms() };
     com(|e| {
         e.animou = true;
         let r = e.relogios.entry(nome.to_string()).or_default();

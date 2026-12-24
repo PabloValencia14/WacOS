@@ -273,7 +273,6 @@ const SLOT_MS: f64 = 300.0;
 const POOF_MS: f64 = 420.0;
 const WM_DOCKFRAME: u32 = WM_APP + 40;
 const WM_DOCKSTACK: u32 = WM_APP + 43;
-const WM_DOCKSHOWBACK: u32 = WM_APP + 44;
 const TIMER_HIDECHECK: usize = 7101;
 /// confere se o ponteiro ainda está no Dock enquanto ele acha que está (a ampliação não fica presa)
 const TIMER_SAIDA: usize = 7103;
@@ -2146,7 +2145,7 @@ fn glass_tint() -> Cor {
     let mut tint = if dark { col(0.13, 0.14, 0.15, 0.50) } else { col(0.98, 0.98, 0.99, 0.38) };
     // Tahoe: medido no guia (seções 52 e 60): 39 % de um cinza 0,28 (escuro) / 0,56 (claro) por cima do desfoque
     if tahoe() {
-        tint = if dark { col(0.28, 0.28, 0.29, 0.39) } else { col(0.56, 0.56, 0.57, 0.39) };
+        tint = backdrop::surface_tint(dark);
     }
     match d().vidro_cor {
         1 => tint = col(0.97, 0.97, 0.98, tint.a),
@@ -2199,9 +2198,14 @@ fn paint_back() {
             let behind = after;
             let hidden = !IsWindowVisible(st.back).as_bool();
             let _ = SetWindowPos(st.back, behind, x, y, w, h, SWP_NOACTIVATE);
+            // Warm a stale background while the Dock is still hidden. The capture
+            // is then ready when backdrop::set creates the glass surface below.
+            if hidden && backdrop::liquid() && backdrop::real() && !backdrop::panel_ready(st.back) {
+                let _ = backdrop::prepare_panel(st.back);
+            }
             backdrop::set(st.back, w as f32, h as f32, rad * k, glass_tint());
             if hidden {
-                let _ = PostMessageW(st.icons, WM_DOCKSHOWBACK, WPARAM(0), LPARAM(0));
+                let _ = ShowWindow(st.back, SW_SHOWNOACTIVATE);
             }
             return;
         }
@@ -2759,6 +2763,9 @@ fn paint_v() {
     if st.foto.is_some() {
         return;
     }
+    // Install and show the prepared glass before revealing the icon window. This
+    // keeps the first visible Dock frame from landing on the bare desktop.
+    paint_back();
     unsafe {
         let moved = want != st.win;
         if moved {
@@ -2775,7 +2782,6 @@ fn paint_v() {
             }
         }
     }
-    paint_back();
     if !st.back.0.is_null() {
         backdrop::set_lentes(st.back, &st.lentes);
     }
@@ -4372,13 +4378,6 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             paint();
             return LRESULT(0);
         }
-        WM_DOCKSHOWBACK => {
-            let st = d();
-            if st.reveal > 0.01 && !leo() && st.glass && !IsWindowVisible(st.back).as_bool() {
-                let _ = ShowWindow(st.back, SW_SHOWNOACTIVATE);
-            }
-            return LRESULT(0);
-        }
         WM_TIMER if w.0 == TIMER_DISPLAYS => {
             if CUR.load(Ordering::Relaxed) == 0 {
 
@@ -5259,6 +5258,8 @@ pub fn foto(tela: RECT, escala: f32, mouse_no_app: Option<usize>) {
             layout();
         }
     }
+    // The photo renderer has no animation loop, so settle the idle tint here as the live Dock does.
+    d().tint_amt = if tint_idle_mode() && d().mouse_x < 0.0 { 1.0 } else { 0.0 };
     paint();
 }
 

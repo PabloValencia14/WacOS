@@ -65,7 +65,7 @@ struct Pal {
     circ: Cor,
 }
 fn colors() -> Pal {
-    if ui::dark() {
+    if backdrop::panel_dark() {
         return Pal { tint: crate::som::colors().tint, text: col(1.0, 1.0, 1.0, 0.95), text2: col(1.0, 1.0, 1.0, 0.55), sep: col(1.0, 1.0, 1.0, 0.20), hover: col(1.0, 1.0, 1.0, 0.10), circ: col(1.0, 1.0, 1.0, 0.16) };
     }
     Pal { tint: crate::som::colors().tint, text: col(0.0, 0.0, 0.0, 0.86), text2: col(0.0, 0.0, 0.0, 0.50), sep: col(0.0, 0.0, 0.0, 0.10), hover: col(0.0, 0.0, 0.0, 0.07), circ: col(0.0, 0.0, 0.0, 0.09) }
@@ -95,7 +95,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, fade: f32) {
     let st = s();
     let (mw, h, r) = (LARG, altura(), raio());
     let p = colors();
-    let dark = ui::dark();
+    let dark = backdrop::panel_dark();
     let Ok(br) = dc.CreateSolidColorBrush(&p.text, None) else { return };
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
     let all = rf(0.0, 0.0, mw, h);
@@ -174,14 +174,15 @@ fn paint() {
     }
     let k = sc();
     let (wpx, hpx) = ((LARG * k).round() as i32, (altura() * k).round() as i32);
-    let mo = anim::panel_in(anim::now() - st.open_at);
+    let elapsed = anim::now() - st.open_at;
+    let mo = anim::panel_in(elapsed);
     let Some(dc) = ui::gpu_begin(&mut st.s, wpx, hpx, k) else { return };
     unsafe { paint_on(&dc, mo.fade) };
     ui::gpu_end(&mut st.s);
-    ui::gpu_scale(&st.s, mo.scale, wpx as f32 / 2.0, 0.0);
+    backdrop::panel_motion(st.back, &st.s, mo.scale, wpx as f32 / 2.0, k, elapsed);
     if st.glass {
         let tint = colors().tint;
-        backdrop::painel(st.back, wpx as f32, hpx as f32, raio() * k, tint, comum::material::receita(comum::material::Material::Popover, ui::dark()).fosco);
+        backdrop::painel(st.back, wpx as f32, hpx as f32, raio() * k, tint);
         backdrop::fade(st.back, mo.fade, mo.scale, wpx as f32 / 2.0, 0.0);
     }
 }
@@ -319,7 +320,7 @@ pub fn create(hi: HINSTANCE) -> bool {
             let _ = DestroyWindow(st.back);
             st.back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, w!("ShellFocoFundo"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None).unwrap_or_default();
             corner = 2;
-            ui::acrylic(st.back, if ui::dark() { 0x6020_1E1E } else { 0x70F4_F4F4 });
+            ui::acrylic(st.back, if backdrop::panel_dark() { 0x6020_1E1E } else { 0x70F4_F4F4 });
         }
         let c1: u32 = 1;
         let none: u32 = 0xFFFF_FFFE;
@@ -363,6 +364,7 @@ pub fn toggle(item: RECT) {
     unsafe {
         let _ = SetWindowPos(st.back, HWND_TOPMOST, x, y, w_, h, SWP_NOACTIVATE);
         let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, y, w_, h, SWP_NOACTIVATE);
+        backdrop::prepare_panel(st.back);
     }
     paint();
     unsafe {

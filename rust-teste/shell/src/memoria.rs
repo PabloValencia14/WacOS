@@ -48,6 +48,9 @@ struct Nap {
     retry_at: u32,     // a soneca falhou: só tenta de novo depois disso
     napped: bool,
     napped_since: u32,
+    priority_only: bool,
+    direct_restore: bool,
+    completed_interval: bool,
     wake_pending: bool,
     before: PROCESS_POWER_THROTTLING_STATE,
     had_before: bool,
@@ -213,6 +216,24 @@ fn set_throttle(pid: u32, on: bool, n: &mut Nap) -> bool {
         if on {
             n.creation_time = identity;
         }
+        // Window owners with child processes coordinate rendering and IPC.
+        // Leave their power policy and memory residency entirely to the app.
+        if n.priority_only {
+            let current = GetPriorityClass(h);
+            let ok = if on {
+                n.before_prio = current;
+                current == NORMAL_PRIORITY_CLASS.0 && persist_nap(pid, n)
+                    && SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS).is_ok()
+            } else {
+                current != 0 && (current != BELOW_NORMAL_PRIORITY_CLASS.0
+                    || SetPriorityClass(h, NORMAL_PRIORITY_CLASS).is_ok())
+            };
+            if on && !ok {
+                if let Some(path) = recovery_path(pid, n) { let _ = std::fs::remove_file(path); }
+            }
+            let _ = CloseHandle(h);
+            return ok;
+        }
         let sz = std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32;
         let msz = std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32;
         let mut s_ = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ..Default::default() };
@@ -329,6 +350,13 @@ fn mark_restore_pending(n: &mut Nap) {
 
 #[cfg(test)]
 mod app_nap_tests {
+    #[test]
+    fn only_coordinators_get_light_naps() {
+        let families = std::collections::HashMap::from([(1,1),(2,1),(3,3)]);
+        assert!(super::priority_only_for(1, &families));
+        assert!(!super::priority_only_for(3, &families));
+        assert!(!super::priority_only_for(2, &families));
+    }
     use super::{app_family_members, mark_restore_pending, nap_expired, nap_eligible_processes, rollback_needs_retry, Nap, NAP_MAX_DURATION};
     use std::collections::{HashMap, HashSet};
 
@@ -399,9 +427,9 @@ fn persist_nap(pid: u32, n: &Nap) -> bool {
     use std::io::Write;
     let Some(path) = recovery_path(pid, n) else { return false };
     let Some(dir) = path.parent() else { return false };
-    let body = format!("{pid} {} {} {} {} {} {} {}\n", n.creation_time, n.before.ControlMask,
+    let body = format!("{pid} {} {} {} {} {} {} {} {}\n", n.creation_time, n.before.ControlMask,
         n.before.StateMask, u8::from(n.had_before), n.before_mem.MemoryPriority.0,
-        u8::from(n.had_mem_before), n.before_prio);
+        u8::from(n.had_mem_before), n.before_prio, u8::from(n.priority_only));
     let tmp = path.with_extension("tmp");
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
@@ -424,11 +452,11 @@ fn load_pending_restores(st: &mut S) {
         if path.extension().and_then(|s| s.to_str()) != Some("txt") { continue; }
         let Ok(raw) = std::fs::read_to_string(&path) else { continue };
         let values: Option<Vec<u64>> = raw.split_whitespace().map(|v| v.parse().ok()).collect();
-        let Some(v) = values.filter(|v| v.len() == 8) else { continue };
+        let Some(v) = values.filter(|v| v.len() == 8 || v.len() == 9) else { continue };
         if v[0] > u32::MAX as u64 || v[1] == 0 || v[2..].iter().any(|v| *v > u32::MAX as u64) { continue; }
         let pid = v[0] as u32;
         let n = Nap {
-            exe: exe_of(pid), creation_time: v[1], napped: true, wake_pending: true,
+            priority_only: v.get(8) == Some(&1), exe: exe_of(pid), creation_time: v[1], napped: true, wake_pending: true,
             before: PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                 ControlMask: v[2] as u32, StateMask: v[3] as u32 },
             had_before: v[4] != 0,
@@ -651,6 +679,9 @@ fn app_family_members(processes: &[(u32, u32, String)], app_pids: &HashSet<u32>)
     }
     proc_families
 }
+fn priority_only_for(pid: u32, families: &HashMap<u32, u32>) -> bool {
+    families.iter().any(|(&child, &owner)| owner == pid && child != pid)
+}
 fn nap_expired(now: u32, napped_since: u32) -> bool {
     napped_since != 0 && now.wrapping_sub(napped_since) >= NAP_MAX_DURATION
 }
@@ -787,8 +818,9 @@ fn nap_tick(now: u32) {
             n.hidden_since = 0;
             continue;
         }
-        if n.napped && nap_expired(now, n.napped_since) {
-            n.retry_at = now.wrapping_add(NAP_MAX_COOLDOWN);
+        if n.napped && (nap_expired(now, n.napped_since) || (n.priority_only && now.wrapping_sub(n.napped_since) >= 60_000)) {
+            n.completed_interval = n.priority_only;
+            n.retry_at = if n.priority_only { 0 } else { now.wrapping_add(NAP_MAX_COOLDOWN) };
             if restore_nap(pid, n, "límite de duración") {
                 n.hidden_since = now.max(1);
             }
@@ -805,6 +837,9 @@ fn nap_tick(now: u32) {
         let awake = pid == current_fg || !minimized_now || tray_pids.contains(&pid) || !audio_ready || visible.contains(&pid) || pid == fg_pid
             || shown_exe.contains(&n.exe) || shown_families.contains(&n.family_pid)
             || sound || n.exe.is_empty() || excluded(&n.exe);
+        if !minimized_now || pid == current_fg || visible.contains(&pid) {
+            n.completed_interval = false;
+        }
         if awake {
             if n.napped {
                 wake_nap(pid, n, if sound { "som" } else { "à vista" });
@@ -815,11 +850,14 @@ fn nap_tick(now: u32) {
         if n.hidden_since == 0 {
             n.hidden_since = now.max(1);
         }
-        if !n.napped && now.wrapping_sub(n.hidden_since) >= NAP_AFTER && (n.retry_at == 0 || now.wrapping_sub(n.retry_at) as i32 >= 0) {
+        if !n.napped && !n.completed_interval && now.wrapping_sub(n.hidden_since) >= NAP_AFTER && (n.retry_at == 0 || now.wrapping_sub(n.retry_at) as i32 >= 0) {
+            if !proc_families.contains_key(&pid) { continue; }
+            n.priority_only = priority_only_for(pid, &proc_families);
             if set_throttle(pid, true, n) {
                 n.napped = true;
                 n.napped_since = now.max(1);
-                log!("memoria: soneca para {} ({pid})", n.exe);
+                n.direct_restore = n.priority_only;
+                log!("memoria: soneca para {} ({pid}) priority_only={}", n.exe, n.priority_only);
             } else {
                 n.retry_at = now.wrapping_add(600000); // não deu (elevado ou já em eficiência): tenta de novo em 10 min
             }
@@ -954,6 +992,13 @@ unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
     }
     helpers_tick(now);
 }
+// Keep this independent of wake events: a timeout can precede a Dock click.
+pub fn take_direct_restore(h: HWND) -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); }
+    s().procs.get_mut(&pid).is_some_and(|n| std::mem::take(&mut n.direct_restore))
+}
+
 pub fn wake_window(h: HWND) {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); }
