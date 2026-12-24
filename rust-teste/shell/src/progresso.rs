@@ -763,10 +763,12 @@ fn tint(dark: bool, th: bool, gg: bool) -> Cor {
         } else {
             col(1.0, 1.0, 1.0, 0.98) // macOS 27: janela opaca
         }
+    } else if th {
+        comum::material::receita(comum::material::Material::Painel, dark).tinta
     } else if dark {
-        col(0.15, 0.15, 0.16, if th { 0.62 } else { 0.84 })
+        col(0.15, 0.15, 0.16, 0.84)
     } else {
-        col(0.95, 0.95, 0.96, if th { 0.55 } else { 0.80 })
+        col(0.95, 0.95, 0.96, 0.80)
     }
 }
 fn paint() {

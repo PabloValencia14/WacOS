@@ -2268,7 +2268,9 @@ fn rebuild() {
         "extraer texto"|"ocr region"|"texto en vivo"|"live text" => Some(("region","Extract text from screen","Extraer texto de la pantalla")),
         "ocr" => Some(("ocr","Recognize text in copied image","Leer texto de la imagen copiada")),
         "clipboard"|"portapapeles"|"historial" => Some(("clips","Clipboard history","Historial del portapapeles")),
-        "estudio"|"study"|"pomodoro" => Some(("study","Study · 25 min","Estudio · 25 min")),
+        "pomodoro" => Some(("pomodoro","Start Pomodoro · 25 / 5 min","Empezar Pomodoro · 25 / 5 min")),
+        "mantener activo"|"no suspender"|"cafe"|"cafeina"|"café"|"cafeína"|"keep awake"|"caffeine"|"caffeinate"|"amphetamine" => Some(if crate::cafeina::ligada() { ("sleep","Let the PC sleep again","Permitir que el PC se suspenda") } else { ("awake","Keep the PC awake","Mantener el PC activo") }),
+        "estudio"|"study" => Some(("study","Study · 25 min","Estudio · 25 min")),
         "trabajo"|"work" => Some(("work","Work · 50 min","Trabajo · 50 min")),
         "lectura"|"reading" => Some(("read","Reading · 30 min","Lectura · 30 min")),
         "fin foco"|"focus off" => Some(("unfocus","Resume WacOS banners","Reanudar avisos de WacOS")),
@@ -3922,6 +3924,11 @@ fn open_row(rowi: i32, reveal: bool) {
                 "ocr" => crate::copiados::live_text(),
                 "clips" if crate::copiados::ligado() => crate::copiados::pedir(),
                 "clips" => shell::abrir(Some("open"),"ms-settings:clipboard","","",SW_SHOWNORMAL),
+                "pomodoro" => crate::ilha::pomodoro_comeca(),
+                "awake" | "sleep" => {
+                    if action == "awake" { crate::cafeina::liga(None) } else { crate::cafeina::desliga() }
+                    crate::ilha::cafeina_mudou(false);
+                }
                 "study" => crate::ilha::focus_session(25),
                 "work" => crate::ilha::focus_session(50),
                 "read" => crate::ilha::focus_session(30),

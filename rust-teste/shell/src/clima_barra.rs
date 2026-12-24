@@ -212,11 +212,7 @@ fn paint() {
     ui::gpu_scale(&st.s, mo.scale, wpx as f32 / 2.0, 0.0);
     if st.glass {
         let tint = colors().tint;
-        if liquid::on() && backdrop::real() {
-            backdrop::set_pieces(st.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: raio() * k, ..Default::default() }], tint, 16.0);
-        } else {
-            backdrop::set(st.back, wpx as f32, hpx as f32, raio() * k, tint);
-        }
+        backdrop::painel(st.back, wpx as f32, hpx as f32, raio() * k, tint, comum::material::receita(comum::material::Material::Popover, ui::dark()).fosco);
         backdrop::fade(st.back, mo.fade, mo.scale, wpx as f32 / 2.0, 0.0);
     }
 }

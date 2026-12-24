@@ -600,11 +600,7 @@ pub(crate) fn glass_shape(g: &Glass, wpx: i32, hpx: i32, rpx: f32, tint: Cor, op
     if !g.glass {
         return;
     }
-    if liquid::on() && backdrop::real() {
-        backdrop::set_pieces(g.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: rpx, ..Default::default() }], tint, 16.0);
-    } else {
-        backdrop::set(g.back, wpx as f32, hpx as f32, rpx, tint);
-    }
+    backdrop::painel(g.back, wpx as f32, hpx as f32, rpx, tint, comum::material::receita(comum::material::Material::Popover, ui::dark()).fosco);
     backdrop::fade(g.back, opacity, scale, cx, cy);
 }
 pub(crate) fn glass_place(g: &Glass, x: i32, y: i32, w_: i32, h: i32, activate: bool) {
@@ -641,12 +637,15 @@ pub(crate) fn tinta_sequoia(escuro: bool) -> Cor {
         col(0.965, 0.965, 0.965, 0.80)
     }
 }
+fn vidro_popover(escuro: bool) -> comum::material::Receita {
+    comum::material::receita(comum::material::Material::Popover, escuro)
+}
 pub(crate) fn colors() -> Pal {
     if ui::dark() {
-        return Pal { tint: if liquid::on() { col(0.13, 0.13, 0.14, 0.62) } else { tinta_sequoia(true) }, text: col(1.0, 1.0, 1.0, 0.92), text2: col(1.0, 1.0, 1.0, 0.48), sep: col(1.0, 1.0, 1.0, 0.12), hover: col(1.0, 1.0, 1.0, 0.10), track: col(1.0, 1.0, 1.0, 0.18), circle: col(1.0, 1.0, 1.0, 0.16), circle_glyph: col(1.0, 1.0, 1.0, 0.88) };
+        return Pal { tint: if liquid::on() { vidro_popover(true).tinta } else { tinta_sequoia(true) }, text: col(1.0, 1.0, 1.0, 0.92), text2: col(1.0, 1.0, 1.0, 0.48), sep: col(1.0, 1.0, 1.0, 0.12), hover: col(1.0, 1.0, 1.0, 0.10), track: col(1.0, 1.0, 1.0, 0.18), circle: col(1.0, 1.0, 1.0, 0.16), circle_glyph: col(1.0, 1.0, 1.0, 0.88) };
     }
     Pal {
-        tint: if liquid::on() { col(1.0, 1.0, 1.0, 0.62) } else { tinta_sequoia(false) },
+        tint: if liquid::on() { vidro_popover(false).tinta } else { tinta_sequoia(false) },
         text: col(0.0, 0.0, 0.0, 0.86),
         text2: col(0.0, 0.0, 0.0, 0.45),
         sep: col(0.0, 0.0, 0.0, 0.10),
@@ -723,7 +722,7 @@ fn menu_h() -> f32 {
 }
 pub(crate) fn menu_r() -> f32 {
     if liquid::on() {
-        14.0
+        vidro_popover(ui::dark()).raio
     } else {
         10.0
     }

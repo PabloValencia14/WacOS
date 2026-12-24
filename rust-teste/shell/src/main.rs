@@ -7,6 +7,7 @@ mod abrir;
 mod appearance;
 mod previa; // prévia das janelas no Dock (issue #467)
 mod ampliar;
+mod cafeina; // manter o PC acordado (botão do notch e Spotlight)
 mod bateria_barra; // o painel da Bateria na barra de menus
 mod clima_barra; // o painel do Tempo na barra de menus (barra_clima=1)
 mod foco_barra; // o menu do Foco na barra de menus (barra_foco)

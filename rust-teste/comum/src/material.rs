@@ -13,8 +13,8 @@ pub enum Material {
     Painel,
     /// avisos passageiros por cima de tudo (volume, seletor de apps)
     Hud,
-    /// o notch expandido: sempre escuro, como a peça física do MacBook
-    Notch,
+    /// a Ilha com o fundo de vidro: escura nos dois modos (o notch é sólido e não usa vidro)
+    Ilha,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -28,12 +28,12 @@ pub struct Receita {
 pub fn receita(m: Material, escuro: bool) -> Receita {
     let (claro_a, escuro_a, raio, fosco) = match m {
         Material::Menu => (0.60, 0.56, 14.0, 18.0),
-        Material::Popover => (0.56, 0.52, 18.0, 18.0),
+        Material::Popover => (0.60, 0.58, 16.0, 18.0),
         Material::Painel => (0.62, 0.66, 22.0, 28.0),
         Material::Hud => (0.46, 0.44, 24.0, 16.0),
-        Material::Notch => (0.62, 0.62, 28.0, 22.0),
+        Material::Ilha => (0.52, 0.52, 28.0, 16.0),
     };
-    let tinta = if m == Material::Notch {
+    let tinta = if m == Material::Ilha {
         col(0.045, 0.045, 0.055, escuro_a)
     } else if escuro {
         col(0.12, 0.12, 0.13, escuro_a)
@@ -51,7 +51,7 @@ pub fn raio_interno(fora: f32, folga: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const TODOS: [Material; 5] = [Material::Menu, Material::Popover, Material::Painel, Material::Hud, Material::Notch];
+    const TODOS: [Material; 5] = [Material::Menu, Material::Popover, Material::Painel, Material::Hud, Material::Ilha];
 
     #[test]
     fn every_material_is_translucent_glass() {
@@ -64,9 +64,9 @@ mod tests {
         }
     }
     #[test]
-    fn notch_stays_dark_in_light_mode() {
-        assert_eq!(receita(Material::Notch, false), receita(Material::Notch, true));
-        assert!(receita(Material::Notch, false).tinta.r < 0.1);
+    fn island_stays_dark_in_light_mode() {
+        assert_eq!(receita(Material::Ilha, false), receita(Material::Ilha, true));
+        assert!(receita(Material::Ilha, false).tinta.r < 0.1);
     }
     #[test]
     fn inner_radius_is_concentric() {

@@ -1082,14 +1082,26 @@ unsafe fn px_timer_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: 
     let st = s();
     let f = fonts();
     let p = px();
-    text(dc, br, &notch_text("Timer", "Timer", "Temporizador"), &f.val, rf(ca.left + 4.0, ca.top, ca.right, ca.top + 27.0), WHITE);
+    let titulo = match POMODORO.load(Ordering::Relaxed) {
+        0 => notch_text("Timer", "Timer", "Temporizador"),
+        fase => format!("Pomodoro · {}", pomodoro_nome(fase)),
+    };
+    text(dc, br, &titulo, &f.val, rf(ca.left + 4.0, ca.top, ca.right, ca.top + 27.0), WHITE);
     let ca = rf(ca.left, ca.top + 38.0, ca.right, ca.bottom);
     let wacos = painel_wacos_aberto() || notch();
     px_giro_le();
     let laranja = if wacos { acento_wacos() } else { hexcor(0xff9f0a, 1.0) };
     // o som do fim, embaixo
     let som = px_som_timer();
-    let sr = rf(ca.left, ca.bottom - 30.0, ca.right, ca.bottom - 2.0);
+    let sr = rf(ca.left, ca.bottom - 30.0, if st.t_run { ca.right } else { (ca.left + ca.right) / 2.0 - 4.0 }, ca.bottom - 2.0);
+    if !st.t_run {
+        let pr = rf(sr.right + 8.0, sr.top, ca.right, sr.bottom);
+        chip(dc, br, pr, 14.0, hq(HitId::Pomodoro, 0));
+        sym(dc, br, "play.fill", around(pr.left + 17.0, (pr.top + pr.bottom) / 2.0, 9.0, 10.0), laranja);
+        text(dc, br, "Pomodoro", &f.title, rf(pr.left + 31.0, pr.top, pr.right - 90.0, pr.bottom), WHITE);
+        text(dc, br, "25 · 5 min", &f.small_r, rf(pr.right - 92.0, pr.top, pr.right - 14.0, pr.bottom), GRAY);
+        add_hit(HitId::Pomodoro, pr, 0);
+    }
     let q = hq(HitId::TSom, 0);
     chip(dc, br, sr, 14.0, q);
     sym(dc, br, "bell.badge.fill", around(sr.left + 17.0, (sr.top + sr.bottom) / 2.0, 13.0, 13.0), laranja);

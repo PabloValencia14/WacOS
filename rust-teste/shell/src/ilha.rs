@@ -479,6 +479,8 @@ enum HitId {
     BoringShelfRemove,
     BoringShelfShare,
     BoringMirror,
+    Cafeina,
+    Pomodoro,
     BoringMirrorCamera,
     BoringBatteryDetails,
     BoringBatterySettings,
@@ -3190,6 +3192,7 @@ fn size_of(m: Mode) -> Size {
     let st = s();
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
     let t3w = if t3_active() { 36.0 } else { 0.0 };
+    let pv = pv + if m == Mode::Idle && notch() && crate::cafeina::ligada() { 20.0 } else { 0.0 };
     if m == Mode::Hud && st.hud == Hud::Peripheral {
         return if notch() { sz(304.0, st.bar_pt + 58.0, 10.0, 20.0) } else { sz(304.0, 60.0, 22.0, 22.0) };
     }
@@ -3710,8 +3713,53 @@ pub(crate) fn focus_session(minutes: u64) {
     }
     aviso(&format!("{} · {minutes} min", tr("Foco")));
 }
+/// Pomodoro: 25 min de foco e 5 de pausa, 15 depois de cada quarto foco; as fases seguem sozinhas até Cancelar
+const POMO_FOCO: f64 = 25.0;
+/// 0 = sem Pomodoro; ímpar = foco, par = pausa (1 é o primeiro foco)
+static POMODORO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn pomodoro_minutos(fase: u32) -> f64 {
+    if fase % 2 == 1 {
+        POMO_FOCO
+    } else if fase % 8 == 0 {
+        15.0
+    } else {
+        5.0
+    }
+}
+fn pomodoro_nome(fase: u32) -> String {
+    if fase % 2 == 1 {
+        format!("{} {}/4", tr("Foco"), (fase / 2) % 4 + 1)
+    } else {
+        notch_text("Pausa", "Break", "Descanso")
+    }
+}
+fn pomodoro_fase(fase: u32) {
+    let min = pomodoro_minutos(fase);
+    timer_start(min);
+    POMODORO.store(fase, Ordering::Relaxed);
+    crate::central::pause_banners(if fase % 2 == 1 { min as u64 } else { 0 });
+    start_frames();
+}
+pub(crate) fn pomodoro_comeca() {
+    if s().on && !s().wnd.0.is_null() {
+        pomodoro_fase(1);
+        aviso("Pomodoro · 25 min");
+    }
+}
+/// a sessão de manter acordado mudou (`acabou`: o tempo ou a bateria chegaram ao fim)
+pub(crate) fn cafeina_mudou(acabou: bool) {
+    let st = s();
+    if acabou {
+        aviso(&notch_text("O PC já pode dormir", "Your PC can sleep again", "El PC ya puede suspenderse"));
+    }
+    update();
+    if st.shown && !st.running {
+        paint();
+    }
+}
 fn timer_start(minutes: f64) {
     let st = s();
+    POMODORO.store(0, Ordering::Relaxed);
     st.t_total = minutes * 60000.0;
     crate::isla_bridge::push_timer(&tr("Timer"), &clock(st.t_total / 1000.0), 1.0, false);
     st.t_end = anim::now() + st.t_total;
@@ -3723,6 +3771,9 @@ fn timer_start(minutes: f64) {
 }
 fn timer_stop() {
     let st = s();
+    if POMODORO.swap(0, Ordering::Relaxed) != 0 {
+        crate::central::pause_banners(0);
+    }
     crate::isla_bridge::dismiss_timer();
     st.t_run = false;
     st.t_paused = false;
@@ -9964,6 +10015,10 @@ unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let st = s();
     let mut slot_box = b;
     slot_box.right -= if st.priv_ != 0 { 14.0 } else { 0.0 };
+    if crate::cafeina::ligada() {
+        sym(dc, br, "cup.and.saucer.fill", around(slot_box.right - 13.0, cy, 13.0, 12.0), ORANGE);
+        slot_box.right -= 20.0;
+    }
     if !t3_active() {
         let _ = draw_idle_slot(dc, br, slot_box, cy, true);
     }
@@ -10263,8 +10318,10 @@ unsafe fn draw_boring_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     let r = b.right - 12.0;
     let top = b.top + 8.0 - st.panel_scroll.clamp(0.0, layout.max_scroll);
     let rows = (st.shelf.len().max(1) + 5) / 6;
-    let share = rf(l, top, l + 106.0, top + 104.0);
-    let area = rf(l + 118.0, top, r, top + rows as f32 * 96.0 + 8.0);
+    // o painel tem a altura da coluna de bolhas: a área de soltar ocupa a sobra
+    let fim = (top + rows as f32 * 96.0 + 8.0).max(viewport.bottom - 4.0);
+    let share = rf(l, top, l + 106.0, fim);
+    let area = rf(l + 118.0, top, r, fim);
     let style = ui::d2d().CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: D2D1_DASH_STYLE_CUSTOM, dashOffset: 0.0 }, Some(&[10.0, 10.0])).ok();
     let ac = ui::accent();
     br.SetColor(&tinta(&if st.drag_in { col(ac.r, ac.g, ac.b, 0.9) } else { col(1.0, 1.0, 1.0, 0.1) }));
@@ -10272,17 +10329,18 @@ unsafe fn draw_boring_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if hover(HitId::BoringShelfShare, 0) { 0.22 } else { 0.10 })));
     dc.DrawRoundedRectangle(&comum::rr(share, 12.0, 12.0), br, 3.0, style.as_ref());
     br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.09)));
-    dc.FillEllipse(&ell(pt(l + 53.0, top + 36.0), 27.5, 27.5), br);
-    sym(dc, br, "square.and.arrow.up", around(l + 53.0, top + 36.0, 32.0, 32.0), WHITE);
+    let meio = (top + fim) / 2.0;
+    dc.FillEllipse(&ell(pt(l + 53.0, meio - 14.0), 27.5, 27.5), br);
+    sym(dc, br, "square.and.arrow.up", around(l + 53.0, meio - 14.0, 28.0, 28.0), WHITE);
     let selection = BORING_SHELF_SELECTION.lock().unwrap().clone();
     let selected_count = st.shelf.iter().filter(|p| selection.contains(p)).count();
     let share_label = if selected_count > 0 { format!("{} ({})", tr("Compartilhar"), selected_count) } else { tr("Compartilhar") };
-    text(dc, br, &share_label, &f.small_c, rf(l, top + 70.0, l + 106.0, top + 90.0), GRAY);
+    text(dc, br, &share_label, &f.small_c, rf(l, meio + 20.0, l + 106.0, meio + 40.0), GRAY);
     add_hit(HitId::BoringShelfShare, share, 0);
     let l = area.left;
     if st.shelf.is_empty() {
-        sym(dc, br, "tray.and.arrow.down.fill", around((l + r) / 2.0, top + 36.0, 28.0, 28.0), GRAY);
-        text(dc, br, &tr("Arraste arquivos para cá"), &f.small_c, rf(l, top + 56.0, r, top + 80.0), GRAY);
+        sym(dc, br, "tray.and.arrow.down.fill", around((l + r) / 2.0, meio - 14.0, 30.0, 30.0), GRAY);
+        text(dc, br, &tr("Arraste arquivos para cá"), &f.small_c, rf(l, meio + 12.0, r, meio + 34.0), GRAY);
     } else {
         let rt: ID2D1RenderTarget = dc.cast().unwrap();
         let width = (r - l - 16.0) / 6.0;
@@ -11099,9 +11157,11 @@ unsafe fn hub_card(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF,
     let bg = if hot { col(1.0, 1.0, 1.0, 0.095) } else { col(1.0, 1.0, 1.0, 0.052) };
     let bd = if hot { col(1.0, 1.0, 1.0, 0.19) } else { col(1.0, 1.0, 1.0, 0.09) };
     br.SetColor(&tinta(&bg));
-    dc.FillRoundedRectangle(&comum::rr(r, 14.0, 14.0), br);
+    // concêntrico com o canto do notch (24, a 12 da borda)
+    let rad = comum::material::raio_interno(26.0, 12.0).min((r.bottom - r.top) / 2.0);
+    dc.FillRoundedRectangle(&comum::rr(r, rad, rad), br);
     br.SetColor(&tinta(&bd));
-    dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), 13.5, 13.5), br, 0.9, None);
+    dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), rad - 0.5, rad - 0.5), br, 0.9, None);
 }
 
 unsafe fn draw_hub(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, t: f64) {
@@ -11277,8 +11337,17 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         let mx = gx - 28.0;
         sym(dc, br, "web.camera", around(mx, cy, 14.0, 14.0), if ilha_mirror::active() || hover(HitId::BoringMirror, 0) { WHITE } else { GRAY });
         add_hit(HitId::BoringMirror, around(mx, cy, 24.0, 24.0), 0);
+        // manter acordado: a xícara, com o que falta ao lado
+        let cx = mx - 28.0;
+        let on = crate::cafeina::ligada();
+        sym(dc, br, "cup.and.saucer.fill", around(cx, cy, 16.0, 15.0), if on { ORANGE } else if hover(HitId::Cafeina, 0) { WHITE } else { GRAY });
+        let falta = crate::cafeina::rotulo();
+        let fw = if falta.is_empty() { 0.0 } else { largura_texto(&falta, &f.small) + 4.0 };
+        text(dc, br, &falta, &f.small_r, rf(cx - 13.0 - fw, cy - 9.0, cx - 12.0, cy + 9.0), ORANGE);
+        add_hit(HitId::Cafeina, rf(cx - 13.0 - fw, cy - 12.0, cx + 12.0, cy + 12.0), 0);
+        let left = cx - 16.0 - fw;
         if st.has_battery && (0..=100).contains(&st.bat_pct) {
-            let bx = mx - 43.0;
+            let bx = left - 24.0;
             if bx - 30.0 > x {
                 mark_menu_status(STATUS_BATTERY);
                 let c = if st.bat_ac || st.bat_pct == 100 { GREEN } else if st.bat_pct <= 20 { RED } else { WHITE };
@@ -13264,6 +13333,17 @@ fn click_hit(h: Hit, p: Ponto) {
                 update();
             }
         }
+        HitId::Cafeina => {
+            if st.foto.is_none() {
+                crate::cafeina::proximo();
+                cafeina_mudou(false);
+            }
+        }
+        HitId::Pomodoro => {
+            if st.foto.is_none() {
+                pomodoro_comeca();
+            }
+        }
         HitId::BoringMirror => {
             if st.foto.is_none() {
                 if ilha_mirror::active() { stop_boring_mirror(); }
@@ -14446,7 +14526,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         crate::isla_bridge::dismiss_timer();
                         shell::sound(&px_som_timer()); // o som escolhido no Timer do painel
                         log!("ilha: timer concluído");
-                        if st.on {
+                        let fase = POMODORO.load(Ordering::Relaxed);
+                        if fase != 0 {
+                            let nova = fase + 1;
+                            pomodoro_fase(nova);
+                            if st.on {
+                                show_peek(Peek { title: pomodoro_nome(nova), sub: format!("Pomodoro · {} min", pomodoro_minutos(nova)), glyph: 0xE916, color: ORANGE, ..Default::default() }, 6000);
+                            }
+                        } else if st.on {
                             show_peek(Peek { title: tr("Timer concluído"), sub: clock(st.t_total / 1000.0), glyph: 0xE916, color: ORANGE, ..Default::default() }, 6000);
                         } else {
                             update();
@@ -15047,11 +15134,7 @@ fn vidro_k() -> f32 {
     }
 }
 fn vidro_tinta() -> Cor {
-    if ui::dark() || notch() {
-        col(0.08, 0.08, 0.09, 0.50)
-    } else {
-        col(0.10, 0.10, 0.11, 0.42)
-    }
+    comum::material::receita(comum::material::Material::Ilha, true).tinta
 }
 /// o contorno da forma (o mesmo do shape_ex) em pontos, para o recorte da janela de vidro; `d` recua a borda para dentro
 fn contorno_pts(p: RectF, rt: f32, rb: f32, d: f32) -> Vec<Ponto> {
@@ -15171,7 +15254,7 @@ fn vidro_pinta() {
     }
     if let Some(r) = v.peca {
         let pc = crate::backdrop::Piece { r, radius: 0.0, ..Default::default() };
-        crate::backdrop::set_pieces(v.back, wmax() * k, hmax() * k, &[pc], vidro_tinta(), 12.0);
+        crate::backdrop::set_pieces(v.back, wmax() * k, hmax() * k, &[pc], vidro_tinta(), comum::material::receita(comum::material::Material::Ilha, true).fosco);
     }
     // o vidro fica inteiro embaixo do preto: quem faz a troca é o preto do corpo da ilha (que anda no mesmo quadro)
     crate::backdrop::fade(v.back, if st.vid.x > 0.001 { st.a.x.clamp(0.0, 1.0) } else { 0.0 }, 1.0, 0.0, 0.0);

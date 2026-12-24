@@ -1002,13 +1002,14 @@ fn open_level(native: HWND, menu: HMENU, nr: RECT) {
         } else {
             let _ = DwmSetWindowAttribute(l.back, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const _, 4);
             // bem fosco e com tinta firme: o texto não pode disputar com o que está atrás
+            let m = comum::material::receita(comum::material::Material::Menu, dark);
             let pcs = [backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: menu_r() * l.scale, ..Default::default() }];
             if menu_glass_on() {
                 // a cor segue o tema (o texto segue o tema); o que esta atras so fecha o vidro: claro sobre escuro sai estourado (Discord: "bloom")
                 let lum = lum_atras(&RECT { left: x, top: y, right: x + wpx, bottom: y + hpx });
                 backdrop::set_menu(l.back, wpx as f32, hpx as f32, &pcs, clear_menu_tint(dark, lum), 4.0);
             } else {
-                backdrop::set_menu(l.back, wpx as f32, hpx as f32, &pcs, if dark { col(0.13, 0.13, 0.14, 0.62) } else { col(0.97, 0.97, 0.98, 0.66) }, 18.0);
+                backdrop::set_menu(l.back, wpx as f32, hpx as f32, &pcs, m.tinta, m.fosco);
             }
         }
         l.wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, w!("ShellMenuMac"), w!(""), WS_POPUP, x, y, wpx, hpx, None, None, hi, None).unwrap_or_default();

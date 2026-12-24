@@ -96,6 +96,15 @@ pub fn current() -> Style {
 pub fn liquid() -> bool {
     STYLE.get().liquid && !STYLE.get().reduce
 }
+/// a peça única de um painel, com a tinta e o raio (px) prontos: vidro real com o fosco mínimo do material, ou o fosco
+/// do compositor sem ele
+pub fn painel(h: HWND, w: f32, hgt: f32, raio: f32, tinta: Cor, fosco: f32) {
+    if crate::liquid::on() && real() {
+        set_pieces(h, w, hgt, &[Piece { r: rf(0.0, 0.0, w, hgt), radius: raio, ..Default::default() }], tinta, fosco);
+    } else {
+        set(h, w, hgt, raio, tinta);
+    }
+}
 /// vidro real ativo (captura das janelas + refração: backdrop_rg.rs)
 pub fn real() -> bool {
     STYLE.get().real && rg::active()
