@@ -1167,16 +1167,7 @@ unsafe fn paint_markup_bar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, da
     a().mbtns.push(MBtn { kind: 3, arg: 0, r: ok });
 }
 unsafe fn glass(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, dark: bool, r: RectF) {
-    let rad = (r.bottom - r.top) / 2.0;
-    for k in (1..=3).rev() {
-        let k = k as f32;
-        br.SetColor(&col(0.0, 0.0, 0.0, if dark { 0.10 } else { 0.035 }));
-        rt.FillRoundedRectangle(&rr(rf(r.left - k * 0.5, r.top + k * 0.6, r.right + k * 0.5, r.bottom + k * 1.1), rad + k, rad + k), br);
-    }
-    br.SetColor(&c2(dark, col(0.24, 0.24, 0.245, 1.0), col(0.985, 0.985, 0.985, 1.0)));
-    rt.FillRoundedRectangle(&rr(r, rad, rad), br);
-    br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.13), col(0.0, 0.0, 0.0, 0.09)));
-    rt.DrawRoundedRectangle(&rr(rf(r.left + 0.25, r.top + 0.25, r.right - 0.25, r.bottom - 0.25), rad - 0.25, rad - 0.25), br, 0.5, None);
+    comum::vidro::superficie(rt, br, r, (r.bottom - r.top) / 2.0, dark, comum::vidro::Estado::Repouso);
 }
 fn paint() {
     create_res();

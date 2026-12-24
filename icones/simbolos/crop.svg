@@ -1,0 +1,28 @@
+<svg width='98.00px' height='98.00px' xmlns='http://www.w3.org/2000/svg' version='1.1'>
+<g fill-rule='nonzero' transform='scale(1,-1) translate(0,-98.00)'>
+<path fill='black' stroke='black' fill-opacity='1.0' stroke-width='1.0' d='
+    M 71.00,19.00
+    L 19.00,19.00
+    L 19.00,71.00
+    L 3.00,71.00
+    L 3.00,79.00
+    L 19.00,79.00
+    L 19.00,95.00
+    L 27.00,95.00
+    L 27.00,79.00
+    L 79.00,79.00
+    L 79.00,27.00
+    L 95.00,27.00
+    L 95.00,19.00
+    L 79.00,19.00
+    L 79.00,3.00
+    L 71.00,3.00
+    Z
+    M 27.00,27.00
+    L 71.00,27.00
+    L 71.00,71.00
+    L 27.00,71.00
+    Z
+'/>
+</g>
+</svg>

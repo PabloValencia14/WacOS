@@ -264,7 +264,10 @@ const MEDIO_H: f32 = 158.0;
 const K_MEDIO_MENU: u64 = 0xA100_0000_0000_0050;
 /// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; com a ilha compacta/média/grande, cresce junto
 fn wmax() -> f32 {
-    if ia().grande {
+    if notch() && ia().grande {
+        // a câmera (160) e, dos dois lados para continuar centrado, a coluna das bolhas
+        BORING_OPEN_W + 160.0 + 2.0 * 34.0
+    } else if ia().grande {
         WMAX0.max(panel_w() + 38.0 + 40.0)
     } else if ia().medio {
         WMAX0.max(MEDIO_W + 38.0 + 40.0)
@@ -304,14 +307,22 @@ struct Spr {
 }
 impl Spr {
     fn step(&mut self, dt_ms: f32, response: f32, damping: f32, eps: f32) -> bool {
-        let wn = 6.283_185_3 / response;
-        let (k, c) = (wn * wn, 4.0 * std::f32::consts::PI * damping / response);
-        let mut left = dt_ms / 1000.0;
-        while left > 0.0 {
-            let h = left.min(0.002);
-            self.v += (-k * (self.x - self.t) - c * self.v) * h;
-            self.x += self.v * h;
-            left -= h;
+        // solução exata: o mesmo caminho a 60, 144 ou 240 Hz, e um quadro atrasado não muda a curva
+        let wn = std::f32::consts::TAU / response;
+        let dt = (dt_ms / 1000.0).max(0.0);
+        let (y, v) = (self.x - self.t, self.v);
+        if damping < 0.9999 {
+            let z = damping.max(0.0) * wn;
+            let wd = (wn * wn - z * z).sqrt();
+            let (sn, cs) = (wd * dt).sin_cos();
+            let e = (-z * dt).exp();
+            self.x = self.t + e * (y * cs + (v + z * y) / wd * sn);
+            self.v = e * (v * cs - (z * v + wn * wn * y) / wd * sn);
+        } else {
+            let c = v + wn * y;
+            let e = (-wn * dt).exp();
+            self.x = self.t + e * (y + c * dt);
+            self.v = e * (v - wn * c * dt);
         }
         if (self.x - self.t).abs() < eps && self.v.abs() < eps * 10.0 {
             self.x = self.t;
@@ -9787,6 +9798,7 @@ fn expanded_layout() -> ExpandedLayout {
     } else {
         expanded_natural_content_h()
     };
+    let content_h = if notch() && ia().grande { content_h.max(bolhas_conteudo_min()) } else { content_h };
     let viewport_h = content_h.min(expanded_max_viewport_h());
     ExpandedLayout { viewport_h, max_scroll: (content_h - viewport_h).max(0.0) }
 }
@@ -11241,41 +11253,11 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         return;
     }
     let system_hud = st.hud_on && matches!(st.hud, Hud::Vol | Hud::Bri);
-    let tabs = [
-        (TAB_HOME, "Início", "house.fill"), (TAB_SHELF, "Estante", "tray.fill"),
-        (TAB_FLOW, "Flow", "flow.logo"), (TAB_T3, "T3 Code", "bolt.fill"),
-        (TAB_CLAUDE, "Claude", "sparkles"),
-        (TAB_QUOTA, "Cuotas IA", "gauge.with.dots.needle.67percent"),
-        (TAB_CAPTURE, "Capture", "record.circle"),
-        (TAB_TIMER, "Timer", "timer"), (TAB_CLIP, "Copiados", "paperclip"),
-        (TAB_STATS, "Meu PC", "desktopcomputer"), (TAB_IA, "Conversa", "sparkles"),
-    ];
-    for (tab, label, icon) in tabs {
-        if tab == TAB_FLOW && !st.flow.available && !st.flow.running && st.tab != tab { continue; }
-        if tab == TAB_CLAUDE && !claude_on() { continue; }
-        if tab == TAB_QUOTA && !ia_uso_on() && st.tab != tab { continue; }
-        if tab == TAB_T3 && !st.t3.server_alive && st.t3.threads.is_empty() && st.tab != tab { continue; }
-        if tab == TAB_IA && !ia().on && st.tab != tab { continue; }
-        let named = !system_hud && matches!(tab, TAB_HOME | TAB_SHELF | TAB_FLOW | TAB_T3 | TAB_QUOTA | TAB_CAPTURE);
-        let label = if tab == TAB_CAPTURE { notch_text("Captura", "Capture", "Captura") } else if tab == TAB_QUOTA { notch_text("Cuotas", "Quotas", "Cuotas") } else { tr(label) };
-        let width = if named { (largura_texto(&label, &f.small) + 33.0).clamp(54.0, 92.0) } else { 28.0 };
-        let r = rf(x, cy - 13.0, x + width, cy + 13.0);
-        let on = st.tab == tab;
-        if on || hover(HitId::Tab, tab as i32) {
-            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if on { 0.16 } else { 0.07 })));
-            dc.FillRoundedRectangle(&comum::rr(r, 13.0, 13.0), br);
-        }
-        let c = if on { WHITE } else { GRAY };
-        let ic = around(if named { x + 13.0 } else { x + width / 2.0 }, cy, 13.0, 13.0);
-        if tab == TAB_FLOW { draw_flow_logo(dc, br, ic); } else { sym(dc, br, icon, ic, c); }
-        if named { text(dc, br, &label, &f.small, rf(x + 24.0, cy - 10.0, x + width - 3.0, cy + 10.0), c); }
-        if (tab == TAB_FLOW && st.flow.recording) || (tab == TAB_T3 && t3_active()) {
-            br.SetColor(&tinta(&if tab == TAB_FLOW { RED } else if st.t3.pending_requests > 0 { ORANGE } else { GREEN }));
-            dc.FillEllipse(&ell(pt(r.right - 4.0, r.top + 4.0), 2.4, 2.4), br);
-        }
-        add_hit(HitId::Tab, r, tab as i32);
-        x += width + 2.0;
-    }
+    // as seções são as bolhas da lateral (ilha_bolhas.rs); aqui fica o nome da ativa, ou da que está sob o ponteiro
+    let nome = nome_secao(if st.hover_hit == HitId::Tab { (st.hover_arg.max(0) as usize).min(TAB_N - 1) } else { st.tab });
+    let nome_w = largura_texto(&nome, &f.title) + 4.0;
+    text(dc, br, &nome, &f.title, rf(x + 2.0, cy - 10.0, x + 2.0 + nome_w, cy + 10.0), WHITE);
+    x += nome_w + 10.0;
     let gx = b.right - 24.0;
     let gr = around(gx, cy, 24.0, 24.0);
     sym(dc, br, "gearshape.fill", around(gx, cy, 14.0, 14.0), if hover(HitId::Gear, 0) { WHITE } else { GRAY });
@@ -12591,7 +12573,8 @@ fn rgn_alvo() -> RECT {
     let k = sc();
     let p = shape_rect();
     let m = if notch() && st.theme != Theme::Leopard { 1.0 } else { 4.0 };
-    let r = RECT { left: ((p.left - m) * k).floor() as i32, top: ((p.top - m).max(0.0) * k).floor() as i32, right: ((p.right + m) * k).ceil() as i32, bottom: ((p.bottom + m) * k).ceil() as i32 };
+    let esq = bolhas_faixa().map_or(p.left, |f| f.left.min(p.left));
+    let r = RECT { left: ((esq - m) * k).floor() as i32, top: ((p.top - m).max(0.0) * k).floor() as i32, right: ((p.right + m) * k).ceil() as i32, bottom: ((p.bottom + m) * k).ceil() as i32 };
     if st.a.x < 0.05 && st.a.t == 0.0 {
         return RECT::default(); // sumindo: o clique já passa
     }
@@ -12603,12 +12586,24 @@ fn set_region() {
         return;
     }
     let r = rgn_alvo();
-    if r == st.rgn {
+    // com as bolhas: o corpo e a coluna delas, sem cobrir a barra de menus nem a mesa em volta
+    let k = sc();
+    let faixa = if r == RECT::default() { None } else { bolhas_faixa() };
+    let coluna = faixa.map_or(RECT::default(), |f| RECT { left: (f.left * k).floor() as i32, top: (f.top * k).floor() as i32, right: (f.right * k).ceil() as i32, bottom: (f.bottom * k).ceil() as i32 });
+    if r == st.rgn && coluna == bolhas().faixa {
         return;
     }
     st.rgn = r;
+    bolhas().faixa = coluna;
     unsafe {
-        SetWindowRgn(st.wnd, CreateRectRgn(r.left, r.top, r.right, r.bottom), false);
+        use comum::windows::Win32::Graphics::Gdi::{CombineRgn, DeleteObject, RGN_OR};
+        let g = CreateRectRgn(if faixa.is_some() { ((shape_rect().left - 1.0) * k).floor() as i32 } else { r.left }, r.top, r.right, r.bottom);
+        if faixa.is_some() {
+            let c = CreateRectRgn(coluna.left, coluna.top, coluna.right, coluna.bottom);
+            CombineRgn(g, g, c, RGN_OR);
+            let _ = DeleteObject(c);
+        }
+        SetWindowRgn(st.wnd, g, false);
     }
 }
 fn paint() {
@@ -12733,6 +12728,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     if wacos_open {
         fill = hexcor(0x111417, 1.0);
     }
+    bolhas().cor = fill;
     // o tema Claro: daqui para baixo, com o painel grande aberto, as cores passam pela tinta clara
     LUZ.store(!notch() && visual_ilha() == 4 && st.mode == Mode::Open && ia().grande, std::sync::atomic::Ordering::Relaxed);
     br.SetColor(&tinta(&fill));
@@ -12849,6 +12845,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
             dc.DrawGeometry(&g, &br, px1, None);
         }
     }
+    draw_bolhas(dc, &br, alpha);
 }
 // One timing sample per shell launch. Record no media or calendar content.
 fn sample_card_frame(start: f64, end: f64) {
@@ -12909,6 +12906,7 @@ fn frame() {
     moving |= st.rb.step(dt, resp, damp, 0.05);
     // saindo por cima, some um pouco depois de subir; voltando, desce com um quique leve
     let saindo = st.sobe.t > 0.5;
+    moving |= bolhas_passo(dt, now);
     moving |= st.a.step(dt, if saindo { 0.34 } else { 0.25 }, 1.0, 0.004);
     moving |= if saindo { st.sobe.step(dt, 0.32, 1.0, 0.002) } else { st.sobe.step(dt, 0.45, 0.78, 0.002) };
     // o vidro entra junto com a forma abrindo e sai junto com ela fechando (sem quique: é só a troca do fundo)
@@ -15871,6 +15869,12 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
             st.tab = TAB_CLIP;
             st.clips = VecDeque::from(["Example clipboard entry".into(), "Another example clipboard entry".into()]);
         }
+        "boring-bubbles" => {
+            // no meio da troca: a do Início se soltando e a do Timer sendo puxada
+            st.m = musica();
+            st.open_on = true;
+            *BOLHAS_FOTO.get() = Some((TAB_HOME, TAB_CAPTURE, 0.62));
+        }
         "boring-hud-open" => {
             st.m = musica();
             st.open_on = true;
@@ -15973,6 +15977,7 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
 
 // ---- o painel: chat, memória, timer, copiados, Meu PC, Início, edição do campo e molas
 include!("ilha_painel.rs");
+include!("ilha_bolhas.rs");
 
 include!("ilha_claude_ui.rs");
 include!("ilha_ia_uso_ui.rs");

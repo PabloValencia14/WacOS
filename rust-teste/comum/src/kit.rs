@@ -118,20 +118,9 @@ unsafe fn contorno(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: RectF, 
     rt.DrawRoundedRectangle(&rr(r, rad, rad), br, larg, None);
 }
 
-/// o botão redondo de vidro (sombra em três camadas, fundo claro/escuro, fio fino). Usado pelo `Botao` e por
-/// `app2d::glass_button`.
+/// o botão redondo de vidro, a mesma peça de `app2d::glass_button`
 pub unsafe fn vidro_botao(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: RectF, escuro: bool, hot: bool, rad: f32) {
-    for k in (1..=3).rev() {
-        let k = k as f32;
-        cheio(rt, br, rf(r.left - k * 0.5, r.top + k * 0.6, r.right + k * 0.5, r.bottom + k * 1.1), col(0.0, 0.0, 0.0, if escuro { 0.10 } else { 0.035 }), rad + k);
-    }
-    let v = if hot { 0.95 } else { 0.985 };
-    let mut c = if escuro { col(0.24, 0.24, 0.245, 1.0) } else { col(v, v, v, 1.0) };
-    if escuro && hot {
-        c = col(0.29, 0.29, 0.295, 1.0);
-    }
-    cheio(rt, br, r, c, rad);
-    contorno(rt, br, rf(r.left + 0.25, r.top + 0.25, r.right - 0.25, r.bottom - 0.25), if escuro { col(1.0, 1.0, 1.0, 0.13) } else { col(0.0, 0.0, 0.0, 0.09) }, rad - 0.25, 0.5);
+    vidro::superficie(rt, br, r, rad, escuro, if hot { vidro::Estado::Ponteiro } else { vidro::Estado::Repouso });
 }
 
 /// desenha um botão (o texto centralizado, o fundo conforme o papel e o estado)
@@ -269,10 +258,22 @@ struct Anim {
 }
 thread_local! {
     static ANIMS: std::cell::RefCell<std::collections::HashMap<u64, Anim>> = std::cell::RefCell::new(std::collections::HashMap::new());
-    static ANIMANDO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 const DURACAO_MS: f32 = 320.0;
-const TIMER_ANIM: usize = 0x4B17;
+/// Reduzir movimento (reduzir_movimento=1): o destaque troca de lugar sem deslizar
+fn sem_movimento() -> bool {
+    thread_local! {
+        static LIDO: std::cell::Cell<Option<(std::time::Instant, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    LIDO.with(|c| match c.get() {
+        Some((t, v)) if t.elapsed().as_millis() < 1000 => v,
+        _ => {
+            let v = crate::ajustes::setting("reduzir_movimento", "0") == "1";
+            c.set(Some((std::time::Instant::now(), v)));
+            v
+        }
+    })
+}
 
 fn suave(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -287,14 +288,6 @@ fn entre(de: RectF, para: RectF, t: f32) -> RectF {
     let l = |a: f32, b: f32, k: f32| a + (b - a) * k;
     RectF { left: l(de.left, para.left, el), right: l(de.right, para.right, er), top: l(de.top, para.top, t), bottom: l(de.bottom, para.bottom, t) }
 }
-unsafe extern "system" fn tick_anim(_: windows::Win32::Foundation::HWND, _: u32, _: usize, _: u32) {
-    use windows::Win32::UI::WindowsAndMessaging::KillTimer;
-    if !ANIMANDO.with(|a| a.get()) {
-        let _ = KillTimer(app2d::wnd(), TIMER_ANIM);
-    }
-    app2d::invalidate();
-}
-
 /// o destaque que desliza até o item selecionado. `id` separa uma tira da outra (qualquer número fixo por tira);
 /// `alvo` é o retângulo do item selecionado agora. A primeira vez aparece parado; depois, cada troca anima sozinha
 /// (o kit agenda os redesenhos). Chame antes de desenhar o texto dos itens.
@@ -306,6 +299,10 @@ pub fn destaque_animado(id: u64, alvo: RectF, cor: Cor, raio: f32) {
         let t = (agora - e.t0).as_secs_f32() * 1000.0 / DURACAO_MS;
         let atual = if t >= 1.0 { e.para } else { entre(e.de, e.para, t) };
         let mudou = (alvo.left - e.para.left).abs() > 0.5 || (alvo.right - e.para.right).abs() > 0.5 || (alvo.top - e.para.top).abs() > 0.5 || (alvo.bottom - e.para.bottom).abs() > 0.5;
+        if mudou && sem_movimento() {
+            e.para = alvo;
+            return alvo;
+        }
         if mudou {
             e.de = atual;
             e.para = alvo;
@@ -314,18 +311,11 @@ pub fn destaque_animado(id: u64, alvo: RectF, cor: Cor, raio: f32) {
         }
         atual
     });
-    let ainda = ANIMS.with(|m| m.borrow().get(&id).map(|e| (agora - e.t0).as_secs_f32() * 1000.0 < DURACAO_MS).unwrap_or(false));
+    let desliza = ANIMS.with(|m| m.borrow().get(&id).map(|e| (agora - e.t0).as_secs_f32() * 1000.0 < DURACAO_MS).unwrap_or(false));
     fill(r, cor, raio);
-    if ainda {
-        ANIMANDO.with(|a| a.set(true));
-        unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-            if !app2d::wnd().0.is_null() {
-                SetTimer(app2d::wnd(), TIMER_ANIM, 16, Some(tick_anim));
-            }
-        }
-    } else {
-        ANIMANDO.with(|a| a.set(false));
+    if desliza {
+        // o próximo quadro logo depois deste: o EndDraw espera o vsync, então a animação anda na taxa da tela
+        app2d::invalidate();
     }
 }
 
@@ -373,10 +363,9 @@ pub fn campo_busca(r: RectF, texto: &str, aviso: &str, foco: bool) {
 pub fn cartao(r: RectF, raio: f32) {
     let escuro = dark();
     if crate::tema::vidro() {
-        app2d::glass_field(r, escuro);
-        fill(r, if escuro { col(1.0, 1.0, 1.0, 0.04) } else { col(1.0, 1.0, 1.0, 0.5) }, raio);
-    } else {
-        fill(r, if escuro { col(1.0, 1.0, 1.0, 0.06) } else { col(1.0, 1.0, 1.0, 0.8) }, raio);
+        unsafe { vidro::superficie(rt(), br(), r, raio, escuro, vidro::Estado::Repouso) };
+        return;
     }
+    fill(r, if escuro { col(1.0, 1.0, 1.0, 0.06) } else { col(1.0, 1.0, 1.0, 0.8) }, raio);
     stroke_rect(inflate(r, -0.5), if escuro { col(1.0, 1.0, 1.0, 0.08) } else { col(0.0, 0.0, 0.0, 0.08) }, raio, 1.0);
 }
