@@ -1633,6 +1633,9 @@ pub fn refresh_after_session_change() {
             // a última faixa recebida e evita deixar a posição anterior presa indefinidamente.
             log!("área de trabalho: fim da espera do Dock; aplicando a faixa atual");
             apply_work_area();
+            // The final geometry may already match, while FancyZones still holds
+            // the layout computed before Explorer and the Dock settled.
+            std::thread::spawn(|| notify_fancyzones_work_area(true));
         }
     }
     let h = msg();
@@ -1651,6 +1654,23 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
         }
     }
     desired_work_area_for(hm)
+}
+// Explorer can publish its taskbar reservation after WacOS hides it at login.
+// Match the actual rectangle on this monitor, excluding our own tray proxy.
+unsafe fn hidden_taskbar_reservation(hm: HMONITOR, bounds: RECT, work: RECT) -> bool {
+    let mut h = HWND::default();
+    loop {
+        h = FindWindowExW(None, h, w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
+        if h.0.is_null() { return false; }
+        let mut r = RECT::default();
+        if !IsWindowVisible(h).as_bool() && !apps::is_shell_window(h)
+            && MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == hm
+            && GetWindowRect(h, &mut r).is_ok()
+            && r.left == bounds.left && r.right == bounds.right
+            && r.bottom == bounds.bottom && r.top == work.bottom {
+            return true;
+        }
+    }
 }
 fn desired_work_area_for(hm: HMONITOR) -> RECT {
     unsafe {
@@ -1761,7 +1781,8 @@ fn desired_work_area_for(hm: HMONITOR) -> RECT {
         if mydock || crate::tray::app_bars().is_empty() {
             let cur = mi.rcWork;
             let m = mi.rcMonitor;
-            if cur.bottom < m.bottom && cur.bottom > m.top + 200 {
+            if cur.bottom < m.bottom && cur.bottom > m.top + 200
+                && (mydock || !hidden_taskbar_reservation(hm, m, cur)) {
                 want.bottom = want.bottom.min(cur.bottom);
             }
             if cur.top > m.top && cur.top < m.bottom - 200 {
@@ -1945,7 +1966,7 @@ fn notify_fancyzones_work_area(force: bool) {
         // This hidden window is excluded from the visible maximized-window pass.
         // Clear the error first because a timeout need not set it.
         SetLastError(WIN32_ERROR(0));
-        let sent = SendMessageTimeoutW(window, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0), SMTO_ABORTIFHUNG, 200, None).0 != 0;
+        let sent = SendMessageTimeoutW(window, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0), SMTO_ABORTIFHUNG, 3000, None).0 != 0;
         let error = GetLastError();
         {
             let mut state = FANCY_ZONES_NOTIFICATION.lock().unwrap();
@@ -2185,16 +2206,34 @@ fn ensure_screenshot() {
     });
 }
 /// 3 tela inteira, 4 região/janela, 5 barra de ferramentas; clip = Ctrl seguro
+pub(crate) fn start_windows_video() {
+    // Let the initiating chord finish before sending Windows its recording shortcut.
+    for _ in 0..100 {
+        if ![VK_LWIN,VK_RWIN,VK_CONTROL,VK_MENU,VK_SHIFT,VIRTUAL_KEY(82)].into_iter().any(down_now) {
+            for key in [VK_LWIN.0 as u32, VK_SHIFT.0 as u32, 82] { inject(key,false); }
+            for key in [82, VK_SHIFT.0 as u32, VK_LWIN.0 as u32] { inject(key,true); }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
 pub(crate) fn screenshot(kind: i32, clip: bool) {
-    if matches!(kind, 5 | 21) && ilha::capture_toolbar(clip, kind == 21) {
+    if kind == 21 { capture_request(13,0); return; }
+    if kind == 5 && ilha::capture_toolbar(clip, false) {
         return;
     }
-    capture_request(if kind == 21 { 13 } else { kind }, clip as isize);
+    capture_request(kind, clip as isize);
 }
 pub(crate) fn capture_action(kind: i32, microphone: bool, system_audio: bool) {
     capture_request(kind, ((microphone as isize) << 1) | ((system_audio as isize) << 2));
 }
 pub(crate) fn capture_request(kind: i32, flags: isize) {
+    if matches!(kind,13..=15) {
+        ilha::close_capture_toolbar();
+        crate::native_video::start(msg());
+        return;
+    }
+    if matches!(kind,16..=18) { crate::native_video::action(kind); return; }
     unsafe {
         let m = RegisterWindowMessageW(w!("SequoiaCaptura"));
         if let Ok(w_) = FindWindowW(w!("SequoiaCapturaMsg"), None) {
@@ -2423,6 +2462,7 @@ pub(crate) fn check_fullscreen() {
     }
 }
 unsafe fn redirect_native_snip(h: HWND) -> bool {
+    if crate::native_video::active() { return false; }
     if !CAPTURA_EXE.load(Ordering::Relaxed) || !ilha::can_redirect_native_snip()
         || h.is_invalid() || shell::class_name(h) != "XamlWindow" || !IsWindowVisible(h).as_bool()
     {
@@ -3054,6 +3094,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         ilha::captura(w_.0 != 0);
         return LRESULT(0);
     }
+    if m == reg_msg("WacOSNativeVideo") { capture_request(13,0); return LRESULT(0); }
     if m == reg_msg("ShellCapturaGravacao") {
         ilha::capture_recording_changed(w_.0 as u8, l.0 as u32);
         return LRESULT(0);

@@ -169,7 +169,7 @@ static WAKE_LOCK: Mutex<()> = Mutex::new(());
 static WAKE_CV: std::sync::Condvar = std::sync::Condvar::new();
 
 pub fn ligado() -> bool {
-    shell::setting("ilha_ia_uso", "1") == "1"
+    shell::setting("ilha_ia_uso", "1") == "1" || shell::setting("barra_ia", "0") == "1"
 }
 pub fn refresh_now() {
     FORCE_REFRESH.store(true, Ordering::Release);

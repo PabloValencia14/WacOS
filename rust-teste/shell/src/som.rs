@@ -583,7 +583,7 @@ pub(crate) unsafe fn make_glass(g: &mut Glass, hi: HINSTANCE, cls: PCWSTR, proc_
         let _ = DestroyWindow(g.back);
         g.back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, w!("ShellSomFundo"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None).unwrap_or_default();
         corner = 2;
-        ui::acrylic(g.back, if ui::dark() { 0x6020_1E1E } else { 0x70F4_F4F4 });
+        ui::acrylic(g.back, if backdrop::panel_dark() { 0x6020_1E1E } else { 0x70F4_F4F4 });
     }
     let c1: u32 = 1;
     let none: u32 = 0xFFFF_FFFE;
@@ -601,7 +601,7 @@ pub(crate) fn glass_shape(g: &Glass, wpx: i32, hpx: i32, rpx: f32, tint: Cor, op
         return;
     }
     if liquid::on() && backdrop::real() {
-        backdrop::set_pieces(g.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: rpx, ..Default::default() }], tint, 16.0);
+        backdrop::set_pieces(g.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: rpx, ..Default::default() }], backdrop::surface_tint(true), backdrop::PANEL_FROST);
     } else {
         backdrop::set(g.back, wpx as f32, hpx as f32, rpx, tint);
     }
@@ -642,7 +642,7 @@ pub(crate) fn tinta_sequoia(escuro: bool) -> Cor {
     }
 }
 pub(crate) fn colors() -> Pal {
-    if ui::dark() {
+    if backdrop::panel_dark() {
         return Pal { tint: if liquid::on() { col(0.13, 0.13, 0.14, 0.62) } else { tinta_sequoia(true) }, text: col(1.0, 1.0, 1.0, 0.92), text2: col(1.0, 1.0, 1.0, 0.48), sep: col(1.0, 1.0, 1.0, 0.12), hover: col(1.0, 1.0, 1.0, 0.10), track: col(1.0, 1.0, 1.0, 0.18), circle: col(1.0, 1.0, 1.0, 0.16), circle_glyph: col(1.0, 1.0, 1.0, 0.88) };
     }
     Pal {
@@ -758,7 +758,7 @@ unsafe fn shadow(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, k: RectF, r
 unsafe fn slider(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal, v: f32) {
     let st = s();
     let cy = SL_Y;
-    let dark = ui::dark();
+    let dark = backdrop::panel_dark();
     let tr_ = track_r();
     sym(dc, br, "speaker.fill", rf(12.0, cy - 5.5, 24.0, cy + 5.5), p.text2);
     sym(dc, br, "speaker.wave.3.fill", rf(tr_ + 8.0, cy - 6.0, tr_ + 26.0, cy + 6.0), p.text2);
@@ -819,7 +819,7 @@ unsafe fn paint_menu_on(dc: &ID2D1DeviceContext, fade: f32) {
     let st = s();
     let (mw_, h, r) = (mw(), menu_h(), menu_r());
     let p = colors();
-    let dark = ui::dark();
+    let dark = backdrop::panel_dark();
     let tf = tfs();
     let Ok(br) = dc.CreateSolidColorBrush(&p.text, None) else { return };
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
@@ -913,14 +913,15 @@ fn paint_menu() {
     // abre com a mesma animação curta dos outros painéis da barra (Wi-Fi, Bateria, Tempo). Ela tinha sido desligada
     // porque o painel parecia abrir, fechar e abrir de novo; a causa era a janela aparecer antes do primeiro quadro, e
     // isso já está resolvido: o primeiro quadro (transparente) é desenhado antes de a janela aparecer
-    let mo = anim::panel_in(anim::now() - st.open_at);
+    let elapsed = anim::now() - st.open_at;
+    let mo = anim::panel_in(elapsed);
     let Some(dc) = ui::gpu_begin(&mut st.m.s, wpx, hpx, k) else { return };
     unsafe { paint_menu_on(&dc, mo.fade) };
     ui::gpu_end(&mut st.m.s);
     if st.foto {
         return;
     }
-    ui::gpu_scale(&st.m.s, mo.scale, wpx as f32 / 2.0, 0.0);
+    backdrop::panel_motion(st.m.back, &st.m.s, mo.scale, wpx as f32 / 2.0, k, elapsed);
     glass_shape(&st.m, wpx, hpx, menu_r() * k, colors().tint, mo.fade, mo.scale, wpx as f32 / 2.0, 0.0);
 }
 /// lente do Tahoe: aproxima a pressão do alvo e solta o esticão; true enquanto ainda mexe
@@ -1198,7 +1199,7 @@ fn sc_hud() -> f32 {
 unsafe fn paint_hud_on(dc: &ID2D1DeviceContext, fade: f32, scale: f32, cx: f32, cy: f32, tint: Cor) {
     let st = s();
     let (ww, hh, r) = (hud_w(), hud_h(), if st.hud_tahoe { PILL_R } else { SQ_R });
-    let dark = ui::dark();
+    let dark = backdrop::panel_dark();
     let p = colors();
     let Ok(br) = dc.CreateSolidColorBrush(&p.text, None) else { return };
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
@@ -1342,7 +1343,7 @@ fn paint_hud() {
             scale *= 0.96 + 0.04 * f;
         }
     }
-    let dark = ui::dark();
+    let dark = backdrop::panel_dark();
     let (cx, cy) = if st.hud_tahoe { (ww * 0.7, 0.0) } else { (ww / 2.0, hh / 2.0) }; // centro da escala (Tahoe: perto do ícone)
     let tint = if st.hud_tahoe {
         if dark {
@@ -1591,6 +1592,7 @@ pub fn toggle(icon: RECT) {
     unsafe {
         let _ = SetWindowPos(st.m.back, HWND_TOPMOST, x, y, w_, h, SWP_NOACTIVATE);
         let _ = SetWindowPos(st.m.wnd, HWND_TOPMOST, x, y, w_, h, SWP_NOACTIVATE);
+        backdrop::prepare_panel(st.m.back);
     }
     paint_menu();
     glass_place(&st.m, x, y, w_, h, true);

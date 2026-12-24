@@ -2179,9 +2179,7 @@ fn launch(i: usize) {
     st.novos.remove(&st.all[i].parsing.to_lowercase());
     if st.all[i].proprio {
         // app nosso sem atalho: o exe direto
-        unsafe {
-            ShellExecuteW(None, w!("open"), &HSTRING::from(st.all[i].parsing.as_str()), None, None, SW_SHOWNORMAL);
-        }
+        shell::abrir_simples(&st.all[i].parsing, "");
         log!("launchpad: abrindo {}", st.all[i].name);
         close();
         return;
@@ -2192,19 +2190,7 @@ fn launch(i: usize) {
         close();
         return;
     }
-    unsafe {
-        let tw = wz(&target);
-        let mut pidl = std::ptr::null_mut();
-        if SHParseDisplayName(pc(&tw), None, &mut pidl, 0, None).is_ok() {
-            let pasta = wz(&shell::pasta_do_app(&target)); // jogos que só abrem da pasta deles (issue #38)
-            let mut se = SHELLEXECUTEINFOW { cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_IDLIST, lpIDList: pidl as *mut _, nShow: SW_SHOWNORMAL.0, ..Default::default() };
-            if pasta.len() > 1 {
-                se.lpDirectory = pc(&pasta);
-            }
-            let _ = ShellExecuteExW(&mut se);
-            CoTaskMemFree(Some(pidl as *const _));
-        }
-    }
+    shell::abrir(None, &target, "", &shell::pasta_do_app(&target), SW_SHOWNORMAL);
     close();
 }
 fn lp_pt(l: LPARAM) -> Ponto {

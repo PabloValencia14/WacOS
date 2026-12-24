@@ -1860,9 +1860,7 @@ pub fn launch_no_occlusion(target: &str, args: &str, exe_hint: &str) -> bool {
     if !args.is_empty() {
         all += &format!(" {args}");
     }
-    let (ew, aw, dw_) = (wz(&exe), wz(&all), wz(&dir));
-    let r = unsafe { ShellExecuteW(None, w!("open"), pc(&ew), pc(&aw), if dir.is_empty() { PCWSTR::null() } else { pc(&dw_) }, SW_SHOWNORMAL) };
-    if r.0 as isize <= 32 {
+    if !comum::explorer_launch::open(&exe, &all, &dir, "open", 1) {
         return false;
     }
     log!("abrindo sem oclusão (miniatura viva no Mission Control): {exe} {all}");
@@ -2333,9 +2331,9 @@ fn launch_now(mut a: App, args: &str) {
     } else {
         String::new()
     };
-    let (lw2, aw, dw) = (wz(&alvo), wz(args), wz(&pasta));
-    unsafe {
-        ShellExecuteW(None, w!("open"), pc(&lw2), if args.is_empty() { PCWSTR::null() } else { pc(&aw) }, if pasta.is_empty() { PCWSTR::null() } else { pc(&dw) }, SW_SHOWNORMAL);
+    if !comum::explorer_launch::open(&alvo, args, &pasta, "open", 1) {
+        log!("dock: desktop launch failed for {}", a.name);
+        return;
     }
     log!("dock: abrindo {}", a.name);
 }

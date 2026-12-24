@@ -353,12 +353,8 @@ fn open_terminal_here(dir: &str, cmd: bool) {
     if term.exists() {
         shell_open(&term.to_string_lossy(), Some(&format!("{}--pasta \"{arg}\"", if cmd { "--cmd " } else { "" })));
     } else {
-        use comum::windows::Win32::UI::Shell::ShellExecuteW;
-        let d = wz(&dir);
-        let (f, a) = if cmd { (wz("cmd.exe"), None) } else { (wz("powershell.exe"), Some(wz("-NoExit"))) };
-        unsafe {
-            ShellExecuteW(None, comum::windows::core::w!("open"), pc(&f), a.as_ref().map(|v| pc(v)).unwrap_or(comum::windows::core::PCWSTR::null()), pc(&d), SW_SHOWNORMAL);
-        }
+        let (file, args) = if cmd { ("cmd.exe", "") } else { ("powershell.exe", "-NoExit") };
+        comum::explorer_launch::open(file, args, &dir, "open", 1);
     }
 }
 fn go_accept() {

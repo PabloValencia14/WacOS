@@ -257,13 +257,7 @@ pub fn tem_arg(nome: &str) -> bool {
 
 /// ShellExecuteW(nullptr, "open", arquivo, params, nullptr, SW_SHOWNORMAL)
 pub fn shell_open(arquivo: &str, params: Option<&str>) -> bool {
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let f = wz(arquivo);
-    let p = params.map(wz);
-    let op = wz("open");
-    let r = unsafe { ShellExecuteW(None, pc(&op), pc(&f), p.as_ref().map(|v| pc(v)).unwrap_or(PCWSTR::null()), PCWSTR::null(), SW_SHOWNORMAL) };
-    r.0 as isize > 32
+    crate::explorer_launch::open(arquivo, params.unwrap_or_default(), "", "open", 1)
 }
 
 /// Texto na área de transferência (CF_UNICODETEXT)

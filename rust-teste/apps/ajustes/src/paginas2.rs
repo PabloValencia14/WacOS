@@ -479,6 +479,29 @@ pub fn central_controle() -> Page {
 }
 
 // ================= Barra de Menus (os grupos dela, embaixo dos módulos da Central de Controle)
+thread_local! { static BAR_DISPLAY: std::cell::RefCell<String> = Default::default(); }
+fn bar_display_page() -> Page {
+    let selected = BAR_DISPLAY.with(|v| v.borrow().clone());
+    let mut p = Page::default();
+    for display in comum::bar_profiles::connected() {
+        let (dev, name) = (display.key, display.name);
+        if display.primary || dev.is_empty() || dev != selected { continue; }
+        let mut rows = Vec::new();
+        for (key, label) in [("barra_ia","Uso de IA"),("clock","Relógio"),("barra_clima","Tempo"),("barra_som","Som"),("barra_bateria","Bateria"),("barra_wifi","Wi-Fi"),("barra_bluetooth","Bluetooth"),("barra_foco","Foco"),("barra_teclado","Teclado"),("barra_teclado_toque","Teclado de toque"),("barra_spotlight","Spotlight"),("barra_siri","Siri"),("lyrics","Letra da música"),("tray","Ícones de aplicativos"),("barra_cpu","CPU"),("barra_gpu","GPU"),("barra_memoria","Memória"),("barra_disco","SSD"),("barra_rede","Rede")] {
+            let read = dev.clone();
+            let write = dev.clone();
+            rows.push(toggle(label, move || setting(&read, "").split('|').any(|x| x == key), move |on| {
+                let old = setting(&write, "");
+                let mut ids: Vec<_> = old.split('|').filter(|x| !x.is_empty() && *x != key).collect();
+                if on { ids.push(key); }
+                set_setting(&write, &ids.join("|"));
+            }, ""));
+        }
+        p.groups.push(g(rows, &name, ""));
+    }
+    if p.groups.is_empty() { return barra_menus(); }
+    p
+}
 fn barra_menus() -> Page {
     let mut p = Page::default();
     // issue #179 (PR #187): a barra pode sair de vez (para usar outra, como a YASB). Como na Ilha Dinâmica, o resto
@@ -593,6 +616,25 @@ fn barra_menus() -> Page {
     // o tempo na barra de menus (pedido do Discord; desligado por padrão), com os dados do widget Tempo
     p.groups.push(g(vec![with_icon(toggle("Tempo", is1("barra_clima", "0"), flag_set("barra_clima"), ""), 0xE753, C_BLUE), with_icon(toggle("Ícones coloridos no painel", not0("clima_painel_cor", "1"), flag_set("clima_painel_cor"), ""), 0xE790, C_GRAY)], "Tempo na Barra de Menus", "Mostra o tempo e a temperatura de agora na barra de menus, no local do app Tempo. Clique para abrir o Tempo."));
     // uso do Claude Code e do Codex, lido dos logs deles no PC; desligado por padrão. As outras opções só valem com ele
+    let mut displays = Vec::new();
+    for display in comum::bar_profiles::connected() {
+        let (dev, name) = (display.key, display.name);
+        if display.primary {
+            displays.push(value_s(crate::navigation::local("Primary", "Principal", "Principal"), &name));
+            continue;
+        }
+        if dev.is_empty() {
+            displays.push(value_s(&name, crate::navigation::local("Unavailable", "No disponible", "Indisponível")));
+            continue;
+        }
+        let title = name.clone();
+        displays.push(link(&name, move || {
+            BAR_DISPLAY.with(|v| *v.borrow_mut() = dev.clone());
+            push_page(&title, bar_display_page);
+        }, 0xE7F4, C_GRAY));
+    }
+    p.groups.push(g(displays, crate::navigation::local("Items by display","Elementos por monitor","Itens por monitor"), crate::navigation::local("General settings apply to the primary display.", "Los ajustes generales se aplican al monitor principal.", "Os ajustes gerais se aplicam ao monitor principal.")));
+    if setting("ilha_ia_uso","1") == "1" && setting("ilha","0") == "1" { return p; }
     let ia_on = setting("barra_ia", "0") == "1";
     let ia_estilo = with_icon(popup("Modo de exibição", &["Texto completo", "Texto em porcentagem", "Texto compacto", "Anel de progresso", "Barra de progresso"], || match setting("barra_ia_estilo", "nomes").as_str() {
         "porcentagens" => 1,
@@ -639,8 +681,15 @@ pub fn ilha_dinamica() -> Page {
             _ => 0,
         }, |i| set_setting("ilha_bateria_local", match i { 1 => "notch", 2 => "barra", _ => "auto" })));
         if setting("ilha_estilo", "notch") == "notch" {
-            let idle_contents = ["Off", "Weather", "Battery", "Sound", "Brightness", "CPU"];
-            ilha.push(popup("Idle content on the left", &idle_contents, || match setting("ilha_repouso_esquerda", if is1("ilha_idle_weather", "1")() { "clima" } else { "off" }).as_str() {
+            let idle_contents = [
+                crate::navigation::local("Off", "Desactivado", "Desligado"),
+                crate::navigation::local("Weather", "Tiempo", "Tempo"),
+                crate::navigation::local("Battery", "Batería", "Bateria"),
+                crate::navigation::local("Sound", "Sonido", "Som"),
+                crate::navigation::local("Brightness", "Brillo", "Brilho"),
+                "CPU",
+            ];
+            ilha.push(popup(crate::navigation::local("Idle content on the left", "Contenido en reposo a la izquierda", "Conteúdo em repouso à esquerda"), &idle_contents, || match setting("ilha_repouso_esquerda", if is1("ilha_idle_weather", "1")() { "clima" } else { "off" }).as_str() {
                 "clima" | "tempo" => 1,
                 "bateria" => 2,
                 "som" => 3,
@@ -648,7 +697,7 @@ pub fn ilha_dinamica() -> Page {
                 "cpu" => 5,
                 _ => 0,
             }, |i| set_setting("ilha_repouso_esquerda", match i { 1 => "clima", 2 => "bateria", 3 => "som", 4 => "brilho", 5 => "cpu", _ => "off" })));
-            ilha.push(popup("Idle content on the right", &idle_contents, || match setting("ilha_repouso_direita", if is1("ilha_idle_pc_battery", "1")() { "bateria" } else { "off" }).as_str() {
+            ilha.push(popup(crate::navigation::local("Idle content on the right", "Contenido en reposo a la derecha", "Conteúdo em repouso à direita"), &idle_contents, || match setting("ilha_repouso_direita", if is1("ilha_idle_pc_battery", "1")() { "bateria" } else { "off" }).as_str() {
                 "clima" | "tempo" => 1,
                 "bateria" => 2,
                 "som" => 3,
@@ -657,10 +706,10 @@ pub fn ilha_dinamica() -> Page {
                 _ => 0,
             }, |i| set_setting("ilha_repouso_direita", match i { 1 => "clima", 2 => "bateria", 3 => "som", 4 => "brilho", 5 => "cpu", _ => "off" })));
             ilha.push(toggle(
-                "Show connected peripheral batteries",
+                crate::navigation::local("Show connected peripheral batteries", "Mostrar baterías de periféricos conectados", "Mostrar baterias dos periféricos conectados"),
                 is1("ilha_perifericos", "0"),
                 flag_set_rb("ilha_perifericos"),
-                "Show battery levels for connected Bluetooth and supported 2.4 GHz USB peripherals in the expanded battery view.",
+                crate::navigation::local("Show battery levels for connected Bluetooth and supported 2.4 GHz USB peripherals in the expanded battery view.", "Muestra los niveles de batería de los periféricos Bluetooth y USB de 2,4 GHz compatibles en la vista expandida de batería.", "Mostra os níveis de bateria dos periféricos Bluetooth e USB de 2,4 GHz compatíveis na vista expandida de bateria."),
             ));
             if setting("ilha_perifericos", "0") == "1" {
                 if let Some(known_path) = comum::ajustes::caminho_padrao()
@@ -690,14 +739,14 @@ pub fn ilha_dinamica() -> Page {
                 }
             }
             ilha.push(toggle("Mostrar controles de avanço e retrocesso de 15 segundos", is1("ilha_media_skip", "1"), flag_set_rb("ilha_media_skip"), ""));
-            ilha.push(toggle("Mostrar botão de letras", is1("ilha_media_lyrics", "1"), flag_set_rb("ilha_media_lyrics"), "Music view"));
-            ilha.push(button("Google Calendar", "Connect / manage", || {
+            ilha.push(toggle("Mostrar botão de letras", is1("ilha_media_lyrics", "1"), flag_set_rb("ilha_media_lyrics"), crate::navigation::local("Music view", "Vista de música", "Visualização de música")));
+            ilha.push(button("Google Calendar", crate::navigation::local("Connect / manage", "Conectar / gestionar", "Conectar / gerenciar"), || {
                 if let Ok(exe) = std::env::current_exe() {
                     if let Some(dir) = exe.parent() {
                         let _ = std::process::Command::new(dir.join(comum::nomes::EXE_CALENDAR)).arg("--google-calendar").spawn();
                     }
                 }
-            }, "Configure Google Calendar account in the Calendar app."));
+            }, crate::navigation::local("Configure Google Calendar account in the Calendar app.", "Configura la cuenta de Google Calendar en la aplicación Calendario.", "Configure a conta do Google Calendar no app Calendário.")));
             ilha.push(toggle("Mostrar botão de volume", is1("ilha_media_volume", "1"), flag_set_rb("ilha_media_volume"), ""));
             ilha.push(toggle("Mostrar seletor de saída de áudio", is1("ilha_media_output", "1"), flag_set_rb("ilha_media_output"), ""));
             ilha.push(toggle("Gestos do notch", is1("ilha_gestos", "1"), flag_set_rb("ilha_gestos"), ""));
@@ -716,7 +765,7 @@ pub fn ilha_dinamica() -> Page {
         }, |i| {
             set_setting("ilha_tamanho", match i { 1 => "compacto", 2 => "medio", 3 => "grande", 4 => "hub", _ => "normal" })
         }));
-        ilha.push(popup("Design do painel", &["Limpo (utilitários)", "Sóbrio (grafite mate)", "Assistente (com mascote e IA)", "Hub (Bento)"], || match setting("ilha_painel_estilo", "limpo").as_str() {
+        ilha.push(popup(crate::navigation::local("Panel design", "Diseño del panel", "Design do painel"), &["Limpo (utilitários)", "Sóbrio (grafite mate)", "Assistente (com mascote e IA)", "Hub (Bento)"], || match setting("ilha_painel_estilo", "limpo").as_str() {
             "sobrio" | "flow" => 1,
             "assistente" => 2,
             "hub" => 3,
@@ -725,7 +774,7 @@ pub fn ilha_dinamica() -> Page {
             set_setting("ilha_painel_estilo", match i { 1 => "sobrio", 2 => "assistente", 3 => "hub", _ => "limpo" })
         }));
         // Os temas continuam disponíveis mesmo quando o painel compacto não tem a página Temas.
-        ilha.push(popup("Tema do painel", &["Apple", "Premium", "Grafite", "Meia-noite", "Claro"], || match setting("ilha_visual", "apple").as_str() {
+        ilha.push(popup(crate::navigation::local("Panel theme", "Tema del panel", "Tema do painel"), &["Apple", "Premium", "Grafite", "Meia-noite", "Claro"], || match setting("ilha_visual", "apple").as_str() {
             "premium" => 1,
             "grafite" => 2,
             "meianoite" => 3,
@@ -757,7 +806,7 @@ pub fn ilha_dinamica() -> Page {
         ilha.push(toggle("Avisar “Copiado” ao copiar", is1("ilha_copiado", "1"), flag_set_rb("ilha_copiado"), "Um aviso rápido na ilha quando você copia um texto, uma imagem ou arquivos."));
         // o Claude Code trabalhando e o uso dele (tokens e custo estimado), lidos só dos arquivos locais do Claude Code
         ilha.push(toggle("Mostrar o Claude na ilha", is1("ilha_claude", "0"), flag_set_rb("ilha_claude"), "Enquanto o Claude Code (no terminal ou no app Claude) trabalha, a ilha mostra a estrela do Claude girando. Aberta, a aba Claude mostra os tokens da sessão, da janela de 5 horas e do dia, com o custo estimado pelo preço da API. Só lê os arquivos do Claude Code neste PC; nada sai daqui."));
-        ilha.push(toggle("AI Quotas in the island", not0("ilha_ia_uso", "1"), flag_set_rb("ilha_ia_uso"), "Shows Antigravity, Codex, Claude, and OpenCode quotas and usage in the notch (from T3 Code and local logs)."));
+        ilha.push(toggle(crate::navigation::local("AI Quotas in the island", "Cuotas de IA en la Isla dinámica", "Cotas de IA na Ilha Dinâmica"), not0("ilha_ia_uso", "1"), flag_set_rb("ilha_ia_uso"), crate::navigation::local("Shows Antigravity, Codex, Claude, and OpenCode quotas and usage in the notch (from T3 Code and local logs).", "Muestra las cuotas y el uso de Antigravity, Codex, Claude y OpenCode en la Isla dinámica (desde T3 Code y los registros locales).", "Mostra as cotas e o uso de Antigravity, Codex, Claude e OpenCode na Ilha Dinâmica (do T3 Code e dos registros locais).")));
         ilha.push(toggle("Mascote na ilha", is1("ilha_mascote", "0"), flag_set_rb("ilha_mascote"), "Um bichinho que mora na ilha: pisca e olha em volta quando ela está parada e, com o assistente de voz, ouve, pensa e fala junto com a resposta."));
         ilha.push(toggle("Integrar com iSla (Live Activities)", is1("ilha_isla_ponte", "0"), flag_set_rb("ilha_isla_ponte"), "Envia timers, downloads e notificações da ilha para o iSla via IPC local (127.0.0.1:47821, protocolo aberto MIT). Desligado por padrão."));
         if setting("ilha_isla_ponte", "0") == "1" {
@@ -769,21 +818,21 @@ pub fn ilha_dinamica() -> Page {
         ilha.push(toggle("Mostrar ao arrastar arquivos", is1("ilha_arrastar", "1"), flag_set_rb("ilha_arrastar"), "Arraste um arquivo até o topo da tela e a ilha aparece aberta na Estante, mesmo quando ela não fica à mostra."));
     }
     if on {
-        ilha.push(toggle("Animated background", is1("ilha_fundo_animado", "1"), flag_set_rb("ilha_fundo_animado"), ""));
-        ilha.push(slider("Notch sound volume", 0.0, 100.0, || num("ilha_sons_volume", "80"), |v| set_setting("ilha_sons_volume", &format!("{}", v.round() as i32)), "0%", "100%"));
-        ilha.push(slider("Assistant voice volume", 0.0, 100.0, || num("ilha_ia_volume", "100"), |v| set_setting("ilha_ia_volume", &format!("{}", v.round() as i32)), "0%", "100%"));
-        ilha.push(toggle("Flow integration", is1("ilha_flow", "1"), flag_set_rb("ilha_flow"), ""));
-        ilha.push(toggle("T3 Code integration", is1("ilha_t3", "1"), flag_set_rb("ilha_t3"), ""));
+        ilha.push(toggle("Fundo animado", is1("ilha_fundo_animado", "1"), flag_set_rb("ilha_fundo_animado"), ""));
+        ilha.push(slider(crate::navigation::local("Notch sound volume", "Volumen de los sonidos del notch", "Volume dos sons da ilha"), 0.0, 100.0, || num("ilha_sons_volume", "80"), |v| set_setting("ilha_sons_volume", &format!("{}", v.round() as i32)), "0%", "100%"));
+        ilha.push(slider(crate::navigation::local("Assistant voice volume", "Volumen de la voz del asistente", "Volume da voz do assistente"), 0.0, 100.0, || num("ilha_ia_volume", "100"), |v| set_setting("ilha_ia_volume", &format!("{}", v.round() as i32)), "0%", "100%"));
+        ilha.push(toggle(crate::navigation::local("Flow integration", "Integración de Flow", "Integração do Flow"), is1("ilha_flow", "1"), flag_set_rb("ilha_flow"), ""));
+        ilha.push(toggle(crate::navigation::local("T3 Code integration", "Integración de T3 Code", "Integração do T3 Code"), is1("ilha_t3", "1"), flag_set_rb("ilha_t3"), ""));
     }
     let mut groups: [Vec<Row>; 7] = std::array::from_fn(|_| Vec::new());
     for mut row in ilha {
         let has = |labels: &[&str]| labels.iter().any(|label| row.label == *label || row.label == tr(label));
-        let group = if has(&["Ilha Dinâmica", "Estilo", "Tamanho ao abrir", "Design do painel", "Tema do painel", "Contorno claro", "Fundo de vidro", "Animated background", "Mascote na ilha"]) { 0 }
+        let group = if has(&["Ilha Dinâmica", "Estilo", "Tamanho ao abrir", crate::navigation::local("Panel design", "Diseño del panel", "Design do painel"), crate::navigation::local("Panel theme", "Tema del panel", "Tema do painel"), "Contorno claro", "Fundo de vidro", "Fundo animado", "Mascote na ilha"]) { 0 }
         else if has(&["Distância do topo", "Tamanho da ilha", "Monitor", "Mostrar com a barra de menus oculta"]) { 1 }
         else if has(&["Abrir ao passar o ponteiro", "Gestos do notch", "Fechar o notch com gesto para cima", "Distância do gesto", "Mostrar ao arrastar arquivos"]) { 2 }
         else if has(&["Mostrar controles de avanço e retrocesso de 15 segundos", "Mostrar botão de letras", "Mostrar botão de volume", "Mostrar seletor de saída de áudio", "Buscar a capa na internet"]) { 4 }
-        else if has(&["Google Calendar", "Flow integration", "T3 Code integration"]) { 5 }
-        else if has(&["Mostrar notificações na ilha", "Sons da Ilha", "Mostrar o volume na ilha", "Avisar “Copiado” ao copiar", "Notch sound volume", "Assistant voice volume"]) { 6 }
+        else if has(&["Google Calendar", "Mostrar o Claude na ilha", crate::navigation::local("AI Quotas in the island", "Cuotas de IA en la Isla dinámica", "Cotas de IA na Ilha Dinâmica"), crate::navigation::local("Flow integration", "Integración de Flow", "Integração do Flow"), crate::navigation::local("T3 Code integration", "Integración de T3 Code", "Integração do T3 Code"), "Integrar com iSla (Live Activities)", "Ceder o topo quando o iSla estiver ativo"]) { 5 }
+        else if has(&["Mostrar notificações na ilha", "Sons da Ilha", "Mostrar o volume na ilha", "Avisar “Copiado” ao copiar", crate::navigation::local("Notch sound volume", "Volumen de los sonidos del notch", "Volume dos sons da ilha"), crate::navigation::local("Assistant voice volume", "Volumen de la voz del asistente", "Volume da voz do assistente")]) { 6 }
         else { 3 };
         if comum::idioma::code() == "es" {
             if row.label == "Mascote na ilha" || row.label == tr("Mascote na ilha") {
@@ -793,7 +842,15 @@ pub fn ilha_dinamica() -> Page {
         }
         groups[group].push(row);
     }
-    let labels = ["Appearance", "Position and size", "Interaction", "Idle content and devices", "Music", "Integrations", "Notifications and sound"];
+    let labels = [
+        crate::navigation::local("Appearance", "Apariencia", "Aparência"),
+        crate::navigation::local("Position and size", "Posición y tamaño", "Posição e tamanho"),
+        crate::navigation::local("Interaction", "Interacción", "Interação"),
+        crate::navigation::local("Idle content and devices", "Contenido en reposo y dispositivos", "Conteúdo em repouso e dispositivos"),
+        crate::navigation::local("Music", "Música", "Música"),
+        crate::navigation::local("Integrations", "Integraciones", "Integrações"),
+        crate::navigation::local("Notifications and sound", "Notificaciones y sonido", "Notificações e som"),
+    ];
     for (rows, label) in groups.into_iter().zip(labels) {
         if !rows.is_empty() { p.groups.push(g(rows, label, "")); }
     }
@@ -807,7 +864,7 @@ pub fn ilha_dinamica() -> Page {
                 set_setting("ilha_ocultas", &items.join("|"));
             }, ""));
         }
-        p.groups.push(g(pages, "Visible pages", ""));
+        p.groups.push(g(pages, crate::navigation::local("Visible pages", "Páginas visibles", "Páginas visíveis"), ""));
         let mut controls = Vec::new();
         for (key, name) in [("wifi", "Wi-Fi"), ("bt", "Bluetooth"), ("foco", "Foco"), ("escuro", "Modo Escuro"), ("tela", "Tela"), ("som", "Som"), ("musica", "Tocando Agora")] {
             controls.push(toggle(name, move || !setting("ilha_cc_ocultos", "").split(',').any(|item| item == key), move |show| {
@@ -817,7 +874,7 @@ pub fn ilha_dinamica() -> Page {
                 set_setting("ilha_cc_ocultos", &keys.join(","));
             }, ""));
         }
-        p.groups.push(g(controls, "Visible controls", ""));
+        p.groups.push(g(controls, crate::navigation::local("Visible controls", "Controles visibles", "Controles visíveis"), ""));
     }
     // a aparência do mascote (também em Personalizar, no painel da ilha): as mudanças aparecem na hora no topo da tela
     if setting("ilha_mascote", "0") == "1" && (on || setting("ilha_ia", "0") == "1") {

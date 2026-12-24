@@ -1023,7 +1023,7 @@ fn pede_status() {
         });
     });
     // issue #44: o que ler do uso do sistema (os ajustes só são lidos aqui, na thread da interface)
-    let b = |k: &str, v: i32| if shell::setting(k, "0") == "1" { v } else { 0 };
+    let b = |k: &str, v: i32| if shell::setting(k, "0") == "1" || secondary_has(k) { v } else { 0 };
     USO_QUER.store(b("barra_cpu", 1) | b("barra_gpu", 2) | b("barra_memoria", 4) | b("barra_disco", 8) | b("barra_rede", 16), Ordering::Relaxed);
     unsafe {
         let _ = SetEvent(HANDLE(PEDIDO.load(Ordering::Relaxed) as *mut c_void));
@@ -1041,7 +1041,7 @@ fn pega_status() {
 }
 fn refresh_status() {
     // PR #178: a bateria dos dispositivos Bluetooth escolhidos para a barra
-    if shell::setting("barra_bluetooth", "0") == "1" || !shell::setting("barra_baterias_bt", "").is_empty() {
+    if secondary_has("barra_bluetooth") || shell::setting("barra_bluetooth", "0") == "1" || !shell::setting("barra_baterias_bt", "").is_empty() {
         central::refresh_bluetooth_batteries();
     }
     foco_expira();
@@ -1766,6 +1766,14 @@ pub fn render() {
 }
 unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32) {
     let (ww, hh) = (wd, hd);
+    let monitor = MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST);
+    let profile = {
+        let list = bar_profiles();
+        list.iter().find(|d| d.handle == monitor.0 as isize && !d.primary)
+            .map(|d| if d.key.is_empty() { String::new() } else { shell::setting(&d.key, "") })
+    };
+    let manual = profile.is_some();
+    let allowed = |key: &str| profile.as_ref().is_none_or(|items| items.split('|').any(|v| v == key));
     let mut dark = ui::dark();
     // sem fundo, ou no Tahoe: a cor do texto e dos ícones segue o papel de parede atrás
     let bg_on0 = bar_background();
@@ -1954,7 +1962,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             glyph(0xE721, bx);
         }
     }
-    {
+    if allowed("clock") {
         let mut t = clock_text();
         let mut w_ = ui::text_width(&tf_n, &t) + 2.0 * padd;
         if r - w_ - (18.0 + 2.0 * padd) < lim_d {
@@ -1971,7 +1979,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     let notch_status = if embaixo() { 0 } else { ilha::menu_status(bar) };
     // #342: a letra da música à esquerda do relógio (a linha que está tocando, cortada se for longa). Sem faixa ou sem
     // letra nada ocupa o lugar; barra_letra=0 tira
-    if notch_status & ilha::STATUS_LYRICS == 0 && shell::setting("barra_letra", "1") != "0" {
+    if allowed("lyrics") && notch_status & ilha::STATUS_LYRICS == 0 && (manual || shell::setting("barra_letra", "1") != "0") {
         let mut t = ilha::letra_texto();
         if !t.is_empty() {
             const MAX_W: f32 = 260.0;
@@ -2019,7 +2027,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     let st = s().st.clone();
     // PR #178: o Bluetooth e a bateria dos dispositivos escolhidos (menu do Bluetooth > "Mostrar na barra de menus");
     // com baterias o grupo fica logo depois da fonte de entrada; sem elas, o símbolo fica no lugar de antes
-    let show_bt = st.bt && shell::setting("barra_bluetooth", "0") == "1";
+    let show_bt = st.bt && (manual || shell::setting("barra_bluetooth", "0") == "1");
     struct Bateria {
         simbolo: Option<&'static str>,
         reserva: u16,
@@ -2195,7 +2203,17 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     // Central de Controle), o que é arrastado sai do lugar e os vizinhos se afastam para abrir o vão onde ele vai cair
     let principal = bar == s().bar;
     let vao = if principal { VAO.get().clone() } else { Vao::default() };
-    let visivel = |k: &str| match k {
+    let visivel = |k: &str| if manual {
+        match k {
+            "barra_bateria" => st.battery.is_some() && notch_status & ilha::STATUS_BATTERY == 0,
+            "barra_som" => st.sound,
+            "barra_bluetooth" => show_bt || !baterias.is_empty(),
+            "barra_siri" => siri::pronta(),
+            "barra_spotlight" => !leo,
+            "barra_ia" => shell::setting("ilha", "0") != "1" || shell::setting("ilha_ia_uso", "1") != "1",
+            _ => true,
+        }
+    } else { match k {
         "barra_wifi" => shell::setting("barra_wifi", "1") == "1",
         "barra_bateria" => st.battery.is_some() && match shell::setting("ilha_bateria_local", "auto").as_str() {
             "barra" => true,
@@ -2216,8 +2234,12 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             _ => false,
         },
         _ => false,
-    };
-    let vis: Vec<&'static str> = ordem().into_iter().filter(|k| Some(*k) != vao.arrastado && visivel(k)).collect();
+    }};
+    let mut order = ordem();
+    if manual {
+        for key in MOVEIS { if !order.contains(&key) { order.push(key); } }
+    }
+    let vis: Vec<&'static str> = order.into_iter().filter(|k| Some(*k) != vao.arrastado && allowed(k) && visivel(k)).collect();
     let mut centros: Vec<(&'static str, f32)> = Vec::new();
     let mut desloc = 0.0f32;
     for j in (0..vis.len()).rev() {
@@ -2320,9 +2342,9 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         let tf_valor = ui::format(10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
         // rede: as duas linhas (↓ e ↑) em 9 pt, para caber na altura da barra; a largura vem do maior texto possível
         let tf_rede = ui::format(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-        let mut ligados: Vec<(f32, Option<(&str, i32)>)> = usos.iter().filter(|u| shell::setting(u.0, "0") == "1").map(|u| (30.0f32, Some((u.1, u.2)))).collect();
+        let mut ligados: Vec<(f32, Option<(&str, i32)>)> = usos.iter().filter(|u| allowed(u.0) && (manual || shell::setting(u.0, "0") == "1")).map(|u| (30.0f32, Some((u.1, u.2)))).collect();
         // rede: uma célula com a entrada (↓) em cima e a saída (↑) embaixo
-        if shell::setting("barra_rede", "0") == "1" {
+        if allowed("barra_rede") && (manual || shell::setting("barra_rede", "0") == "1") {
             ligados.push((ui::text_width(&tf_rede, "↓ 999.9M") + 2.0, None));
         }
         if !ligados.is_empty() {
@@ -2349,7 +2371,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     // Clima na barra (pedido do Discord; barra_clima, desligado por padrão): o símbolo do tempo e a temperatura de agora,
     // como o item do Tempo no macOS. Os dados são os do widget Tempo (Open-Meteo, já buscados a cada 15 min); sem
     // dados ainda, o item não aparece
-    if notch_status & ilha::STATUS_WEATHER == 0 && shell::setting("barra_clima", "0") == "1" {
+    if allowed("barra_clima") && notch_status & ilha::STATUS_WEATHER == 0 && (manual || shell::setting("barra_clima", "0") == "1") {
         if let Some((temp, code, day, _, _, _)) = crate::widgets::clima_agora() {
             let t = format!("{temp:.0}°");
             let tw = ui::text_width(&tf_n, &t);
@@ -2362,13 +2384,13 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         }
     }
     // uso de IA no lugar padrão (à esquerda do Tempo); movido com Ctrl + arrastar, vai para a fila dos que mudam de lugar
-    if !ordem().contains(&"barra_ia") && vao.arrastado != Some("barra_ia") {
+    if ia_visivel() && allowed("barra_ia") && !manual && !ordem().contains(&"barra_ia") && vao.arrastado != Some("barra_ia") {
         draw_ia(&mut r);
     }
     let px = (17.0 * sc).round() as u32;
     let icons = tray::icons();
     let vis_tray = crate::barraicones::ordered_visible(&icons); // PR #358: a ordem do Ctrl + arrastar
-    for &i in vis_tray.iter().rev() {
+    for &i in vis_tray.iter().rev().filter(|_| allowed("tray")) {
         let t = icons[i].clone();
         if r - 37.0 < if lim_d > 0.0 { lim_d + 34.0 } else { left_end + 60.0 } {
             s().overflow = true; // sem espaço: some, como no Mac (macOS 27: aparece a »)
@@ -2826,7 +2848,7 @@ const MOVEIS: [&str; 10] = ["barra_foco", "barra_bluetooth", "barra_som", "barra
 static IA_W: Global<f32> = Global::new(0.0);
 /// o item de IA fica integrado na Ilha (notch), não na barra superior
 fn ia_visivel() -> bool {
-    false
+    (shell::setting("ilha", "0") != "1" || shell::setting("ilha_ia_uso", "1") != "1") && shell::setting("barra_ia", "0") == "1"
 }
 fn ordem() -> Vec<&'static str> {
     let guardada = shell::setting("barra_ordem", "");
@@ -3437,7 +3459,7 @@ fn render_if_changed() {
             sig += &format!(":{}", ilha::menu_status(b));
         }
     }
-    if shell::setting("barra_clima", "0") == "1" {
+    if secondary_has("barra_clima") || shell::setting("barra_clima", "0") == "1" {
         if let Some((temp, code, day, _, _, _)) = crate::widgets::clima_agora() {
             sig += &format!("|weather:{temp:.0}:{code}:{day}");
         }
@@ -3641,7 +3663,7 @@ fn sync_vidro(bar: HWND) {
         if same {
             return;
         }
-        let tint = if white { col(0.12, 0.12, 0.13, 0.26) } else { col(0.98, 0.98, 0.99, 0.34) };
+        let tint = backdrop::surface_tint(white);
         backdrop::set(v, w_ as f32, h as f32, 0.0, tint);
         s().vidro_ult.insert(key, (r, white, true));
     }
@@ -3851,6 +3873,31 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
+            if s().open < 0 && backdrop::liquid() && backdrop::real() {
+                let p = lp_dip(h, l);
+                let hit = s().state.get(&(h.0 as isize)).and_then(|b| b.hits.iter().find(|t|
+                    p.x >= t.r.left && p.x < t.r.right && p.y >= t.r.top && p.y < t.r.bottom)).copied();
+                if let Some(t) = hit {
+                    // One hint per destination, never a capture for each mouse move.
+                    thread_local! { static LAST_HINT: std::cell::Cell<(isize,i32,u32)> = const { std::cell::Cell::new((0,0,0)) }; }
+                    let now = GetTickCount();
+                    let key = (h.0 as isize, t.r.left as i32, now);
+                    let old = LAST_HINT.with(|v| v.get());
+                    if old.0 != key.0 || old.1 != key.1 || now.wrapping_sub(old.2) > 1800 {
+                        LAST_HINT.with(|v| v.set(key));
+                        let mut bar = RECT::default();
+                        if GetWindowRect(h, &mut bar).is_ok() {
+                            let k = ui::scale(h);
+                            let width = (440.0 * k).ceil() as i32;
+                            let height = (660.0 * k).ceil() as i32;
+                            let center = bar.left + ((t.r.left + t.r.right) * k * 0.5) as i32;
+                            let left = (center - width / 2).clamp(bar.left, (bar.right - width).max(bar.left));
+                            let top = if embaixo() { bar.top - height } else { bar.top };
+                            backdrop::anticipate(RECT { left, top, right: left + width, bottom: top + height });
+                        }
+                    }
+                }
+            }
             // issue #58: com um menu da barra aberto, passar o ponteiro por outro título abre o menu dele, como no Mac
             let open = s().open;
             if open < 0 || h != s().open_bar || !ctxmenu::is_open() {
@@ -4356,7 +4403,7 @@ pub fn reserved_on(mon: HMONITOR) -> i32 {
     if prim {
         return height();
     }
-    if all_monitors() && shell::mirror_on(mon, "barra_omit") {
+    if all_monitors() && bar_enabled(mon) {
         height_on(mon)
     } else {
         0
@@ -4426,7 +4473,7 @@ fn monitores_mudaram() -> bool {
         } else {
             unsafe extern "system" fn count(hm: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
                 let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-                if GetMonitorInfoW(hm, &mut mi).as_bool() && mi.dwFlags & MONITORINFOF_PRIMARY == 0 && shell::mirror_on(hm, "barra_omit") {
+                if GetMonitorInfoW(hm, &mut mi).as_bool() && mi.dwFlags & MONITORINFOF_PRIMARY == 0 && bar_enabled(hm) {
                     *(lp.0 as *mut usize) += 1;
                 }
                 TRUE
@@ -4439,7 +4486,22 @@ fn monitores_mudaram() -> bool {
     s().extras.len() != quer
 }
 /// uma barra em cada monitor (como no Mac)
+static BAR_PROFILES: std::sync::RwLock<Vec<comum::bar_profiles::Display>> = std::sync::RwLock::new(Vec::new());
+fn bar_profiles() -> std::sync::RwLockReadGuard<'static, Vec<comum::bar_profiles::Display>> {
+    BAR_PROFILES.read().unwrap_or_else(|e| e.into_inner())
+}
+fn bar_enabled(mon: HMONITOR) -> bool {
+    let omitted = shell::setting("barra_omit", "");
+    !bar_profiles().iter().any(|d| d.handle == mon.0 as isize && !d.primary
+        && !d.key.is_empty() && omitted.split('|').any(|v| v == d.key))
+}
+pub(crate) fn secondary_has(key: &str) -> bool {
+    all_monitors() && bar_profiles().iter().any(|d| !d.primary && !d.key.is_empty()
+        && shell::setting(&d.key, "").split('|').any(|v| v == key))
+}
 pub fn displays() {
+    let connected = comum::bar_profiles::connected();
+    *BAR_PROFILES.write().unwrap_or_else(|e| e.into_inner()) = connected;
     if s().bar.0.is_null() {
         return;
     }
@@ -4460,7 +4522,7 @@ pub fn displays() {
             let _ = GetMonitorInfoW(hm, &mut mi);
             (hm, mi.rcMonitor)
         });
-        let mut others: Vec<(HMONITOR, RECT)> = mons.iter().filter(|m| !m.2 && shell::mirror_on(m.0, "barra_omit")).map(|m| (m.0, m.1)).collect();
+        let mut others: Vec<(HMONITOR, RECT)> = mons.iter().filter(|m| !m.2 && bar_enabled(m.0)).map(|m| (m.0, m.1)).collect();
         let baixo = embaixo();
         if !all_monitors() || baixo {
             others.clear();

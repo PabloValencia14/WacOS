@@ -1936,6 +1936,10 @@ pub fn restore(h: HWND, from_slot: RECT) -> bool {
     if s().ov.0.is_null() || !ligado() || jogo_sem_animacao(h) {
         return false;
     }
+    if shell::class_name(h).starts_with("Chrome_WidgetWin_") && crate::memoria::take_direct_restore(h) {
+        crate::memoria::wake_window(h);
+        return false;
+    }
     start(h, from_slot, true);
     true
 }

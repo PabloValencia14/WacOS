@@ -159,7 +159,7 @@ struct Pal {
 }
 
 fn colors() -> Pal {
-    if ui::dark() {
+    if backdrop::panel_dark() {
         return Pal {
             tint: crate::som::colors().tint,
             text: col(1.0, 1.0, 1.0, 0.92),
@@ -1129,7 +1129,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, fade: f32) {
     let st = s();
     let (mw, h, r) = (st.mw, panel_h(), raio());
     let p = colors();
-    let dark = ui::dark();
+    let dark = backdrop::panel_dark();
     let tf = tfs();
     let Ok(br) = dc.CreateSolidColorBrush(&p.text, None) else { return };
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
@@ -1416,15 +1416,16 @@ fn paint() {
     }
     let k = sc();
     let (wpx, hpx) = ((st.mw * k).round() as i32, (panel_h() * k).round() as i32);
-    let mo = anim::panel_in(anim::now() - st.open_at);
+    let elapsed = anim::now() - st.open_at;
+    let mo = anim::panel_in(elapsed);
     let Some(dc) = ui::gpu_begin(&mut st.g.s, wpx, hpx, k) else { return };
     unsafe { paint_on(&dc, mo.fade) };
     ui::gpu_end(&mut st.g.s);
-    ui::gpu_scale(&st.g.s, mo.scale, wpx as f32 / 2.0, 0.0);
+    backdrop::panel_motion(st.g.back, &st.g.s, mo.scale, wpx as f32 / 2.0, k, elapsed);
     if st.g.glass {
         let tint = colors().tint;
         if liquid::on() && backdrop::real() {
-            backdrop::set_pieces(st.g.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: raio() * k, ..Default::default() }], tint, 16.0);
+            backdrop::set_pieces(st.g.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: raio() * k, ..Default::default() }], backdrop::surface_tint(true), backdrop::PANEL_FROST);
         } else {
             backdrop::set(st.g.back, wpx as f32, hpx as f32, raio() * k, tint);
         }
@@ -1867,7 +1868,7 @@ pub fn create(hi: HINSTANCE) -> bool {
             let _ = DestroyWindow(st.g.back);
             st.g.back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, w!("ShellWifiFundo"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None).unwrap_or_default();
             corner = 2;
-            ui::acrylic(st.g.back, if ui::dark() { 0x6020_1E1E } else { 0x70F4_F4F4 });
+            ui::acrylic(st.g.back, if backdrop::panel_dark() { 0x6020_1E1E } else { 0x70F4_F4F4 });
         }
         let c1: u32 = 1;
         let none: u32 = 0xFFFF_FFFE;
@@ -1948,6 +1949,7 @@ fn open_panel(item: RECT) {
     unsafe {
         let _ = SetWindowPos(st.g.back, HWND_TOPMOST, x, y, w_, h, SWP_NOACTIVATE);
         let _ = SetWindowPos(st.g.wnd, HWND_TOPMOST, x, y, w_, h, SWP_NOACTIVATE);
+        backdrop::prepare_panel(st.g.back);
     }
     paint();
     unsafe {

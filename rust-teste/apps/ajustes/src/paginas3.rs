@@ -410,11 +410,15 @@ pub fn mesa_dock() -> Page {
         linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito, min_jogos, titulo_duplo, min_icon, meio_fecha, clique_oculta, anim, velocidade, ind, previa, previa_tam, previa_atraso, limites, dl, mesa_btn, pers]);
     }
     p.groups.push(g(linhas, "Dock", ""));
+    let profiles = comum::bar_profiles::connected();
     for (dev, name) in mons.iter().skip(2) {
         let mut rows = Vec::new();
         for (label, key) in [("Dock neste monitor", "dock_omit"), ("Barra de menus neste monitor", "barra_omit")] {
-            let read = dev.clone();
-            let write = dev.clone();
+            let read = if key == "barra_omit" {
+                let Some(display) = profiles.iter().find(|d| d.device == *dev && !d.key.is_empty()) else { continue };
+                display.key.clone()
+            } else { dev.clone() };
+            let write = read.clone();
             rows.push(toggle(label, move || !setting(key, "").split('|').any(|d| d.eq_ignore_ascii_case(&read)), move |on| {
                 let old = setting(key, "");
                 let mut devs: Vec<&str> = old.split('|').filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(&write)).collect();
@@ -2164,24 +2168,24 @@ pub fn trackpad() -> Page {
         tres,
         slide,
         flag(
-            "Pinça com quatro dedos (experimental)", "gestos_pinca", "0",
-            "Junte o polegar e mais três dedos para abrir o Launchpad. Afaste-os para mostrar a mesa. Faça o gesto inverso para voltar.",
+            crate::navigation::local("Four-finger pinch and spread (experimental)", "Pellizco con cuatro dedos (experimental)", "Pinça com quatro dedos (experimental)"), "gestos_pinca", "0",
+            crate::navigation::local("Bring your thumb and three fingers together to open Launchpad. Spread them to show the desktop. Reverse the gesture to go back.", "Junta el pulgar y otros tres dedos para abrir Launchpad. Sepáralos para mostrar el escritorio. Haz el gesto inverso para volver.", "Junte o polegar e mais três dedos para abrir o Launchpad. Afaste-os para mostrar a mesa. Faça o gesto inverso para voltar."),
         ),
         toggle(
-            &tr_pick("Gestos 1:1 no trackpad para o Mission Control", "1:1 touchpad gestures for Mission Control"),
+            crate::navigation::local("1:1 touchpad gestures for Mission Control", "Gestos 1:1 del trackpad para Mission Control", "Gestos 1:1 no trackpad para o Mission Control"),
             || setting("gestos_trackpad", "0") == "1",
             |on| set_setting("gestos_trackpad", if on { "1" } else { "0" }),
-            &tr_pick("Deslizar para cima acompanha os dedos; funciona apenas em trackpads de precisão.", "Swipe up follows your fingers; works on Windows Precision Touchpads."),
+            crate::navigation::local("Swipe up follows your fingers; works on Windows Precision Touchpads.", "Al deslizar hacia arriba, la vista sigue los dedos. Funciona con paneles táctiles de precisión de Windows.", "Ao deslizar para cima, a vista acompanha os dedos. Funciona nos trackpads de precisão do Windows."),
         ),
         popup_v(
-            &tr_pick("Dedos para deslizar", "Swipe fingers"),
-            vec![tr_pick("3 dedos", "3 fingers"), tr_pick("4 dedos", "4 fingers")],
+            crate::navigation::local("Swipe fingers", "Dedos para deslizar", "Dedos para deslizar"),
+            vec![crate::navigation::local("3 fingers", "3 dedos", "3 dedos").into(), crate::navigation::local("4 fingers", "4 dedos", "4 dedos").into()],
             || (setting("gestos_dedos", "3") == "4") as i32,
             |i| set_setting("gestos_dedos", if i == 1 { "4" } else { "3" }),
         ),
         popup_v(
-            &tr_pick("Deslizar para baixo", "Swipe down action"),
-            vec![tr_pick("Exposé do App", "App Exposé"), tr_pick("Mostrar a Mesa", "Show Desktop"), tr_pick("Nada", "Off")],
+            crate::navigation::local("Swipe down action", "Acción al deslizar hacia abajo", "Ação ao deslizar para baixo"),
+            vec![crate::navigation::local("App Exposé", "Exposé de la app", "Exposé do app").into(), crate::navigation::local("Show Desktop", "Mostrar el escritorio", "Mostrar a Mesa").into(), crate::navigation::local("Off", "Nada", "Nada").into()],
             || match setting("gestos_baixo", "janelas").as_str() {
                 "mesa" => 1,
                 "nada" => 2,
@@ -2333,7 +2337,7 @@ pub fn sidebar_items() -> &'static mut Vec<SideItem> {
         it("Usuários e Grupos", 0xE716, C_BLUE, usuarios, 3, "contas usuários", "usuarios"),
         it("Game Center", 0xE7FC, C_GREEN, jogos, 4, "jogos xbox", "jogos"),
         it("iCloud", 0xE753, C_CYAN, nuvem, 4, "onedrive nuvem backup", "nuvem"),
-        it("Capture & recording", 0xE722, C_RED, capture_settings, 1, "captura gravação recorte", "captura"),
+        it(crate::navigation::local("Capture & recording", "Capturas y grabación", "Captura e gravação"), 0xE722, C_RED, capture_settings, 1, "captura gravação recorte", "captura"),
         it("Contas de Internet", '@' as u16, C_BLUE, contas_internet, 4, "email e-mail contas", "contas"),
         it("Teclado", 0xE765, C_GRAY, teclado, 5, "repetição teclas digitação fontes de entrada idioma do teclado layout correção ortográfica sugestões teclado de toque touch keyboard", "teclado"),
         it("Mouse", 0xE962, C_GRAY, crate::mouse::page, 5, "rastreamento clique rolagem", "mouse"),

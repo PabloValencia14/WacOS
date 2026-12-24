@@ -16,8 +16,6 @@ use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::*;
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 type GResult<T> = Result<T, String>;
 const SCOPE: &str = "https://www.googleapis.com/auth/calendar.readonly";
@@ -268,11 +266,7 @@ fn callback(request: &str, state: &str) -> Option<GResult<String>> {
     Some(Ok(code))
 }
 fn browser(url: &str) -> GResult<()> {
-    let u = wz(url);
-    unsafe {
-        let result = ShellExecuteW(HWND::default(), windows::core::w!("open"), pc(&u), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-        if result.0 as isize <= 32 { Err("Cannot open the default browser".into()) } else { Ok(()) }
-    }
+    if crate::shell_open(url, None) { Ok(()) } else { Err("Cannot open the default browser".into()) }
 }
 fn reply(stream: &mut TcpStream, valid: bool) {
     let body = if valid { "You may close this tab and return to WacOS Calendar." } else { "Invalid request." };

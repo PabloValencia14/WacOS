@@ -7,7 +7,7 @@ pub fn ia_uso_aviso() {
 }
 
 fn ia_uso_on() -> bool {
-    crate::ia_uso::ligado()
+    shell::setting("ilha_ia_uso", "1") == "1"
 }
 
 fn ia_uso_chegou() {

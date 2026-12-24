@@ -317,9 +317,15 @@ pub fn nossa(h: HWND) -> bool {
 /// tira a janela de minimizada (numa de administrador o ShowWindow de fora é recusado; o WM_SYSCOMMAND passa)
 pub fn restaurar(h: HWND) {
     unsafe {
+        let chromium = class_name(h).starts_with("Chrome_WidgetWin_");
+        if chromium { crate::memoria::wake_window(h); }
         let _ = ShowWindow(h, SW_RESTORE);
         if IsIconic(h).as_bool() {
             let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+        }
+        if chromium {
+            use comum::windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_INVALIDATE, RDW_ALLCHILDREN};
+            let _ = RedrawWindow(h, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
     }
 }
@@ -514,24 +520,9 @@ pub fn abrir(verb: Option<&str>, file: &str, args: &str, dir: &str, show: SHOW_W
         d = pasta_do_app(file); // a pasta do programa (issue #38)
     }
     let (v, f, a) = (verb.map(|s| s.to_string()), file.to_string(), args.to_string());
-    std::thread::spawn(move || unsafe {
-        let ci = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        let (vw, fw, aw, dw) = (wz(v.as_deref().unwrap_or("")), wz(&f), wz(&a), wz(&d));
-        let mut se = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOASYNC,
-            lpVerb: if v.is_some() { pc(&vw) } else { PCWSTR::null() },
-            lpFile: pc(&fw),
-            lpParameters: if a.is_empty() { PCWSTR::null() } else { pc(&aw) },
-            lpDirectory: if d.is_empty() { PCWSTR::null() } else { pc(&dw) },
-            nShow: show.0,
-            ..Default::default()
-        };
-        if ShellExecuteExW(&mut se).is_err() {
-            crate::log!("abrir: não abriu {f} ({})", GetLastError().0);
-        }
-        if ci.is_ok() {
-            CoUninitialize();
+    std::thread::spawn(move || {
+        if !comum::explorer_launch::open(&f, &a, &d, v.as_deref().unwrap_or_default(), show.0) {
+            crate::log!("Desktop launch failed for {f}");
         }
     });
 }

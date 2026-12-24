@@ -64,11 +64,19 @@ struct Pal {
     chuva: Cor,
 }
 fn colors() -> Pal {
-    if ui::dark() {
-        return Pal { tint: crate::som::colors().tint, text: col(1.0, 1.0, 1.0, 0.95), text2: col(1.0, 1.0, 1.0, 0.62), sep: col(1.0, 1.0, 1.0, 0.20), hover: col(1.0, 1.0, 1.0, 0.10), chuva: col(0.66, 0.78, 0.90, 0.95) };
+    let style = ui::widget_icon_style();
+    let mut tint = crate::som::colors().tint;
+    if style == "tingido" && !backdrop::current().reduce {
+        let accent = ui::accent();
+        tint = col(accent.r, accent.g, accent.b, 0.38);
+    } else if style == "transparente" && !backdrop::current().reduce {
+        tint.a = 0.14;
+    }
+    if backdrop::panel_dark() || style == "escuro" || style == "tingido" {
+        return Pal { tint, text: col(1.0, 1.0, 1.0, 0.95), text2: col(1.0, 1.0, 1.0, 0.62), sep: col(1.0, 1.0, 1.0, 0.20), hover: col(1.0, 1.0, 1.0, 0.10), chuva: col(0.66, 0.78, 0.90, 0.95) };
     }
     Pal {
-        tint: crate::som::colors().tint,
+        tint,
         text: col(0.0, 0.0, 0.0, 0.86),
         text2: col(0.0, 0.0, 0.0, 0.50),
         sep: col(0.0, 0.0, 0.0, 0.10),
@@ -124,7 +132,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, fade: f32) {
     let st = s();
     let (mw, h, r) = (LARG, altura(), raio());
     let p = colors();
-    let dark = ui::dark();
+    let dark = backdrop::panel_dark();
     let Ok(br) = dc.CreateSolidColorBrush(&p.text, None) else { return };
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
     let all = rf(0.0, 0.0, mw, h);
@@ -205,15 +213,16 @@ fn paint() {
     }
     let k = sc();
     let (wpx, hpx) = ((LARG * k).round() as i32, (altura() * k).round() as i32);
-    let mo = anim::panel_in(anim::now() - st.open_at);
+    let elapsed = anim::now() - st.open_at;
+    let mo = anim::panel_in(elapsed);
     let Some(dc) = ui::gpu_begin(&mut st.s, wpx, hpx, k) else { return };
     unsafe { paint_on(&dc, mo.fade) };
     ui::gpu_end(&mut st.s);
-    ui::gpu_scale(&st.s, mo.scale, wpx as f32 / 2.0, 0.0);
+    backdrop::panel_motion(st.back, &st.s, mo.scale, wpx as f32 / 2.0, k, elapsed);
     if st.glass {
         let tint = colors().tint;
         if liquid::on() && backdrop::real() {
-            backdrop::set_pieces(st.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: raio() * k, ..Default::default() }], tint, 16.0);
+            backdrop::set_pieces(st.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: raio() * k, ..Default::default() }], backdrop::surface_tint(true), backdrop::PANEL_FROST);
         } else {
             backdrop::set(st.back, wpx as f32, hpx as f32, raio() * k, tint);
         }
@@ -347,7 +356,7 @@ pub fn create(hi: HINSTANCE) -> bool {
             let _ = DestroyWindow(st.back);
             st.back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, w!("ShellClimaFundo"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None).unwrap_or_default();
             corner = 2;
-            ui::acrylic(st.back, if ui::dark() { 0x6020_1E1E } else { 0x70F4_F4F4 });
+            ui::acrylic(st.back, if backdrop::panel_dark() { 0x6020_1E1E } else { 0x70F4_F4F4 });
         }
         let c1: u32 = 1;
         let none: u32 = 0xFFFF_FFFE;
@@ -365,7 +374,9 @@ pub fn is_open() -> bool {
     s().open
 }
 /// clique no item do tempo (`item`: onde ele está na tela): abre ou fecha o painel
-pub fn toggle(item: RECT) {
+pub fn toggle(item: RECT) { show_panel(item, false); }
+pub fn toggle_notch(item: RECT) { show_panel(item, true); }
+fn show_panel(item: RECT, from_notch: bool) {
     let st = s();
     if st.open {
         fechar();
@@ -388,9 +399,9 @@ pub fn toggle(item: RECT) {
     }
     let k = ui::scale_mon(unsafe { MonitorFromPoint(POINT { x: item.left, y: item.bottom }, MONITOR_DEFAULTTONEAREST) });
     let (w_, h) = ((LARG * k).round() as i32, (altura() * k).round() as i32);
-    let x = item.left.min(mi.rcMonitor.right - w_ - (5.0 * k) as i32).max(mi.rcMonitor.left + (5.0 * k) as i32);
+    let x = (item.left - if from_notch { w_ / 2 } else { 0 }).min(mi.rcMonitor.right - w_ - (5.0 * k) as i32).max(mi.rcMonitor.left + (5.0 * k) as i32);
     let mut y = item.bottom + ((if liquid::on() { 3.0 } else { 1.0 }) * k).round() as i32;
-    if menubar::embaixo() {
+    if !from_notch && menubar::embaixo() {
         y = mi.rcMonitor.top.max(item.top - h - (6.0 * k).round() as i32); // abre para cima
     }
     // como no menu Som e no painel de Wi-Fi: desenha o primeiro quadro antes de mostrar, senão a imagem da última
@@ -398,6 +409,7 @@ pub fn toggle(item: RECT) {
     unsafe {
         let _ = SetWindowPos(st.back, HWND_TOPMOST, x, y, w_, h, SWP_NOACTIVATE);
         let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, y, w_, h, SWP_NOACTIVATE);
+        backdrop::prepare_panel(st.back);
     }
     paint();
     unsafe {

@@ -1879,9 +1879,10 @@ unsafe fn paint_body(rt: &ID2D1RenderTarget, l: &Level, dk: bool, begin: bool, c
     if golden() {
         bg = if dk { col(0.17, 0.165, 0.165, 0.88) } else { col(0.95, 0.945, 0.94, 0.84) };
     }
-    // Liquid Glass do Shell atrás (menu_vidro=1): a tinta forte fica no vidro, aqui só um véu para o texto
+    // The shell already renders the Control Center material underneath.
+    let dk = dk || l.ext;
     if l.ext {
-        bg = if dk { col(0.12, 0.12, 0.13, 0.26) } else { col(0.98, 0.98, 0.985, 0.30) };
+        bg = col(1.0, 1.0, 1.0, 0.03);
     }
     let leo = leopard() && !(l.dropdown && dk);
     if leo {

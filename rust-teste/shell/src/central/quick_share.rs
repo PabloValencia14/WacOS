@@ -134,6 +134,17 @@ impl Panel {
                         if self.accepted.take().as_deref()==Some(id.as_str()) && state=="Finished" && v["in"]==true {
                             if let Some(text)=v["received"].as_str().filter(|s| !s.is_empty() && s.len()<=65536) {
                                 self.received=Some(text.to_owned());
+                            } else if let Some(count) = v["count"].as_u64().filter(|n| *n > 0) {
+                                let title = if count == 1 {
+                                    label("File received", "Archivo recibido", "Arquivo recebido")
+                                } else {
+                                    format!("{count} {}", label("files received", "archivos recibidos", "arquivos recebidos"))
+                                };
+                                let file = std::path::Path::new(val("file")).file_name()
+                                    .and_then(|name| name.to_str()).map(clean).unwrap_or_default();
+                                let body = [file, clean(val("peer"))].into_iter()
+                                    .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                                crate::notificacoes::quick_share_received(&folder(), title, body);
                             }
                         }
                         self.active.clear();

@@ -151,6 +151,7 @@ struct State {
     art_w: u32,
     art_h: u32,
     art_new: bool,
+    art_gen: u32,
 }
 static ST_MX: Mutex<Option<State>> = Mutex::new(None);
 fn with_st<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -244,6 +245,7 @@ struct Slot {
     idx: usize,
 }
 mod quick_share;
+mod audio_mirror;
 struct C {
     quick: quick_share::Panel,
     wnd: HWND,
@@ -253,6 +255,9 @@ struct C {
     glass: bool,
     menu: bool,
     open_at: f64,
+    glass_wait: Option<f64>,
+    animate_panel: bool,
+    slide_px: f32,
     closed_at: u32,
     closing: bool,
     close_at: f64,
@@ -302,6 +307,9 @@ fn c() -> &'static mut C {
         glass: false,
         menu: false,
         open_at: 0.0,
+        glass_wait: None,
+        animate_panel: true,
+        slide_px: 0.0,
         closed_at: 0,
         closing: false,
         close_at: 0.0,
@@ -1559,45 +1567,43 @@ fn read_media_agora() {
     })();
     let _ = r;
 }
-static MEDIA_BUSY: AtomicBool = AtomicBool::new(false);
+// The notch, desktop widget and Control Center share one session and artwork.
+static MEDIA_PENDING: AtomicBool = AtomicBool::new(false);
+pub(crate) fn media_changed() {
+    let h = HWND(CC_WND.load(Ordering::Relaxed) as *mut c_void);
+    unsafe {
+        if h.0.is_null() || !IsWindowVisible(h).as_bool() || MEDIA_PENDING.swap(true, Ordering::AcqRel) { return; }
+        if PostMessageW(h, WM_CC_UPDATE, WPARAM(4), LPARAM(0)).is_err() {
+            MEDIA_PENDING.store(false, Ordering::Release);
+        }
+    }
+}
 fn read_media() {
-    if shell::foto() {
-        read_media_agora();
-        return;
-    }
-    if MEDIA_BUSY.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    let w = c().wnd.0 as isize;
-    std::thread::spawn(move || {
-        read_media_agora();
-        MEDIA_BUSY.store(false, Ordering::Relaxed);
-        unsafe {
-            let _ = PostMessageW(HWND(w as *mut c_void), WM_CC_UPDATE, WPARAM(0), LPARAM(0));
+    if shell::foto() { return; }
+    crate::ilha::media_start();
+    let mut track = crate::ilha::Tocando { art_gen: with_st(|s| s.art_gen), ..Default::default() };
+    crate::ilha::tocando(&mut track);
+    with_st(|s| {
+        s.has_media = track.has;
+        s.playing = track.playing;
+        s.title = track.title;
+        s.artist = track.artist;
+        if s.art_gen != track.art_gen {
+            s.art_gen = track.art_gen;
+            s.art = track.art;
+            s.art_w = track.aw;
+            s.art_h = track.ah;
+            s.art_new = true;
         }
     });
 }
-/// 0 tocar/pausar, 1 próxima, 2 anterior. PR #186: quando o app recusa (os navegadores devolvem false no TrySkip),
-/// a tecla de mídia vai para quem estiver tocando
 fn media_command(cmd: i32) {
-    std::thread::spawn(move || {
-        let aceito = (|| -> Result<bool> {
-            let s = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.get()?.GetCurrentSession()?;
-            Ok(match cmd {
-                1 => s.TrySkipNextAsync()?.get()?,
-                2 => s.TrySkipPreviousAsync()?.get()?,
-                _ => s.TryTogglePlayPauseAsync()?.get()?,
-            })
-        })()
-        .unwrap_or(false);
-        if !aceito && cmd != 0 {
-            let vk = if cmd == 1 { VK_MEDIA_NEXT_TRACK.0 } else { VK_MEDIA_PREV_TRACK.0 };
-            key(vk, false);
-            key(vk, true);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        shell::na_interface(Box::new(read_media));
-    });
+    crate::ilha::media_cmd(cmd + 1, 0.0);
+}
+pub(crate) fn skip_fallback(next: bool) {
+    let vk = if next { VK_MEDIA_NEXT_TRACK.0 } else { VK_MEDIA_PREV_TRACK.0 };
+    key(vk, false);
+    key(vk, true);
 }
 fn key(vk: u16, up: bool) {
     let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), dwExtraInfo: shell::KEY_MARK, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
@@ -1916,7 +1922,10 @@ fn track_color() -> Cor {
     }
 }
 fn motion() -> anim::Panel {
-    if c().foto.is_some() {
+    if c().glass_wait.is_some() {
+        return anim::Panel { fade: 0.0, scale: 1.0, done: false };
+    }
+    if c().foto.is_some() || !c().animate_panel {
         return anim::Panel::default();
     }
     let now = anim::now();
@@ -1925,6 +1934,48 @@ fn motion() -> anim::Panel {
         anim::painel_cc(c().open, c().open_at, c().close_at, now)
     } else {
         anim::painel(c().open, c().open_at, c().close_at, now)
+    }
+}
+fn slide_remaining(elapsed_ms: f64) -> f32 {
+    (1.0 - (elapsed_ms / 250.0).clamp(0.0, 1.0) as f32).powi(3)
+}
+
+#[test]
+fn control_center_slide_settles_without_overshoot() {
+    assert_eq!(slide_remaining(-1.0), 1.0);
+    assert_eq!(slide_remaining(125.0), 0.125);
+    assert_eq!(slide_remaining(250.0), 0.0);
+    assert_eq!(slide_remaining(400.0), 0.0);
+    for ms in 0..250 {
+        assert!(slide_remaining(ms as f64) >= slide_remaining(ms as f64 + 1.0));
+    }
+}
+
+// Keep window geometry fixed for capture. Translate the controls and both
+// glass layers together so the compositor clips the entrance at the top.
+fn panel_slide(k: f32) -> f32 {
+    let cs = c();
+    if cs.foto.is_some() || !cs.animate_panel || anim::reduce_motion() { return 0.0; }
+    let now = anim::now();
+    let remaining = slide_remaining;
+    let distance = if cs.open {
+        if cs.glass_wait.is_some() { 1.0 } else { remaining(now - cs.open_at) }
+    } else {
+        let start = remaining(cs.close_at - cs.open_at);
+        start + (1.0 - start) * ((now - cs.close_at) / 120.0).clamp(0.0, 1.0) as f32
+    };
+    -64.0 * k * distance
+}
+fn move_panel(k: f32, scale: f32, cx: f32) {
+    let cs = c();
+    let y = panel_slide(k);
+    cs.slide_px = y;
+    ui::gpu_scale_offset(&cs.s, scale, cx, 0.0, y);
+    if cs.glass {
+        backdrop::offset_y(cs.back, y);
+        if let Some(root) = &TG.get().root {
+            let _ = root.SetOffset(Vector3 { X: 0.0, Y: y, Z: 0.0 });
+        }
     }
 }
 fn push_opacity(dc: &ID2D1DeviceContext, op: f32, clip: Option<RectF>) {
@@ -1976,7 +2027,7 @@ fn paint() {
     }
     let mo = motion();
     let (pvx, pvy) = (wpx as f32 * 0.80, 0.0);
-    ui::gpu_scale(&cs.s, mo.scale, pvx, pvy);
+    move_panel(k, mo.scale, pvx);
     if cs.glass && !liquid::leopard() {
         backdrop::fade(cs.back, mo.fade, mo.scale, pvx, pvy);
     }
@@ -2199,7 +2250,7 @@ fn place() {
             y = mi.rcMonitor.top.max(mi.rcMonitor.bottom - baixo - hpx - (6.0 * k).round() as i32);
         }
         let _ = SetWindowPos(cs.wnd, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE);
-        let _ = SetWindowPos(cs.back, cs.wnd, x, y, wpx, hpx, SWP_NOACTIVATE | if liquid::leopard() { SET_WINDOW_POS_FLAGS(0) } else { SWP_SHOWWINDOW });
+        let _ = SetWindowPos(cs.back, cs.wnd, x, y, wpx, hpx, SWP_NOACTIVATE | if liquid::leopard() || cs.glass_wait.is_some() { SET_WINDOW_POS_FLAGS(0) } else { SWP_SHOWWINDOW });
         if veil_enabled() {
             veil_opacity(motion().fade);
             veil_show(RECT { left: x, top: y, right: x + wpx, bottom: y + hpx }, cs.back);
@@ -2209,7 +2260,7 @@ fn place() {
     }
     if cs.glass {
         if tahoe() {
-            backdrop::set(cs.back, 0.0, 0.0, 0.0, colors().tint);
+            if !backdrop::real() { backdrop::set(cs.back, 0.0, 0.0, 0.0, colors().tint); }
         } else {
             backdrop::set(cs.back, wpx as f32, hpx as f32, panel_r() * k, colors().tint);
         }
@@ -2227,7 +2278,7 @@ fn detail_h() -> f32 {
         Some(Det::Bt) => h += DET_HEAD + cs.bts.len().clamp(1, 6) as f32 * DET_ROW,
         Some(Det::Foco) => h += DET_HEAD + 6.0 * DET_ROW,
         Some(Det::Tela) => h += if mons_visiveis() { mons().len() as f32 * (DET_HEAD + 30.0) } else { 30.0 } + 12.0 + 69.0,
-        Some(Det::Som) => h += 30.0 + DET_HEAD + cs.det_outs.len().max(1) as f32 * DET_ROW,
+        Some(Det::Som) => h += 30.0 + DET_ROW + DET_HEAD + cs.det_outs.len().max(1) as f32 * DET_ROW,
         None => return 0.0,
     }
     h + DET_SEP + DET_LINK + 10.0
@@ -2787,10 +2838,10 @@ fn paint_tahoe() {
     tglass_end(mo.fade, !real);
     veil_opacity(mo.fade);
     let (cx, cy) = (wpx as f32 * 0.80, 0.0);
-    ui::gpu_scale(&cs.s, mo.scale, cx, cy);
+    move_panel(k, mo.scale, cx);
     if cs.glass {
         if real {
-            backdrop::set_pieces(cs.back, wpx as f32, hpx as f32, &pieces, tahoe_tint(), 4.5);
+            backdrop::set_pieces(cs.back, wpx as f32, hpx as f32, &pieces, tahoe_tint(), backdrop::PANEL_FROST);
         } else {
             backdrop::set(cs.back, 0.0, 0.0, 0.0, colors().tint);
         }
@@ -2799,11 +2850,8 @@ fn paint_tahoe() {
 }
 /// vidro "clear" da Central do macOS 26, medido na tela (seções 52 e 60): 31 % de um cinza 0,29 por cima do desfoque
 fn tahoe_tint() -> Cor {
-    if ui::dark() {
-        col(0.29, 0.29, 0.30, 0.31)
-    } else {
-        col(0.27, 0.27, 0.28, 0.33)
-    }
+    // White labels require the dark glass variant even on light desktops.
+    backdrop::surface_tint(true)
 }
 #[allow(clippy::too_many_lines)]
 unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pieces: &mut Vec<backdrop::Piece>) {
@@ -3213,8 +3261,11 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             Det::Som => {
                 sliderd(HitId::Volume, if st.mute { 0.0 } else { st.volume }, "speaker.fill", 0xE74F, "speaker.wave.3.fill", 0xE767, &mut y);
                 head(&tr("Saída"), &mut y);
+                let sharing = audio_mirror::SELECT.load(std::sync::atomic::Ordering::Relaxed);
+                row(&quick_share::label("Duplicate audio", "Duplicar audio", "Duplicar áudio"), "airplay.audio", 0xE767, sharing, blue, -99, false, &mut y);
                 for (i, o) in cs.det_outs.clone().iter().enumerate() {
-                    row(&o.name, "speaker.wave.2.fill", 0xE767, o.def, blue, i as i32, false, &mut y);
+                    let mirrored = audio_mirror::active(&o.id);
+                    row(&o.name, if mirrored { "link" } else { "speaker.wave.2.fill" }, 0xE767, o.def || mirrored, blue, i as i32, sharing && o.def, &mut y);
                 }
                 tail(&tr("Ajustes de Som…"), &mut y);
             }
@@ -3499,7 +3550,8 @@ fn gal_hide() {
 }
 fn lp_pt(h: HWND, l: LPARAM) -> Ponto {
     let k = ui::scale(h);
-    pt(get_x_lparam(l) as f32 / k, get_y_lparam(l) as f32 / k)
+    let dy = if h == c().wnd { c().slide_px } else { 0.0 };
+    pt(get_x_lparam(l) as f32 / k, (get_y_lparam(l) as f32 - dy) / k)
 }
 unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let g = gal();
@@ -3898,6 +3950,7 @@ fn run_extra(id: &str) {
 fn hide_now() {
     let cs = c();
     cs.closing = false;
+    cs.glass_wait = None;
     cs.quick.stop();
     cs.detail = None;
     cs.editing = false;
@@ -3925,13 +3978,15 @@ fn close() {
         gal_hide();
     }
     cs.open = false;
+    if cs.glass_wait.take().is_some() { cs.animate_panel = false; }
     menubar::sound_changed(false);
     cs.closed_at = unsafe { GetTickCount() };
     cs.drag = None;
     unsafe {
         let _ = KillTimer(cs.wnd, T_POLL);
     }
-    if shell::setting("animar_paineis", "1") != "1" {
+    if !cs.animate_panel {
+        ui::frame_clock(cs.wnd, WM_CC_FRAME, false);
         hide_now();
         return;
     }
@@ -4077,7 +4132,17 @@ fn click(p: Ponto) {
                         paint();
                     }
                     Det::Som => {
+                        if hit.arg == -99 {
+                            if audio_mirror::SELECT.fetch_xor(true, std::sync::atomic::Ordering::Relaxed) { audio_mirror::stop_all(); }
+                            paint();
+                            return;
+                        }
                         if let Some(o) = cs.det_outs.get(hit.arg as usize).cloned() {
+                            if audio_mirror::SELECT.load(std::sync::atomic::Ordering::Relaxed) {
+                                if !o.def { audio_mirror::toggle(o.id); }
+                                paint();
+                                return;
+                            }
                             set_default_output(&o.id);
                             read_fast();
                             cs.det_outs = outputs();
@@ -4260,6 +4325,16 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             return LRESULT(0);
         }
         WM_CC_FRAME => {
+            if let Some(start) = cs.glass_wait {
+                let elapsed = anim::now() - start;
+                if elapsed < 72.0 && !backdrop::panel_ready(cs.back) {
+                    ui::frame_ack(h, WM_CC_FRAME);
+                    return LRESULT(0);
+                }
+                cs.glass_wait = None;
+                cs.open_at = anim::now();
+                if crate::desempenho::ligado() { log!("Control Center: glass preparation took {elapsed:.1} ms"); }
+            }
             let mut knobs = step_knobs();
             let now = anim::now();
             knobs |= cs.luz.passo(cs.hover.x, cs.hover.y, ((now - cs.luz_at) / 1000.0) as f32);
@@ -4275,6 +4350,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             return LRESULT(0);
         }
         WM_CC_UPDATE => {
+            if w.0 == 4 {
+                MEDIA_PENDING.store(false, Ordering::Release);
+                if !cs.open { return LRESULT(0); }
+                read_media();
+            }
             if w.0 == 1 && cs.open {
                 pega_detail();
                 if cs.open && cs.detail.is_some() {
@@ -4333,7 +4413,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                     place();
                 }
                 read_fast();
-                read_media();
                 paint();
             }
             return LRESULT(0);
@@ -4347,7 +4426,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
-            if !cs.open {
+            if !cs.open || cs.glass_wait.is_some() {
                 return LRESULT(0);
             }
             if tahoe() && !cs.editing {
@@ -4786,13 +4865,26 @@ pub fn toggle() {
     cs.open = true;
     menubar::sound_changed(false);
     cs.closing = false;
+    cs.glass_wait = None;
     cs.quick.stop();
     cs.detail = None;
     cs.editing = false;
+    cs.animate_panel = shell::setting("animar_paineis", "1") == "1";
     cs.open_at = anim::now();
+    if cs.glass && backdrop::liquid() && backdrop::real() {
+        cs.glass_wait = Some(cs.open_at);
+        backdrop::fade(cs.back, 0.0, 1.0, 0.0, 0.0);
+    }
     place();
+    if cs.glass_wait.is_some() && backdrop::prepare_panel(cs.back) {
+        cs.glass_wait = None;
+    }
+    cs.open_at = anim::now();
     paint();
     unsafe {
+        if cs.glass && !liquid::leopard() {
+            let _ = ShowWindow(cs.back, SW_SHOWNOACTIVATE);
+        }
         let _ = ShowWindow(cs.wnd, SW_SHOW);
         let _ = SetForegroundWindow(cs.wnd);
         let _ = SetFocus(cs.wnd);

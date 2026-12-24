@@ -94,7 +94,6 @@ struct MenuVidro {
     radius: i32,
     w: i32,
     h: i32,
-    dark: bool,
     born: u32,
     fade_t0: u32,
     fade_ms: i32,
@@ -137,57 +136,6 @@ static HOST: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::ne
 /// Ajustes > "Menus de vidro (Liquid Glass)": o vidro claro do Dock em vez do vidro "regular" bem tingido
 fn menu_glass_on() -> bool {
     backdrop::liquid() && shell::setting("menu_vidro", "0") == "1"
-}
-/// a luminancia (0-1) do que esta atras de um retangulo da tela, -1 se nao deu para ler (como mede_fundo do Spotlight)
-fn lum_atras(r: &RECT) -> f32 {
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    if w <= 0 || h <= 0 {
-        return -1.0;
-    }
-    unsafe {
-        const BW: i32 = 24;
-        const BH: i32 = 16;
-        let sdc = GetDC(None);
-        let m = CreateCompatibleDC(sdc);
-        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: BW, biHeight: -BH, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
-        let mut bits = std::ptr::null_mut();
-        let mut lum = -1.0;
-        if let Ok(b) = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            if !bits.is_null() {
-                let o = SelectObject(m, b);
-                SetStretchBltMode(m, HALFTONE);
-                let _ = StretchBlt(m, 0, 0, BW, BH, sdc, r.left, r.top, w, h, SRCCOPY);
-                let _ = GdiFlush();
-                let px = std::slice::from_raw_parts(bits as *const u8, (BW * BH * 4) as usize);
-                lum = (px.chunks_exact(4).map(|p| (0.0722 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.2126 * p[2] as f64) / 255.0).sum::<f64>() / (BW * BH) as f64) as f32;
-                SelectObject(m, o);
-            }
-            let _ = DeleteObject(b);
-        }
-        let _ = DeleteDC(m);
-        ReleaseDC(None, sdc);
-        lum
-    }
-}
-/// A tinta do vidro dos menus ("Menus de vidro"): a cor segue sempre o tema, porque o texto do menu segue o tema.
-/// Antes a cor saía da luminância do que estava atrás: no modo claro, um menu sobre uma janela escura (VS Code)
-/// ganhava o vidro cinza-escuro com o texto preto do claro por cima. Agora a luminância (`lum`, 0-1, -1 = não deu
-/// para ler) só fecha o vidro quando o fundo é do tom oposto ao tema, para o vidro claro não sair estourado sobre o
-/// escuro (o "bloom" do Discord), nem o escuro sujo sobre o claro.
-fn clear_menu_tint(dark: bool, lum: f32) -> Cor {
-    // 0 com o fundo do mesmo tom do tema (ou sem leitura), 1 com o fundo no extremo oposto
-    let oposto = if lum < 0.0 {
-        0.0
-    } else if dark {
-        ((lum - 0.5) / 0.5).clamp(0.0, 1.0)
-    } else {
-        ((0.5 - lum) / 0.5).clamp(0.0, 1.0)
-    };
-    if dark {
-        col(0.10, 0.10, 0.11, 0.24 + 0.30 * oposto)
-    } else {
-        col(0.98, 0.98, 0.99, 0.30 + 0.30 * oposto)
-    }
 }
 fn golden_menus() -> bool {
     backdrop::liquid() && backdrop::current().golden
@@ -424,9 +372,10 @@ fn measure(l: &mut Level) {
 unsafe fn paint_on(l: &Level, rt: &ID2D1DeviceContext) {
     let (tf, tf_r) = formats();
     let tf_icon = s().tf_icon.clone();
-    let dark = ui::dark();
-    let clear = l.glass && menu_glass_on(); // vidro do Dock: a tinta fica quase toda no vidro
-    let Ok(br) = rt.CreateSolidColorBrush(&if dark { col(0.16, 0.16, 0.17, if clear { 0.22 } else { 0.40 }) } else { col(0.97, 0.97, 0.97, if clear { 0.24 } else { 0.45 }) }, None) else { return };
+    let clear = l.glass && menu_glass_on();
+    let dark = clear || ui::dark();
+    let fill = if clear { col(1.0, 1.0, 1.0, 0.03) } else if dark { col(0.16, 0.16, 0.17, 0.40) } else { col(0.97, 0.97, 0.97, 0.45) };
+    let Ok(br) = rt.CreateSolidColorBrush(&fill, None) else { return };
     rt.FillRectangle(&rf(0.0, 0.0, l.w, l.view), &br);
     let (up, down) = (up_arrow(l), down_arrow(l));
     let mut base = mat::ident();
@@ -1004,9 +953,7 @@ fn open_level(native: HWND, menu: HMENU, nr: RECT) {
             // bem fosco e com tinta firme: o texto não pode disputar com o que está atrás
             let pcs = [backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: menu_r() * l.scale, ..Default::default() }];
             if menu_glass_on() {
-                // a cor segue o tema (o texto segue o tema); o que esta atras so fecha o vidro: claro sobre escuro sai estourado (Discord: "bloom")
-                let lum = lum_atras(&RECT { left: x, top: y, right: x + wpx, bottom: y + hpx });
-                backdrop::set_menu(l.back, wpx as f32, hpx as f32, &pcs, clear_menu_tint(dark, lum), 4.0);
+                backdrop::set_menu(l.back, wpx as f32, hpx as f32, &pcs, backdrop::surface_tint(true), backdrop::PANEL_FROST);
             } else {
                 backdrop::set_menu(l.back, wpx as f32, hpx as f32, &pcs, if dark { col(0.13, 0.13, 0.14, 0.62) } else { col(0.97, 0.97, 0.98, 0.66) }, 18.0);
             }
@@ -1391,7 +1338,7 @@ pub fn vidro_msg(m: u32, w_: WPARAM, l: LPARAM) -> Option<LRESULT> {
         if let Some(mut v) = st.mv.remove(&k) {
             mv_free(&mut v);
         }
-        let mut v = MenuVidro { dark: p & 4 != 0, margin: ((p >> 4) & 0xFFF) as i32, radius: ((p >> 16) & 0xFFF) as i32, born: GetTickCount(), fade_ms: 160, ..Default::default() };
+        let mut v = MenuVidro { margin: ((p >> 4) & 0xFFF) as i32, radius: ((p >> 16) & 0xFFF) as i32, born: GetTickCount(), fade_ms: 160, ..Default::default() };
         let mut r = RECT::default();
         let _ = GetWindowRect(menu, &mut r);
         r = RECT { left: r.left + v.margin, top: r.top + v.margin, right: r.right - v.margin, bottom: r.bottom - v.margin };
@@ -1415,8 +1362,7 @@ pub fn vidro_msg(m: u32, w_: WPARAM, l: LPARAM) -> Option<LRESULT> {
         }
         let nc: u32 = 1;
         let _ = DwmSetWindowAttribute(v.back, DWMWINDOWATTRIBUTE(33), &nc as *const _ as *const _, 4); // sem o canto do DWM
-        let lum = lum_atras(&r);
-        backdrop::set_menu(v.back, v.w as f32, v.h as f32, &[backdrop::Piece { r: rf(0.0, 0.0, v.w as f32, v.h as f32), radius: v.radius as f32, ..Default::default() }], clear_menu_tint(v.dark, lum), 4.0);
+        backdrop::set_menu(v.back, v.w as f32, v.h as f32, &[backdrop::Piece { r: rf(0.0, 0.0, v.w as f32, v.h as f32), radius: v.radius as f32, ..Default::default() }], backdrop::surface_tint(true), backdrop::PANEL_FROST);
         let _ = SetWindowPos(v.back, menu, r.left, r.top, v.w, v.h, SWP_NOACTIVATE | SWP_SHOWWINDOW); // logo atrás do menu
         st.mv.insert(k, v);
         if st.mv_timer == 0 {

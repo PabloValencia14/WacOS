@@ -564,7 +564,7 @@ pub fn lyric_window(title: &str, artist: &str, position: f64) -> Vec<(f64, Strin
     let cached = native_track().lock().unwrap();
     if cached.title != title || cached.artist != artist { return Vec::new(); }
     let active = (cached.lines.partition_point(|line| line.0 <= position) as i32 - 1).max(0);
-    cached.lines.iter().enumerate().skip(active.saturating_sub(2) as usize).take(7)
+    cached.lines.iter().enumerate().skip((active - 2).max(0) as usize).take(7)
         .map(|(index, (time, words))| (*time, words.clone(), index as i32 - active)).collect()
 }
 
