@@ -2802,7 +2802,7 @@ fn barra_rect() -> Option<RectF> {
 unsafe fn draw_icon_glow(rt: &ID2D1RenderTarget, iw: RectF, dark: bool, pressed: bool, drop_hl: bool) {
     let (cx, cy) = ((iw.left + iw.right) / 2.0, (iw.top + iw.bottom) / 2.0);
     let r = (iw.right - iw.left).max(iw.bottom - iw.top) * 0.58;
-    let a = if drop_hl {
+    let a: f32 = if drop_hl {
         if dark { 0.34 } else { 0.48 }
     } else if pressed {
         if dark { 0.24 } else { 0.38 }
@@ -2811,12 +2811,27 @@ unsafe fn draw_icon_glow(rt: &ID2D1RenderTarget, iw: RectF, dark: bool, pressed:
     } else {
         0.28
     };
-    let stops = [
-        (0.0, col(1.0, 1.0, 1.0, a)),
-        (0.50, col(1.0, 1.0, 1.0, a * 0.38)),
-        (1.0, col(1.0, 1.0, 1.0, 0.0)),
-    ];
-    if let Some(rb) = comum::radial(rt, &stops, pt(cx, cy), pt(0.0, 0.0), r, r) {
+    thread_local! {
+        static GLOW: std::cell::RefCell<Option<(ID2D1RenderTarget, ID2D1RadialGradientBrush)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let rb = GLOW.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().map(|(t, _)| t != rt).unwrap_or(true) {
+            let stops = [
+                (0.0, col(1.0, 1.0, 1.0, 1.0)),
+                (0.50, col(1.0, 1.0, 1.0, 0.38)),
+                (1.0, col(1.0, 1.0, 1.0, 0.0)),
+            ];
+            *slot = comum::radial(rt, &stops, pt(0.0, 0.0), pt(0.0, 0.0), 1.0, 1.0).map(|b| (rt.clone(), b));
+        }
+        slot.as_ref().map(|(_, b)| b.clone())
+    });
+    if let Some(rb) = rb {
+        rb.SetCenter(pt(cx, cy));
+        rb.SetRadiusX(r);
+        rb.SetRadiusY(r);
+        rb.SetOpacity(a.clamp(0.0, 1.0));
         rt.FillEllipse(&ell(pt(cx, cy), r, r), &rb);
     }
 }
@@ -2835,12 +2850,27 @@ unsafe fn draw_contact_shadow(rt: &ID2D1RenderTarget, iw: RectF, mac: bool, dark
     let rx = vis_w * 0.38;
     let ry = (vis_w * 0.075).max(1.4);
     let a = (if dark { 0.26 } else { 0.18 }) * atten;
-    let stops = [
-        (0.0, col(0.0, 0.0, 0.0, a)),
-        (0.55, col(0.0, 0.0, 0.0, a * 0.42)),
-        (1.0, col(0.0, 0.0, 0.0, 0.0)),
-    ];
-    if let Some(rb) = comum::radial(rt, &stops, pt(cx, vis_bot), pt(0.0, 0.0), rx, ry) {
+    thread_local! {
+        static SHADOW: std::cell::RefCell<Option<(ID2D1RenderTarget, ID2D1RadialGradientBrush)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let rb = SHADOW.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().map(|(t, _)| t != rt).unwrap_or(true) {
+            let stops = [
+                (0.0, col(0.0, 0.0, 0.0, 1.0)),
+                (0.55, col(0.0, 0.0, 0.0, 0.42)),
+                (1.0, col(0.0, 0.0, 0.0, 0.0)),
+            ];
+            *slot = comum::radial(rt, &stops, pt(0.0, 0.0), pt(0.0, 0.0), 1.0, 1.0).map(|b| (rt.clone(), b));
+        }
+        slot.as_ref().map(|(_, b)| b.clone())
+    });
+    if let Some(rb) = rb {
+        rb.SetCenter(pt(cx, vis_bot));
+        rb.SetRadiusX(rx);
+        rb.SetRadiusY(ry);
+        rb.SetOpacity(a.clamp(0.0, 1.0));
         rt.FillEllipse(&ell(pt(cx, vis_bot), rx, ry), &rb);
     }
 }
@@ -2851,17 +2881,27 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
     rt.GetTransform(&mut base);
     let dock_t = mat::mul(&dock_matrix(), &base);
     rt.SetTransform(&dock_t);
+    thread_local! {
+        static SOLID: std::cell::RefCell<Option<(ID2D1RenderTarget, ID2D1SolidColorBrush)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let Some(br) = SOLID.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().map(|(t, _)| t != rt).unwrap_or(true) {
+            *slot = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0), None).ok().map(|b| (rt.clone(), b));
+        }
+        slot.as_ref().map(|(_, b)| b.clone())
+    }) else { return };
     if let Some(p) = barra_rect() {
         // a barrinha some conforme o Dock aparece
         let a = (1.0 - st.reveal).clamp(0.0, 1.0);
-        if let Ok(b) = rt.CreateSolidColorBrush(&col(0.86, 0.86, 0.88, 0.55 * a), None) {
-            rt.FillRoundedRectangle(&comum::rr(p, 2.5, 2.5), &b);
-            b.SetColor(&col(0.0, 0.0, 0.0, 0.12 * a));
-            rt.DrawRoundedRectangle(&comum::rr(p, 2.5, 2.5), &b, 0.5, None);
-        }
+        br.SetColor(&col(0.86, 0.86, 0.88, 0.55 * a));
+        rt.FillRoundedRectangle(&comum::rr(p, 2.5, 2.5), &br);
+        br.SetColor(&col(0.0, 0.0, 0.0, 0.12 * a));
+        rt.DrawRoundedRectangle(&comum::rr(p, 2.5, 2.5), &br, 0.5, None);
     }
     let dark = ui::dark();
-    let Ok(br) = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 0.004), None) else { return };
+    br.SetColor(&col(0.0, 0.0, 0.0, 0.004));
     let rad = dock_radius();
     let bg = st.bg;
     let tile = st.tile;
@@ -2952,6 +2992,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
     // janela de fundo do Dock (o corpo do ícone é 80 % do quadro, cantos de 22,5 %, como a grade do macOS)
     let com_lentes = !leo && st.glass && st.foto.is_none() && backdrop::real() && backdrop::vidro_gpu() && matches!(ui::icon_style().as_str(), "transparente" | "tingido");
     let bgw = rect_to_win(bg);
+    let show_indicators = shell::setting_eq("indicadores", "1", "1");
     st.lentes.clear();
     for i in 0..st.items.len() {
         let it = st.items[i];
@@ -3165,16 +3206,28 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             rt.SetTransform(&dock_t);
         }
         // ponto de app aberto; o Finder, como no Mac, está sempre aberto
-        if it.kind == Kind::App && (!l[it.app as usize].wins.is_empty() || l[it.app as usize].finder) && shell::setting("indicadores", "1") == "1" {
+        if show_indicators && it.kind == Kind::App && (!l[it.app as usize].wins.is_empty() || l[it.app as usize].finder) {
             if leo {
                 // Leopard: a luz azul do app aberto, acesa no tampo junto da borda da frente
                 let lc = pt(it.cx, bg.bottom - tile * 0.13);
                 let (rx, ry) = ((tile * 0.14).max(3.0), (tile * 0.06).max(1.5));
-                let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: col(1.0, 1.0, 1.0, 1.0) }, D2D1_GRADIENT_STOP { position: 0.32, color: col(0.72, 0.87, 1.0, 0.95) }, D2D1_GRADIENT_STOP { position: 1.0, color: col(0.40, 0.58, 0.92, 0.0) }];
-                if let Ok(gs) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
-                    if let Ok(rb) = rt.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: lc, gradientOriginOffset: pt(0.0, 0.0), radiusX: rx, radiusY: ry }, None, &gs) {
-                        rt.FillEllipse(&ell(lc, rx, ry), &rb);
+                thread_local! {
+                    static LEO_DOT: std::cell::RefCell<Option<(ID2D1RenderTarget, ID2D1RadialGradientBrush)>> =
+                        const { std::cell::RefCell::new(None) };
+                }
+                let rb = LEO_DOT.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    if slot.as_ref().map(|(t, _)| t != rt).unwrap_or(true) {
+                        let stops = [(0.0, col(1.0, 1.0, 1.0, 1.0)), (0.32, col(0.72, 0.87, 1.0, 0.95)), (1.0, col(0.40, 0.58, 0.92, 0.0))];
+                        *slot = comum::radial(rt, &stops, pt(0.0, 0.0), pt(0.0, 0.0), 1.0, 1.0).map(|b| (rt.clone(), b));
                     }
+                    slot.as_ref().map(|(_, b)| b.clone())
+                });
+                if let Some(rb) = rb {
+                    rb.SetCenter(lc);
+                    rb.SetRadiusX(rx);
+                    rb.SetRadiusY(ry);
+                    rt.FillEllipse(&ell(lc, rx, ry), &rb);
                 }
             } else {
                 let th = tahoe();
@@ -3242,16 +3295,37 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         } else {
             // PR #345: a caixa e a setinha numa forma só, para o contorno seguir por fora sem emenda na junção
             let tp = lb.tri;
-            let bolha: Option<ID2D1PathGeometry> = (|| {
-                let f = ui::d2d();
-                let caixa = f.CreateRoundedRectangleGeometry(&comum::rr(r, 6.0, 6.0)).ok()?;
-                let seta = path(&tp, true)?;
-                let g = f.CreatePathGeometry().ok()?;
-                let sk = g.Open().ok()?;
-                caixa.CombineWithGeometry(&seta, D2D1_COMBINE_MODE_UNION, None, 0.25, &sk).ok()?;
-                sk.Close().ok()?;
-                Some(g)
-            })();
+            let key = [
+                r.left.to_bits(), r.top.to_bits(), r.right.to_bits(), r.bottom.to_bits(),
+                tp[0].x.to_bits(), tp[0].y.to_bits(), tp[1].x.to_bits(), tp[1].y.to_bits(),
+                tp[2].x.to_bits(), tp[2].y.to_bits(),
+            ];
+            thread_local! {
+                static BOLHA: std::cell::RefCell<Option<([u32; 10], ID2D1PathGeometry)>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            let bolha: Option<ID2D1PathGeometry> = BOLHA.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if let Some((k, g)) = slot.as_ref() {
+                    if *k == key {
+                        return Some(g.clone());
+                    }
+                }
+                let built = (|| {
+                    let f = ui::d2d();
+                    let caixa = f.CreateRoundedRectangleGeometry(&comum::rr(r, 6.0, 6.0)).ok()?;
+                    let seta = path(&tp, true)?;
+                    let g = f.CreatePathGeometry().ok()?;
+                    let sk = g.Open().ok()?;
+                    caixa.CombineWithGeometry(&seta, D2D1_COMBINE_MODE_UNION, None, 0.25, &sk).ok()?;
+                    sk.Close().ok()?;
+                    Some(g)
+                })();
+                if let Some(ref g) = built {
+                    *slot = Some((key, g.clone()));
+                }
+                built
+            });
             br.SetColor(&if dark { col(0.17, 0.17, 0.18, 0.92) } else { col(0.94, 0.94, 0.95, 0.95) });
             match &bolha {
                 Some(g) => rt.FillGeometry(g, &br, None),

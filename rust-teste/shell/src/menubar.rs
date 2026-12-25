@@ -1498,10 +1498,11 @@ unsafe fn gradient(rt: &ID2D1RenderTarget, stops: &[(f32, Cor)], a: Ponto, b: Po
     rt.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: a, endPoint: b }, None, &sc).ok()
 }
 unsafe fn txt(rt: &ID2D1RenderTarget, t: &str, tf: &IDWriteTextFormat, r: RectF, b: &ID2D1SolidColorBrush) {
-    let w_ = w(t);
     // Sequoia: as maiúsculas de 6 a 15 numa barra de 24 (1 acima do centro), como no print do Mac
     let r = if tema_seq() { rf(r.left, r.top - 1.0, r.right, r.bottom - 1.0) } else { r };
-    rt.DrawText(&w_, tf, &r, b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    ui::with_utf16(t, |w_| {
+        rt.DrawText(w_, tf, &r, b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    });
 }
 unsafe fn draw_battery(
     rt: &ID2D1RenderTarget,
@@ -1590,7 +1591,7 @@ unsafe fn draw_battery(
             })()
         };
         if let Some(g) = raio {
-            if let Ok(st) = ui::d2d().CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() }, None) {
+            if let Some(st) = ui::stroke_join_round() {
                 dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
                 br.SetColor(&col(0.0, 0.0, 0.0, 0.0));
                 dc.DrawGeometry(&g, br, 2.4, &st);
@@ -1602,8 +1603,8 @@ unsafe fn draw_battery(
         dc.PopLayer();
     }
     if inside || (charging && dc_mac.is_none()) {
-        let number = w(&pct.to_string());
-        let tf = inside.then(|| ui::format(9.5, DWRITE_FONT_WEIGHT_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER));
+        let number = pct.to_string();
+        let tf = inside.then(|| ui::format_cached(9.5, DWRITE_FONT_WEIGHT_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER));
         let text_right = body.right - if charging { 6.5 } else { 0.0 };
         let text_rect = rf(body.left, body.top, text_right, body.bottom);
         let bolt_x = if inside { body.right - 6.0 } else { (body.left + body.right - 3.8) * 0.5 };
@@ -1627,7 +1628,9 @@ unsafe fn draw_battery(
                 br.SetColor(&color);
                 if let Some(tf) = &tf {
                     // Keep the digits centered in the battery instead of using the menu text offset.
-                    rt.DrawText(&number, tf, &text_rect, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    ui::with_utf16(&number, |ws| {
+                        rt.DrawText(ws, tf, &text_rect, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    });
                 }
                 if let Some(bolt) = &bolt {
                     rt.FillGeometry(bolt, br, None);
@@ -1710,8 +1713,7 @@ unsafe fn arco_ia(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, cx: f32, cy
         return;
     }
     let n = (fim / 0.12).ceil().max(2.0) as usize;
-    let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: D2D1_DASH_STYLE_SOLID, dashOffset: 0.0 };
-    let estilo = ui::d2d().CreateStrokeStyle(&props, None).ok();
+    let estilo = ui::stroke_round();
     if let Ok(g) = ui::d2d().CreatePathGeometry() {
         if let Ok(sk) = g.Open() {
             sk.BeginFigure(pt(cx, cy - r), D2D1_FIGURE_BEGIN_HOLLOW);
@@ -2081,8 +2083,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
                     sk.AddLines(&[pt(cx + w2, cy + h2 * 0.48), pt(cx, cy + h2), pt(cx, cy - h2), pt(cx + w2, cy - h2 * 0.48), pt(cx - w2, cy + h2 * 0.48)]);
                     sk.EndFigure(D2D1_FIGURE_END_OPEN);
                     let _ = sk.Close();
-                    let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
-                    let stroke = ui::d2d().CreateStrokeStyle(&props, None).ok();
+                    let stroke = ui::stroke_round();
                     rt.DrawGeometry(&g, &br, 1.5, stroke.as_ref());
                 }
             }

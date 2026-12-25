@@ -479,12 +479,26 @@ pub unsafe fn capsule(dc: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: Rect
     br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.075) } else { col(1.0, 1.0, 1.0, 0.94) });
     dc.FillRoundedRectangle(&rr(r, radius, radius), br);
     let fio = crate::vidro::contorno(); // vidro_contorno (GitHub #3): a força dos contornos
-    let st = if dark {
-        [(0.0, col(1.0, 1.0, 1.0, 0.20 * fio)), (0.5, col(1.0, 1.0, 1.0, 0.05 * fio)), (1.0, col(1.0, 1.0, 1.0, 0.10 * fio))]
-    } else {
-        [(0.0, col(0.0, 0.0, 0.0, 0.05 * fio)), (0.5, col(0.0, 0.0, 0.0, 0.07 * fio)), (1.0, col(0.0, 0.0, 0.0, 0.12 * fio))]
-    };
-    if let Some(lg) = gradient(dc, &st, (0.0, r.top), (0.0, r.bottom)) {
+    thread_local! {
+        static CAPSULE_RIM: RefCell<Option<(ID2D1RenderTarget, bool, u32, ID2D1LinearGradientBrush)>> =
+            const { RefCell::new(None) };
+    }
+    let fio_bits = fio.to_bits();
+    let lg = CAPSULE_RIM.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().map(|(t, d, f, _)| t != dc || *d != dark || *f != fio_bits).unwrap_or(true) {
+            let st = if dark {
+                [(0.0, col(1.0, 1.0, 1.0, 0.20 * fio)), (0.5, col(1.0, 1.0, 1.0, 0.05 * fio)), (1.0, col(1.0, 1.0, 1.0, 0.10 * fio))]
+            } else {
+                [(0.0, col(0.0, 0.0, 0.0, 0.05 * fio)), (0.5, col(0.0, 0.0, 0.0, 0.07 * fio)), (1.0, col(0.0, 0.0, 0.0, 0.12 * fio))]
+            };
+            *slot = gradient(dc, &st, (0.0, 0.0), (0.0, 1.0)).map(|b| (dc.clone(), dark, fio_bits, b));
+        }
+        slot.as_ref().map(|(_, _, _, b)| b.clone())
+    });
+    if let Some(lg) = lg {
+        lg.SetStartPoint(pt(0.0, r.top));
+        lg.SetEndPoint(pt(0.0, r.bottom));
         dc.DrawRoundedRectangle(&rr(rf(r.left + 0.25, r.top + 0.25, r.right - 0.25, r.bottom - 0.25), radius, radius), &lg, 0.6, None);
     }
     if !dark {
@@ -506,8 +520,22 @@ pub unsafe fn panel(dc: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: RectF,
         dc.FillGeometry(b, br, None);
     }
     if let Some(i) = &inner {
-        let st = [(0.0, col(1.0, 1.0, 1.0, b(0.34, 0.95))), (0.25, col(1.0, 1.0, 1.0, b(0.08, 0.45))), (0.75, col(1.0, 1.0, 1.0, b(0.05, 0.35))), (1.0, col(1.0, 1.0, 1.0, b(0.22, 0.80)))];
-        if let Some(lg) = gradient(dc, &st, (r.left, r.top), (r.right, r.bottom)) {
+        thread_local! {
+            static PANEL_RIM: RefCell<Option<(ID2D1RenderTarget, bool, u32, ID2D1LinearGradientBrush)>> =
+                const { RefCell::new(None) };
+        }
+        let fio_bits = fio.to_bits();
+        let lg = PANEL_RIM.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().map(|(t, d, f, _)| t != dc || *d != dark || *f != fio_bits).unwrap_or(true) {
+                let st = [(0.0, col(1.0, 1.0, 1.0, b(0.34, 0.95))), (0.25, col(1.0, 1.0, 1.0, b(0.08, 0.45))), (0.75, col(1.0, 1.0, 1.0, b(0.05, 0.35))), (1.0, col(1.0, 1.0, 1.0, b(0.22, 0.80)))];
+                *slot = gradient(dc, &st, (0.0, 0.0), (1.0, 1.0)).map(|br| (dc.clone(), dark, fio_bits, br));
+            }
+            slot.as_ref().map(|(_, _, _, br)| br.clone())
+        });
+        if let Some(lg) = lg {
+            lg.SetStartPoint(pt(r.left, r.top));
+            lg.SetEndPoint(pt(r.right, r.bottom));
             dc.DrawGeometry(i, &lg, 1.0, None);
         }
     }

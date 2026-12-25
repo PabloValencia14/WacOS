@@ -89,6 +89,13 @@ pub fn init() -> bool {
 }
 /// tema escuro do Windows, relido só quando a chave muda (aviso do Registro)
 fn tema_do_windows_escuro() -> bool {
+    static LAST_CHECK: AtomicU32 = AtomicU32::new(0);
+    static CACHED: AtomicBool = AtomicBool::new(false);
+    let now = unsafe { GetTickCount() } | 1;
+    let prev = LAST_CHECK.load(Ordering::Relaxed);
+    if prev != 0 && now.wrapping_sub(prev) < 100 {
+        return CACHED.load(Ordering::Relaxed);
+    }
     struct T {
         k: isize,
         mudou: isize,
@@ -96,11 +103,15 @@ fn tema_do_windows_escuro() -> bool {
         escuro: bool,
     }
     static ST: Mutex<Option<T>> = Mutex::new(None);
-    unsafe {
+    let escuro = unsafe {
         let mut g = ST.lock().unwrap();
         if let Some(t) = g.as_ref() {
             if t.pronto && (t.mudou == 0 || WaitForSingleObject(HANDLE(t.mudou as *mut c_void), 0) != WAIT_OBJECT_0) {
-                return t.escuro;
+                let v = t.escuro;
+                drop(g);
+                CACHED.store(v, Ordering::Relaxed);
+                LAST_CHECK.store(now, Ordering::Relaxed);
+                return v;
             }
         }
         if g.is_none() {
@@ -121,13 +132,32 @@ fn tema_do_windows_escuro() -> bool {
         }
         t.pronto = true;
         t.escuro
-    }
+    };
+    CACHED.store(escuro, Ordering::Relaxed);
+    LAST_CHECK.store(now, Ordering::Relaxed);
+    escuro
 }
 /// ajuste "tema": auto (segue o Windows), claro ou escuro
 pub fn dark() -> bool {
-    match shell::setting("tema", "auto").as_str() {
-        "claro" => false,
-        "escuro" => true,
+    // 0 = auto, 1 = claro, 2 = escuro; só relê o RwLock quando `shell::geracao()` muda
+    static MODE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let gen = shell::geracao();
+    let mode = if MODE_GEN.load(Ordering::Acquire) == gen {
+        MODE.load(Ordering::Relaxed)
+    } else {
+        let m = shell::with_setting("tema", "auto", |v| match v {
+            "claro" => 1,
+            "escuro" => 2,
+            _ => 0,
+        });
+        MODE.store(m, Ordering::Relaxed);
+        MODE_GEN.store(gen, Ordering::Release);
+        m
+    };
+    match mode {
+        1 => false,
+        2 => true,
         _ => tema_do_windows_escuro(),
     }
 }
@@ -1910,6 +1940,170 @@ pub fn format_face(face: &str, size: f32, wt: DWRITE_FONT_WEIGHT) -> IDWriteText
         None => fmt(size, wt),
     }
 }
+/// Codifica UTF-16 na pilha para textos curtos (<= 128 unidades), evitando alocação no heap por quadro.
+#[inline]
+pub fn with_utf16<R>(s: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    if s.len() <= 128 {
+        let mut buf = [0u16; 128];
+        let mut n = 0usize;
+        for u in s.encode_utf16() {
+            if n < buf.len() {
+                buf[n] = u;
+                n += 1;
+            } else {
+                let v = w(s);
+                return f(&v);
+            }
+        }
+        f(&buf[..n])
+    } else {
+        let v = w(s);
+        f(&v)
+    }
+}
+/// Formatos de texto imutáveis em cache por thread (não altere alinhamento/quebra no retorno).
+pub fn format_cached(size: f32, wt: DWRITE_FONT_WEIGHT, icons: bool, a: DWRITE_TEXT_ALIGNMENT) -> IDWriteTextFormat {
+    let key = (size.to_bits(), wt.0, icons, a.0, comum::idioma::rtl());
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::VecDeque<((u32, i32, bool, i32, bool), IDWriteTextFormat)>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+    if let Some(hit) = CACHE.with(|c| c.borrow().iter().rev().find(|(k, _)| *k == key).map(|(_, tf)| tf.clone())) {
+        return hit;
+    }
+    let tf = format(size, wt, icons, a);
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 64 {
+            c.pop_front();
+        }
+        c.push_back((key, tf.clone()));
+    });
+    tf
+}
+pub fn fmt_cached(size: f32, wt: DWRITE_FONT_WEIGHT) -> IDWriteTextFormat {
+    format_cached(size, wt, false, DWRITE_TEXT_ALIGNMENT_LEADING)
+}
+/// Estilos de traço imutáveis (pertencem à fábrica D2D): evita `CreateStrokeStyle` a cada quadro.
+pub fn stroke_round() -> Option<ID2D1StrokeStyle> {
+    thread_local! {
+        static S: std::cell::RefCell<Option<ID2D1StrokeStyle>> = const { std::cell::RefCell::new(None) };
+    }
+    S.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = unsafe {
+                d2d()
+                    .CreateStrokeStyle(
+                        &D2D1_STROKE_STYLE_PROPERTIES {
+                            startCap: D2D1_CAP_STYLE_ROUND,
+                            endCap: D2D1_CAP_STYLE_ROUND,
+                            dashCap: D2D1_CAP_STYLE_ROUND,
+                            lineJoin: D2D1_LINE_JOIN_ROUND,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .ok()
+            };
+        }
+        slot.clone()
+    })
+}
+pub fn stroke_round_flat() -> Option<ID2D1StrokeStyle> {
+    thread_local! {
+        static S: std::cell::RefCell<Option<ID2D1StrokeStyle>> = const { std::cell::RefCell::new(None) };
+    }
+    S.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = unsafe {
+                d2d()
+                    .CreateStrokeStyle(
+                        &D2D1_STROKE_STYLE_PROPERTIES {
+                            startCap: D2D1_CAP_STYLE_ROUND,
+                            endCap: D2D1_CAP_STYLE_FLAT,
+                            lineJoin: D2D1_LINE_JOIN_ROUND,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .ok()
+            };
+        }
+        slot.clone()
+    })
+}
+pub fn stroke_join_round() -> Option<ID2D1StrokeStyle> {
+    thread_local! {
+        static S: std::cell::RefCell<Option<ID2D1StrokeStyle>> = const { std::cell::RefCell::new(None) };
+    }
+    S.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = unsafe {
+                d2d()
+                    .CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() }, None)
+                    .ok()
+            };
+        }
+        slot.clone()
+    })
+}
+pub fn stroke_dash_4_3() -> Option<ID2D1StrokeStyle> {
+    thread_local! {
+        static S: std::cell::RefCell<Option<ID2D1StrokeStyle>> = const { std::cell::RefCell::new(None) };
+    }
+    S.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = unsafe {
+                d2d()
+                    .CreateStrokeStyle(
+                        &D2D1_STROKE_STYLE_PROPERTIES {
+                            startCap: D2D1_CAP_STYLE_ROUND,
+                            endCap: D2D1_CAP_STYLE_ROUND,
+                            dashCap: D2D1_CAP_STYLE_ROUND,
+                            lineJoin: D2D1_LINE_JOIN_ROUND,
+                            miterLimit: 10.0,
+                            dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                            dashOffset: 0.0,
+                        },
+                        Some(&[4.0, 3.0]),
+                    )
+                    .ok()
+            };
+        }
+        slot.clone()
+    })
+}
+pub fn stroke_dash_10_10() -> Option<ID2D1StrokeStyle> {
+    thread_local! {
+        static S: std::cell::RefCell<Option<ID2D1StrokeStyle>> = const { std::cell::RefCell::new(None) };
+    }
+    S.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = unsafe {
+                d2d()
+                    .CreateStrokeStyle(
+                        &D2D1_STROKE_STYLE_PROPERTIES {
+                            startCap: D2D1_CAP_STYLE_ROUND,
+                            endCap: D2D1_CAP_STYLE_ROUND,
+                            dashCap: D2D1_CAP_STYLE_ROUND,
+                            lineJoin: D2D1_LINE_JOIN_ROUND,
+                            miterLimit: 10.0,
+                            dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                            dashOffset: 0.0,
+                        },
+                        Some(&[10.0, 10.0]),
+                    )
+                    .ok()
+            };
+        }
+        slot.clone()
+    })
+}
 pub fn text_width(tf: &IDWriteTextFormat, s: &str) -> f32 {
     // Keep short, recurring UI measurements local to each drawing thread.
     // Retaining the format prevents COM address reuse from matching a different font.
@@ -1924,7 +2118,7 @@ pub fn text_width(tf: &IDWriteTextFormat, s: &str) -> f32 {
         }
     }
     unsafe {
-        let Ok(tl) = dw().CreateTextLayout(&w(s), tf, 10000.0, 100.0) else { return 0.0 };
+        let Ok(tl) = with_utf16(s, |ws| dw().CreateTextLayout(ws, tf, 10000.0, 100.0)) else { return 0.0 };
         let mut m = DWRITE_TEXT_METRICS::default();
         if tl.GetMetrics(&mut m).is_err() { return 0.0; }
         let width = m.widthIncludingTrailingWhitespace;
@@ -1943,8 +2137,9 @@ pub unsafe fn text(rt: &ID2D1RenderTarget, s: &str, tf: &IDWriteTextFormat, r: R
     if s.is_empty() {
         return;
     }
-    let ws = w(s);
-    rt.DrawText(&ws, tf, &r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    with_utf16(s, |ws| {
+        rt.DrawText(ws, tf, &r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    });
 }
 pub fn bitmap(rt: &ID2D1RenderTarget, w: u32, h: u32, bgra: &[u8]) -> Option<ID2D1Bitmap> {
     if w == 0 || h == 0 || bgra.len() < (w * h * 4) as usize {
@@ -3262,5 +3457,15 @@ mod normalize_tests {
         normalize_mac_icon(&mut img);
         let (_, y0, _, y1) = solid_bbox(&img);
         assert!(y0 <= 4 && y1 >= 251, "y0={y0}, y1={y1}");
+    }
+
+    #[test]
+    fn with_utf16_matches_w_for_short_unicode_and_long_strings() {
+        let long = "a".repeat(200);
+        for s in ["", "WacOS", "São Paulo — 100%", "🎵 Music 🔊", long.as_str()] {
+            let expected = w(s);
+            let actual = with_utf16(s, |ws| ws.to_vec());
+            assert_eq!(actual, expected, "mismatch for {s:?}");
+        }
     }
 }

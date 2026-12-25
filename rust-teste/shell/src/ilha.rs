@@ -5316,7 +5316,7 @@ unsafe fn modo_simbolo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, id: H
         }
     }
     let _ = sk.Close();
-    let ss = ui::d2d().CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_FLAT, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() }, None).ok();
+    let ss = ui::stroke_round_flat();
     br.SetColor(&tinta(&cor));
     dc.DrawGeometry(&g, br, (s * 0.115).max(1.2), ss.as_ref());
     // as cabeças das setas, cheias
@@ -5345,7 +5345,7 @@ unsafe fn ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, rad
     sk.AddArc(&D2D1_ARC_SEGMENT { point: pt(c.x + rad * a1.cos(), c.y + rad * a1.sin()), size: D2D_SIZE_F { width: rad, height: rad }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: if f > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL } });
     sk.EndFigure(D2D1_FIGURE_END_OPEN);
     let _ = sk.Close();
-    let ss = ui::d2d().CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() }, None).ok();
+    let ss = ui::stroke_round();
     br.SetColor(&tinta(&if painel_wacos_aberto() { acento_wacos() } else { ORANGE }));
     dc.DrawGeometry(&g, br, stroke, ss.as_ref());
 }
@@ -5480,9 +5480,7 @@ unsafe fn draw_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rect
     let (l, r) = (b.left + 12.0, b.right - 12.0);
     let bx = rf(l, y0 + 2.0, r, y0 + BODY_H - 14.0);
     if st.shelf.is_empty() || st.drag_in {
-        let ss = ui::d2d()
-            .CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: D2D1_DASH_STYLE_CUSTOM, dashOffset: 0.0 }, Some(&[4.0, 3.0]))
-            .ok();
+        let ss = ui::stroke_dash_4_3();
         let rr = if st.theme == Theme::Leopard { 6.0 } else { 14.0 };
         if st.drag_in {
             br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08)));
@@ -10388,7 +10386,7 @@ unsafe fn draw_boring_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     let fim = (top + rows as f32 * 96.0 + 8.0).max(viewport.bottom - 4.0);
     let share = rf(l, top, l + 106.0, fim);
     let area = rf(l + 118.0, top, r, fim);
-    let style = ui::d2d().CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: D2D1_DASH_STYLE_CUSTOM, dashOffset: 0.0 }, Some(&[10.0, 10.0])).ok();
+    let style = ui::stroke_dash_10_10();
     let ac = ui::accent();
     br.SetColor(&tinta(&if st.drag_in { col(ac.r, ac.g, ac.b, 0.9) } else { col(1.0, 1.0, 1.0, 0.1) }));
     dc.DrawRoundedRectangle(&comum::rr(area, 16.0, 16.0), br, 3.0, style.as_ref());
@@ -12341,9 +12339,7 @@ unsafe fn draw_medio_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     text(dc, br, &tr("Estante"), &fonte_painel(14.0, DWRITE_FONT_WEIGHT_BOLD), rf(l + 4.0, b.top + 18.0, b.right - 110.0, b.top + 38.0), WHITE);
     let bx = rf(l, b.top + 46.0, r, b.bottom - 14.0);
     if st.shelf.is_empty() || st.drag_in {
-        let ss = ui::d2d()
-            .CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: D2D1_DASH_STYLE_CUSTOM, dashOffset: 0.0 }, Some(&[4.0, 3.0]))
-            .ok();
+        let ss = ui::stroke_dash_4_3();
         let rr = if st.theme == Theme::Leopard { 6.0 } else { 14.0 };
         if st.drag_in {
             br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.08)));
