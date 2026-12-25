@@ -89,12 +89,14 @@ pub fn init() -> bool {
 }
 /// tema escuro do Windows, relido só quando a chave muda (aviso do Registro)
 fn tema_do_windows_escuro() -> bool {
-    static LAST_CHECK: AtomicU32 = AtomicU32::new(0);
+    static PRONTO: AtomicBool = AtomicBool::new(false);
     static CACHED: AtomicBool = AtomicBool::new(false);
-    let now = unsafe { GetTickCount() } | 1;
-    let prev = LAST_CHECK.load(Ordering::Relaxed);
-    if prev != 0 && now.wrapping_sub(prev) < 100 {
-        return CACHED.load(Ordering::Relaxed);
+    static MUDOU: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    if PRONTO.load(Ordering::Acquire) {
+        let m = MUDOU.load(Ordering::Relaxed);
+        if m == 0 || unsafe { WaitForSingleObject(HANDLE(m as *mut c_void), 0) != WAIT_OBJECT_0 } {
+            return CACHED.load(Ordering::Acquire);
+        }
     }
     struct T {
         k: isize,
@@ -103,39 +105,38 @@ fn tema_do_windows_escuro() -> bool {
         escuro: bool,
     }
     static ST: Mutex<Option<T>> = Mutex::new(None);
-    let escuro = unsafe {
+    unsafe {
         let mut g = ST.lock().unwrap();
         if let Some(t) = g.as_ref() {
             if t.pronto && (t.mudou == 0 || WaitForSingleObject(HANDLE(t.mudou as *mut c_void), 0) != WAIT_OBJECT_0) {
-                let v = t.escuro;
-                drop(g);
-                CACHED.store(v, Ordering::Relaxed);
-                LAST_CHECK.store(now, Ordering::Relaxed);
-                return v;
+                return t.escuro;
             }
         }
         if g.is_none() {
             let mut k = HKEY::default();
             let ok = RegOpenKeyExW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), 0, KEY_QUERY_VALUE | KEY_NOTIFY, &mut k).is_ok();
-            let mudou = if ok { CreateEventW(None, false, false, PCWSTR::null()).unwrap_or_default() } else { HANDLE::default() };
+            // manual-reset para que outra thread não leia o valor antigo enquanto esta relê o Registro
+            let mudou = if ok { CreateEventW(None, true, false, PCWSTR::null()).unwrap_or_default() } else { HANDLE::default() };
+            MUDOU.store(mudou.0 as isize, Ordering::Relaxed);
             *g = Some(T { k: if ok { k.0 as isize } else { 0 }, mudou: mudou.0 as isize, pronto: false, escuro: false });
         }
         let t = g.as_mut().unwrap();
         if t.k != 0 {
             let k = HKEY(t.k as *mut c_void);
             if t.mudou != 0 {
-                let _ = RegNotifyChangeKeyValue(k, false, REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC, HANDLE(t.mudou as *mut c_void), true);
+                let ev = HANDLE(t.mudou as *mut c_void);
+                let _ = ResetEvent(ev);
+                let _ = RegNotifyChangeKeyValue(k, false, REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC, ev, true);
             }
             let (mut v, mut cb) = (1u32, 4u32);
             let _ = RegGetValueW(k, PCWSTR::null(), w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut c_void), Some(&mut cb));
             t.escuro = v == 0;
         }
         t.pronto = true;
+        CACHED.store(t.escuro, Ordering::Release);
+        PRONTO.store(true, Ordering::Release);
         t.escuro
-    };
-    CACHED.store(escuro, Ordering::Relaxed);
-    LAST_CHECK.store(now, Ordering::Relaxed);
-    escuro
+    }
 }
 /// ajuste "tema": auto (segue o Windows), claro ou escuro
 pub fn dark() -> bool {
