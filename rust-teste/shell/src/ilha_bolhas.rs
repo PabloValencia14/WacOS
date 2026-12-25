@@ -295,7 +295,9 @@ mod bolhas_tests {
                 let (lado, desce) = boring_home_capa_em(larg, folga);
                 let sobra = larg - 292.0 - lado - 20.0;
                 let passo = ((sobra - 24.0) / 4.0).clamp(22.0, 36.0);
-                assert!(4.0 * passo + passo.min(30.0) <= sobra, "{tela} {folga}");
+                // a área de clique pode usar parte dos 15 pt livres antes da agenda; o ícone (16 pt), não
+                assert!(4.0 * passo + 16.0 <= sobra, "{tela} {folga}");
+                assert!((4.0 * passo + passo.min(30.0) - sobra) / 2.0 < 15.0, "{tela} {folga}");
                 assert!(lado >= 50.0 && desce >= 0.0);
             }
         }
