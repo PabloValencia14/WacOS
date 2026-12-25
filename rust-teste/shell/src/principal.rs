@@ -72,7 +72,7 @@ static CRASHED: AtomicBool = AtomicBool::new(false);
 static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
 static ORIG_WORK: Mutex<RECT> = Mutex::new(RECT { left: 0, top: 0, right: 0, bottom: 0 });
 #[derive(Clone, Copy)]
-struct WorkAreaOwned { monitor: isize, bounds: RECT, baseline: RECT, last: RECT }
+struct WorkAreaOwned { monitor: isize, bounds: RECT, baseline: RECT, last: RECT, external: RECT }
 #[derive(Clone, Copy)]
 struct WorkAreaRollback { monitor: isize, bounds: RECT, previous: RECT, written: RECT, prior_owner: Option<WorkAreaOwned> }
 struct WorkAreaState { owned: Vec<WorkAreaOwned>, pending: Vec<WorkAreaRollback>, attempts: u32, retry_at: u32 }
@@ -1655,22 +1655,39 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
     }
     desired_work_area_for(hm)
 }
-// Explorer can publish its taskbar reservation after WacOS hides it at login.
-// Match the actual rectangle on this monitor, excluding our own tray proxy.
+/// A hidden taskbar may sit in place or be slid below the screen, but it always reserves its own height.
+fn reserves_taskbar_height(bar: RECT, bounds: RECT, work: RECT) -> bool {
+    bar.left == bounds.left && bar.right == bounds.right && bar.bottom >= bounds.bottom
+        && work.bottom < bounds.bottom
+        && ((bounds.bottom - work.bottom) - (bar.bottom - bar.top)).abs() <= 2
+}
+// Hiding is asynchronous, so a bar WacOS is about to hide counts even while it is still visible.
 unsafe fn hidden_taskbar_reservation(hm: HMONITOR, bounds: RECT, work: RECT) -> bool {
-    let mut h = HWND::default();
-    loop {
-        h = FindWindowExW(None, h, w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
-        if h.0.is_null() { return false; }
-        let mut r = RECT::default();
-        if !IsWindowVisible(h).as_bool() && !apps::is_shell_window(h)
-            && MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == hm
-            && GetWindowRect(h, &mut r).is_ok()
-            && r.left == bounds.left && r.right == bounds.right
-            && r.bottom == bounds.bottom && r.top == work.bottom {
-            return true;
+    for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+        let mut h = HWND::default();
+        loop {
+            h = FindWindowExW(None, h, class, PCWSTR::null()).unwrap_or_default();
+            if h.0.is_null() { break; }
+            let mut r = RECT::default();
+            if esconder_barra(h) && MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == hm
+                && GetWindowRect(h, &mut r).is_ok() && reserves_taskbar_height(r, bounds, work) {
+                return true;
+            }
         }
     }
+    false
+}
+/// The area other programs left free. A work area written by WacOS already contains the menu bar and the Dock, so
+/// reading it back as someone else's reservation would keep a gap after the Dock hides.
+fn external_area(hm: HMONITOR, mi: &MONITORINFO, mydock: bool) -> RECT {
+    let owned = WORK_AREA_STATE.lock().unwrap().owned.iter()
+        .find(|e| e.monitor == hm.0 as isize && e.bounds == mi.rcMonitor && e.last == mi.rcWork).map(|e| e.external);
+    if let Some(external) = owned { return external; }
+    let mut area = mi.rcWork;
+    if !mydock && unsafe { hidden_taskbar_reservation(hm, mi.rcMonitor, area) } {
+        area.bottom = mi.rcMonitor.bottom;
+    }
+    area
 }
 fn desired_work_area_for(hm: HMONITOR) -> RECT {
     unsafe {
@@ -1779,10 +1796,9 @@ fn desired_work_area_for(hm: HMONITOR) -> RECT {
         // AppBar registrado, manter a borda que o Windows já calculou evita esse salto no arranque.
         // Só se aplica quando a diferença é uma reserva de borda plausível (não uma área inválida).
         if mydock || crate::tray::app_bars().is_empty() {
-            let cur = mi.rcWork;
+            let cur = external_area(hm, &mi, mydock);
             let m = mi.rcMonitor;
-            if cur.bottom < m.bottom && cur.bottom > m.top + 200
-                && (mydock || !hidden_taskbar_reservation(hm, m, cur)) {
+            if cur.bottom < m.bottom && cur.bottom > m.top + 200 {
                 want.bottom = want.bottom.min(cur.bottom);
             }
             if cur.top > m.top && cur.top < m.bottom - 200 {
@@ -1903,6 +1919,7 @@ pub fn apply_work_area() {
             log!("área de trabalho: alteração concorrente antes da escrita; ignorada");
             return TRUE;
         }
+        let external = external_area(hm, &mi, crate::mydockfinder::running());
         // sem SPIF_SENDCHANGE: o aviso geral fazia o Explorador recalcular e desfazer
         let result = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut want as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         // External writers can still race the call or change the area after this read;
@@ -1914,7 +1931,7 @@ pub fn apply_work_area() {
             let mut state = WORK_AREA_STATE.lock().unwrap();
             let prior_owner = state.owned.iter().find(|entry| entry.monitor == monitor && entry.bounds == mi.rcMonitor && entry.last == cur).copied();
             state.owned.retain(|entry| entry.monitor != monitor);
-            state.owned.push(WorkAreaOwned { monitor, bounds: mi.rcMonitor, baseline: prior_owner.map_or(cur, |entry| entry.baseline), last: want });
+            state.owned.push(WorkAreaOwned { monitor, bounds: mi.rcMonitor, baseline: prior_owner.map_or(cur, |entry| entry.baseline), last: want, external });
             (*(l.0 as *mut Vec<WorkAreaRollback>)).push(WorkAreaRollback { monitor, bounds: mi.rcMonitor, previous: cur, written: want, prior_owner });
         } else {
             let mut state = WORK_AREA_STATE.lock().unwrap();
@@ -1968,6 +1985,7 @@ fn notify_fancyzones_work_area(force: bool) {
         SetLastError(WIN32_ERROR(0));
         let sent = SendMessageTimeoutW(window, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0), SMTO_ABORTIFHUNG, 3000, None).0 != 0;
         let error = GetLastError();
+        let sent = sent || (error == ERROR_ACCESS_DENIED && comum::cantos_dwm::request_fancyzones_notice());
         {
             let mut state = FANCY_ZONES_NOTIFICATION.lock().unwrap();
             if state.window == window.0 as isize && state.process == process {
@@ -4105,5 +4123,29 @@ mod testes_tela_cheia {
         assert!(!super::vigia_teclado(&a(&["--mesa-vigia", "1234"])));
         // argumentos ruins: o modo é reconhecido e sai na hora, sem virar um Shell
         assert!(super::vigia_teclado(&a(&["--teclado-vigia", "x"])));
+    }
+}
+#[cfg(test)]
+mod work_area_tests {
+    use super::{reserves_taskbar_height, RECT};
+
+    const SCREEN: RECT = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+    fn work(bottom: i32) -> RECT {
+        RECT { bottom, ..SCREEN }
+    }
+
+    #[test]
+    fn hidden_taskbar_does_not_reserve_the_bottom() {
+        let in_place = RECT { top: 1392, ..SCREEN };
+        let slid_out = RECT { top: 1438, bottom: 1486, ..SCREEN };
+        assert!(reserves_taskbar_height(in_place, SCREEN, work(1392)));
+        assert!(reserves_taskbar_height(slid_out, SCREEN, work(1392)));
+    }
+
+    #[test]
+    fn other_reservations_are_kept() {
+        let bar = RECT { top: 1392, ..SCREEN };
+        assert!(!reserves_taskbar_height(bar, SCREEN, work(1357)));
+        assert!(!reserves_taskbar_height(bar, SCREEN, work(1440)));
     }
 }

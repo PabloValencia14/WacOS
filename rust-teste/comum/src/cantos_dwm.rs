@@ -6,9 +6,48 @@
 use std::path::PathBuf;
 
 /// muda quando o ajudante muda: o Shell/Ajustes pedem a instalação de novo (UAC) só quando não bate
-pub const VERSAO: &str = "2";
+pub const VERSAO: &str = "3";
 /// na raiz do Agendador (numa pasta própria o schtasks /Create falhou com "caminho não encontrado")
 pub const TAREFA: &str = "WacOS Cantos";
+
+/// Auto-reset event owned by the Shell: Windows (UIPI) blocks its messages to an elevated FancyZones, so the elevated
+/// helper sends the fixed "work area changed" message instead. It carries no data.
+const FANCYZONES_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\WacOSFancyZonesWorkArea");
+pub const HELPER_MUTEX: windows::core::PCWSTR = windows::core::w!("Local\\WacOSCantos");
+
+fn helper_running() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, HELPER_MUTEX) } {
+        Ok(h) => {
+            let _ = unsafe { CloseHandle(h) };
+            true
+        }
+        // created by an elevated process: it exists, but the Shell cannot open it
+        Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+    }
+}
+/// Shell side: asks the helper to notify FancyZones. False when no helper of this version is running.
+pub fn request_fancyzones_notice() -> bool {
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+    static EVENT: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let event = *EVENT.get_or_init(|| unsafe { CreateEventW(None, false, false, FANCYZONES_EVENT) }.map_or(0, |h| h.0 as isize));
+    event != 0 && instalado() && helper_running() && unsafe { SetEvent(windows::Win32::Foundation::HANDLE(event as *mut _)) }.is_ok()
+}
+/// Helper side: waits up to `ms` for a Shell request.
+pub fn wait_fancyzones_request(ms: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{OpenEventW, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE};
+    unsafe {
+        let Ok(event) = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, FANCYZONES_EVENT) else {
+            std::thread::sleep(std::time::Duration::from_millis(ms.into()));
+            return false;
+        };
+        let requested = WaitForSingleObject(event, ms) == WAIT_OBJECT_0;
+        let _ = CloseHandle(event);
+        requested
+    }
+}
 
 /// pasta só de administrador (o ajudante roda elevado: não pode ficar onde o usuário escreve)
 pub fn pasta() -> PathBuf {
@@ -66,4 +105,23 @@ pub fn instalar_se_preciso() -> bool {
         }
     }
     instalado()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+
+    #[test]
+    fn helper_takes_each_request_once() {
+        assert!(!wait_fancyzones_request(1));
+        unsafe {
+            let event = CreateEventW(None, false, false, FANCYZONES_EVENT).unwrap();
+            assert!(!wait_fancyzones_request(1));
+            SetEvent(event).unwrap();
+            assert!(wait_fancyzones_request(1000));
+            assert!(!wait_fancyzones_request(1));
+            let _ = CloseHandle(event);
+        }
+    }
 }
