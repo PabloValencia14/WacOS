@@ -1956,6 +1956,24 @@ pub fn apply_work_area() {
     notify_fancyzones_work_area(true);
     notify_work_area_windows();
 }
+/// One administrator prompt per session, shared with the window corners setting.
+static HELPER_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// An elevated FancyZones can only be notified through the elevated helper, so offer to install it even when the
+/// window corners are off. Refusing is remembered in `fancyzones_ajudante`; the periodic retry notifies once installed.
+fn install_fancyzones_helper() {
+    if shell::setting("fancyzones_ajudante", "1") == "0" || comum::cantos_dwm::instalado() || HELPER_REQUESTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("fancyzones_helper".into()).spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        if comum::cantos_dwm::instalar_se_preciso() {
+            log!("work area: elevated helper installed for FancyZones");
+        } else {
+            log!("work area: elevated helper not installed (UAC refused?); FancyZones will not be notified");
+            shell::set_setting("fancyzones_ajudante", "0");
+        }
+    });
+}
 fn notify_fancyzones_work_area(force: bool) {
     unsafe {
         let window = match FindWindowW(w!("SuperFancyZones"), None) {
@@ -2001,6 +2019,7 @@ fn notify_fancyzones_work_area(force: bool) {
         }
         if !sent {
             if error == ERROR_ACCESS_DENIED {
+                install_fancyzones_helper();
                 log!("work area: FancyZones notification denied (possible UIPI integrity-level restriction): {:?}", error);
             } else {
                 log!("work area: FancyZones notification failed or timed out: {:?}", error);
@@ -3834,7 +3853,7 @@ pub fn rodar(args: &[String]) -> i32 {
         atualizacao::start(g_msg);
         // cantos do Mac pelo DWM (cantos_dwm=1): o ajudante elevado desta versão ainda não instalado pede o UAC uma vez,
         // depois que o Shell subiu; recusado, o ajuste volta a desligado
-        if shell::setting("cantos_dwm", "0") == "1" && !comum::cantos_dwm::instalado() {
+        if shell::setting("cantos_dwm", "0") == "1" && !comum::cantos_dwm::instalado() && !HELPER_REQUESTED.swap(true, Ordering::Relaxed) {
             let _ = std::thread::Builder::new().name("cantos_dwm".into()).spawn(|| {
                 std::thread::sleep(std::time::Duration::from_secs(8));
                 if !comum::cantos_dwm::instalar_se_preciso() {
