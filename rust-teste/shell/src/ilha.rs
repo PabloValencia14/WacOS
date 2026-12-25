@@ -3765,17 +3765,20 @@ fn pomodoro_fase(fase: u32) {
     let min = pomodoro_minutos(fase);
     timer_start(min);
     POMODORO.store(fase, Ordering::Relaxed);
+    POMO_AVISOS_SOLTOS.store(false, Ordering::Relaxed);
     pomodoro_silencio_ajusta();
     start_frames();
 }
 /// até quando (s, Unix) o foco do Pomodoro silencia os avisos; separado da pausa que o usuário liga na Central
 static POMO_SILENCIO_ATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn silencio_do_foco(fase: u32, pausado: bool, agora: u64, falta_ms: f64) -> u64 {
-    if fase % 2 == 1 && !pausado { agora + (falta_ms / 1000.0).ceil() as u64 + 1 } else { 0 }
+/// o usuário reativou os avisos nesta fase: pausar e retomar não os silencia de novo
+static POMO_AVISOS_SOLTOS: AtomicBool = AtomicBool::new(false);
+fn silencio_do_foco(fase: u32, suspenso: bool, agora: u64, falta_ms: f64) -> u64 {
+    if fase % 2 == 1 && !suspenso { agora + (falta_ms / 1000.0).ceil() as u64 + 1 } else { 0 }
 }
 /// o silêncio acompanha a contagem: fase nova, pausa, retomada, ±1 min e fim
 fn pomodoro_silencio_ajusta() {
-    let ate = silencio_do_foco(POMODORO.load(Ordering::Relaxed), s().t_paused, crate::central::unix_seconds(), timer_left());
+    let ate = silencio_do_foco(POMODORO.load(Ordering::Relaxed), s().t_paused || POMO_AVISOS_SOLTOS.load(Ordering::Relaxed), crate::central::unix_seconds(), timer_left());
     POMO_SILENCIO_ATE.store(ate, Ordering::Relaxed);
     crate::central::foco_atualiza();
 }
@@ -3784,6 +3787,7 @@ pub(crate) fn pomodoro_silencia() -> bool {
 }
 /// o usuário reativou os avisos no meio do foco
 pub(crate) fn pomodoro_solta_silencio() {
+    POMO_AVISOS_SOLTOS.store(true, Ordering::Relaxed);
     POMO_SILENCIO_ATE.store(0, Ordering::Relaxed);
 }
 pub(crate) fn pomodoro_comeca() {
