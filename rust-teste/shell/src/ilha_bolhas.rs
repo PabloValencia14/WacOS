@@ -288,6 +288,20 @@ mod bolhas_tests {
         assert_eq!(boring_larguras(720.0), (640.0, 0.0));
     }
     #[test]
+    fn home_controls_fit_before_the_calendar() {
+        for tela in [560.0, 569.0, 640.0, 683.0, 720.0, 1440.0] {
+            let larg = boring_larguras(tela).0;
+            for folga in [0.0, 44.0, 132.0] {
+                let (lado, desce) = boring_home_capa_em(larg, folga);
+                let sobra = larg - 292.0 - lado - 20.0;
+                let passo = ((sobra - 24.0) / 4.0).clamp(22.0, 36.0);
+                assert!(4.0 * passo + passo.min(30.0) <= sobra, "{tela} {folga}");
+                assert!(lado >= 50.0 && desce >= 0.0);
+            }
+        }
+        assert_eq!(boring_home_capa_em(640.0, 132.0), (134.0, 44.0));
+    }
+    #[test]
     fn pomodoro_silence_follows_the_countdown() {
         assert_eq!(silencio_do_foco(1, false, 100, 60_000.0), 161);
         assert_eq!(silencio_do_foco(1, false, 100, 120_000.0), 221);

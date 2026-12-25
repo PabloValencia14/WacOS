@@ -10665,8 +10665,13 @@ fn boring_home_folga() -> f32 {
 }
 /// o lado da capa e o quanto ela desce no cartão do Início
 fn boring_home_capa(folga: f32) -> (f32, f32) {
-    let cresce = folga.min(44.0);
-    (90.0 + cresce, (folga - cresce) / 2.0)
+    boring_home_capa_em(boring_larg().0, folga)
+}
+/// num notch de `larg` pt: a capa cede para os cinco controles da música caberem antes da agenda
+fn boring_home_capa_em(larg: f32, folga: f32) -> (f32, f32) {
+    let musica = larg - 38.0 - 24.0 - 230.0;
+    let lado = (90.0 + folga.min(44.0)).min(musica - 20.0 - 116.0);
+    (lado, (90.0 + folga - lado) / 2.0)
 }
 
 /// Marquee measured with DirectWrite, clipped to one line, holding at the start before each pass.
