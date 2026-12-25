@@ -119,9 +119,15 @@ foreach ($w in @(Get-ChildItem $tgt -Directory -ErrorAction SilentlyContinue | F
     }
 }
 $sha = (git -C $repo rev-parse --short HEAD).Trim()
-# bin\versao.txt como o do publicar.ps1 (versão, commit, data); a versão diz que é a edição em Rust
+# bin\versao.txt como o do publicar.ps1 (versão, commit, data); a versão é a que o instalador e os Ajustes mostram
 # -Versao build-N (a release em que o zip vai): o Ajustes da edição em Rust compara com a mais nova do GitHub (issue #326)
-$ver = if ($Versao) { $Versao } else { "rust-$sha" }
+# Sem -Versao: <build oficial de base>.<commits desde ela>, ex.: 71.260 (curta e sempre crescente)
+$ver = $Versao
+if (-not $ver) {
+    $oficial = (Get-Content -Raw -Encoding utf8 (Join-Path $repo 'atualizacao.json') | ConvertFrom-Json).tag_name -replace '^build-', ''
+    $marco = "$(git -C $repo log -1 --format=%H -- atualizacao.json)".Trim()
+    $ver = "$oficial.$("$(git -C $repo rev-list --count "$marco..HEAD")".Trim())"
+}
 Set-Content -Encoding utf8 (Join-Path $bin 'versao.txt') @($ver, $sha, (Get-Date -Format 'yyyy-MM-dd HH:mm'))
 # -Zip: o pacote como asset da release (WacOS-Rust.zip, o que o WacOSTroca --instalar baixa); as ferramentas de teste ficam de fora
 if ($Zip) {

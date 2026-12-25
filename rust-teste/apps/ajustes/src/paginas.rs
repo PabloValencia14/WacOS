@@ -796,7 +796,11 @@ pub fn atualizacao() -> Page {
             u.state = 1;
         }
     }
-    if u.state == 2 && u.erro.is_empty() && (comum::versao::build(&u.atual).is_none() || comum::versao::build(&u.novo).is_none()) {
+    let propria = u.state == 2 && comum::versao::propria(&u.atual);
+    if propria && !u.novo.is_empty() {
+        u.erro.clear(); // os scripts antigos dão erro ao comparar uma compilação própria
+    }
+    if u.state == 2 && u.erro.is_empty() && !propria && (comum::versao::build(&u.atual).is_none() || comum::versao::build(&u.novo).is_none()) {
         u.erro = tr("não deu para conferir agora");
     }
     let tem = u.state == 2 && u.erro.is_empty() && comum::versao::newer(&u.novo, &u.atual);
@@ -834,7 +838,7 @@ pub fn atualizacao() -> Page {
                 }
             }
         }, ""));
-    } else if u.state == 2 && u.erro.is_empty() {
+    } else if u.state == 2 && u.erro.is_empty() && !propria {
         rows.push(note(&tr("O WacOS está atualizado.")));
     }
     rows.push(button("Confere de novo no GitLab.", "Procurar Atualizações", || {
