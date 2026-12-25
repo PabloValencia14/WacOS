@@ -323,9 +323,12 @@ fn morto(a: &Alvo) -> bool {
     unsafe { WaitForSingleObject(a.h, 0) != WAIT_TIMEOUT }
 }
 
-/// o WacOS ainda instalado para este usuário (sem ele o vigia se desinstala)
+/// o WacOS ainda instalado para este usuário, em qualquer das edições (sem ele o vigia se desinstala)
 fn wacos_instalado() -> bool {
-    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Programs\\WacOS\\bin\\WacOSShell.exe").exists()).unwrap_or(true)
+    std::env::var_os("LOCALAPPDATA").map(|l| edicao_instalada(&PathBuf::from(l).join("Programs"))).unwrap_or(true)
+}
+fn edicao_instalada(programas: &std::path::Path) -> bool {
+    ["WacOS", "WacOS-Rust"].iter().any(|e| programas.join(e).join("bin").join("WacOSShell.exe").exists())
 }
 
 /// FancyZones rereads the work area of every monitor when it gets this message
@@ -523,5 +526,23 @@ fn main() {
         Some("--instalar") => std::process::exit(if instalar() { 0 } else { 1 }),
         Some("--remover") => remover(),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn either_edition_keeps_the_helper() {
+        let base = std::env::temp_dir().join(format!("wacos-cantos-{}", std::process::id()));
+        assert!(!edicao_instalada(&base));
+        for e in ["WacOS", "WacOS-Rust"] {
+            let bin = base.join(e).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("WacOSShell.exe"), b"").unwrap();
+            assert!(edicao_instalada(&base));
+            std::fs::remove_dir_all(&base).unwrap();
+        }
     }
 }
