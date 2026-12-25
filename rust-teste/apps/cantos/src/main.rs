@@ -328,9 +328,20 @@ fn wacos_instalado() -> bool {
     std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Programs\\WacOS\\bin\\WacOSShell.exe").exists()).unwrap_or(true)
 }
 
+/// FancyZones rereads the work area of every monitor when it gets this message
+fn notify_fancyzones() {
+    use comum::windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("SuperFancyZones"), None) {
+            let sent = SendMessageTimeoutW(h, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0), SMTO_ABORTIFHUNG, 3000, None).0 != 0;
+            log(if sent { "FancyZones: work area notified" } else { "FancyZones: work area notice failed" });
+        }
+    }
+}
+
 fn vigiar() {
     unsafe {
-        let _m = CreateMutexW(None, true, w!("Local\\WacOSCantos"));
+        let _m = CreateMutexW(None, true, cantos_dwm::HELPER_MUTEX);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }
@@ -391,7 +402,9 @@ fn vigiar() {
                 return;
             }
         }
-        std::thread::sleep(Duration::from_millis(1000));
+        if cantos_dwm::wait_fancyzones_request(1000) {
+            notify_fancyzones();
+        }
     }
 }
 
