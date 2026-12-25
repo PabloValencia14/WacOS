@@ -1655,22 +1655,23 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
     }
     desired_work_area_for(hm)
 }
-/// A hidden taskbar may sit in place or be slid below the screen, but it always reserves its own height.
+/// A hidden taskbar may sit in place or be slid below the screen, but it always reserves its own height. It must still
+/// touch this monitor: once slid, Windows assigns it to the monitor below, so MonitorFromWindow cannot tell.
 fn reserves_taskbar_height(bar: RECT, bounds: RECT, work: RECT) -> bool {
-    bar.left == bounds.left && bar.right == bounds.right && bar.bottom >= bounds.bottom
+    bar.left == bounds.left && bar.right == bounds.right
+        && bar.top < bounds.bottom && bar.bottom >= bounds.bottom
         && work.bottom < bounds.bottom
         && ((bounds.bottom - work.bottom) - (bar.bottom - bar.top)).abs() <= 2
 }
 // Hiding is asynchronous, so a bar WacOS is about to hide counts even while it is still visible.
-unsafe fn hidden_taskbar_reservation(hm: HMONITOR, bounds: RECT, work: RECT) -> bool {
+unsafe fn hidden_taskbar_reservation(bounds: RECT, work: RECT) -> bool {
     for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
         let mut h = HWND::default();
         loop {
             h = FindWindowExW(None, h, class, PCWSTR::null()).unwrap_or_default();
             if h.0.is_null() { break; }
             let mut r = RECT::default();
-            if esconder_barra(h) && MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == hm
-                && GetWindowRect(h, &mut r).is_ok() && reserves_taskbar_height(r, bounds, work) {
+            if esconder_barra(h) && GetWindowRect(h, &mut r).is_ok() && reserves_taskbar_height(r, bounds, work) {
                 return true;
             }
         }
@@ -1684,7 +1685,7 @@ fn external_area(hm: HMONITOR, mi: &MONITORINFO, mydock: bool) -> RECT {
         .find(|e| e.monitor == hm.0 as isize && e.bounds == mi.rcMonitor && e.last == mi.rcWork).map(|e| e.external);
     if let Some(external) = owned { return external; }
     let mut area = mi.rcWork;
-    if !mydock && unsafe { hidden_taskbar_reservation(hm, mi.rcMonitor, area) } {
+    if !mydock && unsafe { hidden_taskbar_reservation(mi.rcMonitor, area) } {
         area.bottom = mi.rcMonitor.bottom;
     }
     area
@@ -4147,5 +4148,7 @@ mod work_area_tests {
         let bar = RECT { top: 1392, ..SCREEN };
         assert!(!reserves_taskbar_height(bar, SCREEN, work(1357)));
         assert!(!reserves_taskbar_height(bar, SCREEN, work(1440)));
+        let monitor_below = RECT { top: 2832, bottom: 2880, ..SCREEN };
+        assert!(!reserves_taskbar_height(monitor_below, SCREEN, work(1392)));
     }
 }
