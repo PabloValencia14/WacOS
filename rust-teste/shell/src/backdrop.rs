@@ -96,6 +96,14 @@ pub fn current() -> Style {
 pub fn liquid() -> bool {
     STYLE.get().liquid && !STYLE.get().reduce
 }
+/// a peça única de um painel da barra: o vidro real com a tinta comum, ou o fosco do compositor na `tinta` do tema
+pub fn painel(h: HWND, w: f32, hgt: f32, raio: f32, tinta: Cor) {
+    if liquid() && real() {
+        set_pieces(h, w, hgt, &[Piece { r: rf(0.0, 0.0, w, hgt), radius: raio, ..Default::default() }], surface_tint(true), PANEL_FROST);
+    } else {
+        set(h, w, hgt, raio, tinta);
+    }
+}
 /// vidro real ativo (captura das janelas + refração: backdrop_rg.rs)
 pub fn real() -> bool {
     STYLE.get().real && rg::active()

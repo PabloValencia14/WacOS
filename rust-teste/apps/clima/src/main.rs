@@ -563,7 +563,11 @@ fn sky_fill(r: RectF, w: &Wx) {
 }
 fn glass_card(r: RectF) {
     fill(r, rgb(255, 255, 255, 0.15), 18.0);
-    stroke_rect(rf(r.left + 0.25, r.top + 0.25, r.right - 0.25, r.bottom - 0.25), rgb(255, 255, 255, 0.20), 17.75, 0.5);
+    if comum::tema::vidro() {
+        unsafe { comum::vidro::borda(rt(), r, 18.0, 0.85, true, 0.72, true, 1.0, -1.0, -1.0) };
+    } else {
+        stroke_rect(rf(r.left + 0.25, r.top + 0.25, r.right - 0.25, r.bottom - 0.25), rgb(255, 255, 255, 0.20), 17.75, 0.5);
+    }
 }
 fn card_head(r: RectF, t: &str) {
     text(t, tf("hdr"), rf(r.left + 14.0, r.top + 8.0, r.right - 10.0, r.top + 24.0), rgb(255, 255, 255, 0.62));

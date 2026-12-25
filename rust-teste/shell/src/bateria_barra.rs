@@ -64,11 +64,7 @@ fn colors() -> Pal {
     }
 }
 fn raio() -> f32 {
-    if liquid::on() {
-        14.0
-    } else {
-        12.0
-    }
+    crate::som::menu_r()
 }
 /// a largura do painel do Wi-Fi, para os dois ficarem iguais
 fn larg() -> f32 {
@@ -149,11 +145,7 @@ fn paint() {
     backdrop::panel_motion(st.back, &st.s, mo.scale, wpx as f32 / 2.0, k, elapsed);
     if st.glass {
         let tint = colors().tint;
-        if liquid::on() && backdrop::real() {
-            backdrop::set_pieces(st.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: raio() * k, ..Default::default() }], backdrop::surface_tint(true), backdrop::PANEL_FROST);
-        } else {
-            backdrop::set(st.back, wpx as f32, hpx as f32, raio() * k, tint);
-        }
+        backdrop::painel(st.back, wpx as f32, hpx as f32, raio() * k, tint);
         backdrop::fade(st.back, mo.fade, mo.scale, wpx as f32 / 2.0, 0.0);
     }
 }

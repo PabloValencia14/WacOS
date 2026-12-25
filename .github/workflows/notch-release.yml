@@ -63,12 +63,31 @@ jobs:
         run: |
           $out = (New-Item -ItemType Directory -Force notch-screenshots).FullName
           $exe = (Resolve-Path notch-build/WacOSShell.exe).Path
-          foreach ($mode in 'aberta','boring-music','boring-music-lyrics','boring-shelf','boring-flow','boring-recording','boring-t3','boring-clip','timer','sistema','volume','boring-hud-open') {
+          foreach ($mode in 'aberta','boring-music','boring-music-lyrics','boring-shelf','boring-flow','boring-recording','boring-t3','boring-clip','boring-bubbles','timer','sistema','volume','boring-hud-open') {
             $png = Join-Path $out "$mode.png"
             $p = Start-Process $exe -ArgumentList @("--foto=$png","--painel=ilha:notch:$mode","--tamanho=1440x900","--escuro","--exemplo") -PassThru
             if (!$p.WaitForExit(60000)) { $p.Kill(); throw "Render timed out: $mode" }
             if ($p.ExitCode -ne 0 -or !(Test-Path $png)) { throw "Render failed: $mode (exit $($p.ExitCode))" }
             if ((Get-Item $png).Length -lt 1000) { throw "Invalid PNG: $mode" }
+          }
+      - name: Render Liquid Glass panels and app controls
+        shell: pwsh
+        run: |
+          $out = (Resolve-Path notch-screenshots).Path
+          $exe = (Resolve-Path notch-build/WacOSShell.exe).Path
+          foreach ($panel in 'central','som','sobre','menu','progresso','spotlight','seletor','alerta','novidades') {
+            foreach ($mode in 'escuro','claro') {
+              $png = Join-Path $out "glass-$panel-$mode.png"
+              $p = Start-Process $exe -ArgumentList @("--foto=$png","--painel=$panel","--tamanho=1440x900","--tema=golden","--$mode","--exemplo") -PassThru
+              if (!$p.WaitForExit(60000)) { $p.Kill(); Write-Warning "Render timed out: $panel" }
+            }
+          }
+          cargo build --locked --manifest-path rust-teste/Cargo.toml --release --target x86_64-pc-windows-msvc -p wacos-kit-galeria
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item rust-teste/target/x86_64-pc-windows-msvc/release/WacOSKitGallery.exe notch-build
+          foreach ($style in 'golden','sequoia') {
+            $p = Start-Process (Resolve-Path notch-build/WacOSKitGallery.exe).Path -ArgumentList @("--foto","$out\kit-$style.png","--estilo=$style") -PassThru
+            if (!$p.WaitForExit(30000)) { $p.Kill(); Write-Warning "Render timed out: kit $style" }
           }
       - uses: actions/upload-artifact@v4
         if: always()

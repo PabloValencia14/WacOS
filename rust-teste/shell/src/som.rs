@@ -600,11 +600,7 @@ pub(crate) fn glass_shape(g: &Glass, wpx: i32, hpx: i32, rpx: f32, tint: Cor, op
     if !g.glass {
         return;
     }
-    if liquid::on() && backdrop::real() {
-        backdrop::set_pieces(g.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: rpx, ..Default::default() }], backdrop::surface_tint(true), backdrop::PANEL_FROST);
-    } else {
-        backdrop::set(g.back, wpx as f32, hpx as f32, rpx, tint);
-    }
+    backdrop::painel(g.back, wpx as f32, hpx as f32, rpx, tint);
     backdrop::fade(g.back, opacity, scale, cx, cy);
 }
 pub(crate) fn glass_place(g: &Glass, x: i32, y: i32, w_: i32, h: i32, activate: bool) {
@@ -723,7 +719,7 @@ fn menu_h() -> f32 {
 }
 pub(crate) fn menu_r() -> f32 {
     if liquid::on() {
-        14.0
+        16.0
     } else {
         10.0
     }

@@ -48,6 +48,8 @@
 { L"O WacOS é gratuito para uso pessoal e não comercial. O código-fonte está disponível para consulta, mas não é de código aberto. © 2026 renzyxx. Todos os direitos reservados. Apple, macOS e os nomes e ícones relacionados são da Apple Inc.; este projeto não é afiliado à Apple.|WacOS is free for personal, non-commercial use. It is source-available, not open source. © 2026 renzyxx. All rights reserved. Apple, macOS and related names and icons belong to Apple Inc.; this project is not affiliated with Apple.", L"WacOS es gratuito para uso personal y no comercial. Su código fuente está disponible para consulta, pero no es de código abierto. © 2026 renzyxx. Todos los derechos reservados. Apple, macOS y los nombres e iconos relacionados pertenecen a Apple Inc.; este proyecto no está afiliado a Apple." },
 { L"O WacOS já está instalado neste PC. O que você quer fazer?|WacOS is already installed on this PC. What would you like to do?", L"WacOS ya está instalado en este PC. ¿Qué quieres hacer?" },
 { L"Atualizar para |Update to ", L"Actualizar a " },
+{ L"Reinstalar |Reinstall ", L"Reinstalar " },
+{ L"Esta é uma versão própria (%s). Para atualizá-la, abra o WacOSSetup do pacote novo.|This is a custom build (%s). To update it, open WacOSSetup from the new package.", L"Esta es una versión propia (%s). Para actualizarla, abre el WacOSSetup del paquete nuevo." },
 { L"Procurar atualizações|Check for updates", L"Buscar actualizaciones" },
 { L"Troca os programas por estes, com os seus ajustes e escolhas mantidos.|Replaces the programs with these ones; your settings and choices stay.", L"Sustituye los programas por estos; tus ajustes y elecciones se conservan." },
 { L"Mudar o que está instalado|Change what's installed", L"Cambiar lo que está instalado" },

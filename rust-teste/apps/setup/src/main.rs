@@ -1910,6 +1910,7 @@ fn package_matches(published: &str, actual: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{app_required, format_modo_txt, is_excluded_bin_path, package_matches, parse_modo_excluded_exes, select_release_zip, AppInfo, Mode, APP_LIST};
+    const ORIG: &str = "https://github.com/renzyxreal/WacOS/releases/download/";
     const GOOD: &str = "debe85f48db809eaf93ae180e251699262a856ecc9ac49dda41976708137bd3b";
     #[test]
     fn copies_in_one_directory_do_not_share_staging_or_backup_names() {
@@ -2139,10 +2140,6 @@ fn apply_update(root: &str) -> bool {
         return false;
     }
     let dest = p().dest.clone();
-    if !comum::versao::newer(&version_of(root), &version_of(&dest)) {
-        fail(&t("O pacote não é mais novo que a instalação atual.", "The package is not newer than the installed build."));
-        return false;
-    }
     let excluded = parse_modo_excluded_exes(&read_text(&format!("{dest}\\modo.txt")));
     let pairs = update_file_pairs(root, &dest, &excluded);
     let mut targets: Vec<String> = pairs.iter().map(|(_, to)| to.clone()).collect();
@@ -2274,6 +2271,12 @@ fn do_update() {
         done(false);
         return;
     };
+    if !comum::versao::newer(&version_of(&root), &version_of(&p().dest)) {
+        fail(&t("O pacote não é mais novo que a instalação atual.", "The package is not newer than the installed build."));
+        shell_delete(&tmp);
+        done(false);
+        return;
+    }
     let updated = apply_update(&root);
     shell_delete(&tmp);
     done(updated);
@@ -2697,8 +2700,9 @@ fn paint() {
             heading(&format!("WacOS {}", a().inst_ver), &mut yy);
             para(&t("O WacOS já está instalado neste PC. O que você quer fazer?", "WacOS is already installed on this PC. What would you like to do?"), 13.5, fg(), &mut yy);
             yy += 4.0;
-            let novo = a().from_pkg && comum::versao::newer(&a().pkg_ver, &a().inst_ver);
-            let upd = if novo { format!("{}{}", t("Atualizar para ", "Update to "), a().pkg_ver) } else { t("Procurar atualizações", "Check for updates") };
+            // o pacote ao lado do instalador foi escolhido pela pessoa: instala sempre, seja qual for a versão
+            let novo = instala_do_pacote();
+            let upd = if novo && a().pkg_ver == a().inst_ver { format!("{}{}", t("Reinstalar ", "Reinstall "), a().pkg_ver) } else if novo { format!("{}{}", t("Atualizar para ", "Update to "), a().pkg_ver) } else { t("Procurar atualizações", "Check for updates") };
             let upd_d = if novo { t("Troca os programas por estes, com os seus ajustes e escolhas mantidos.", "Replaces the programs with these ones; your settings and choices stay.") } else { t("Procura a versão mais nova e instala, com os seus ajustes mantidos.", "Looks for the latest version and installs it; your settings stay.") };
             let hs = a().home_sel;
             radio_card(rf(l, yy, r_, yy + 64.0), &upd, &upd_d, hs == 0, B_HOME0);
@@ -2792,6 +2796,9 @@ fn paint() {
             } else if !relerr.is_empty() {
                 para(&relerr, 13.5, fg(), &mut yy);
                 next = t("Tentar de novo", "Try Again");
+            } else if comum::versao::propria(&a().inst_ver) {
+                para(&cf!(t("Esta é uma versão própria (%s). Para atualizá-la, abra o WacOSSetup do pacote novo.", "This is a custom build (%s). To update it, open WacOSSetup from the new package."), a().inst_ver.clone()), 13.5, fg(), &mut yy);
+                next = t("Fechar", "Close");
             } else if comum::versao::build(&relr.tag).is_none() || comum::versao::build(&a().inst_ver).is_none() {
                 para(&t("Não foi possível comparar as versões.", "Could not compare the build numbers."), 13.5, fg(), &mut yy);
                 next = t("Tentar de novo", "Try Again");
@@ -2957,6 +2964,9 @@ fn start_check() {
         }
     }
 }
+fn instala_do_pacote() -> bool {
+    a().from_pkg && !a().pkg_ver.is_empty()
+}
 fn next() {
     let dest = p().dest.clone();
     match a().page {
@@ -2970,7 +2980,7 @@ fn next() {
         }
         Page::Home => match a().home_sel {
             0 => {
-                if a().from_pkg && comum::versao::newer(&a().pkg_ver, &a().inst_ver) {
+                if instala_do_pacote() {
                     a().flow = Flow::Update;
                     start_work(|| do_install(true));
                 } else {
@@ -3022,9 +3032,10 @@ fn next() {
         Page::Apps => start_work(|| do_install(false)),
         Page::UpdCheck => {
             let (r, e) = rel();
-            if !e.is_empty() || comum::versao::build(&r.tag).is_none() || comum::versao::build(&a().inst_ver).is_none() {
+            let propria = comum::versao::propria(&a().inst_ver);
+            if !e.is_empty() || !propria && (comum::versao::build(&r.tag).is_none() || comum::versao::build(&a().inst_ver).is_none()) {
                 start_check();
-            } else if !comum::versao::newer(&r.tag, &a().inst_ver) {
+            } else if propria || !comum::versao::newer(&r.tag, &a().inst_ver) {
                 unsafe {
                     let _ = PostMessageW(a().hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }

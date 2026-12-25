@@ -793,7 +793,7 @@ fn localsend() -> Option<String> {
 }
 // A timed pause affects WacOS only. An absolute deadline survives sleep
 // and restarts without a background timer or a Windows registry change.
-fn unix_seconds() -> u64 {
+pub(crate) fn unix_seconds() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 fn minutes_remaining(deadline: u64, now: u64) -> u64 {
@@ -803,10 +803,17 @@ fn pause_minutes() -> u64 {
     let deadline = shell::setting("focus_pause_until", "0").parse().unwrap_or(0);
     minutes_remaining(deadline, unix_seconds())
 }
-pub(crate) fn banners_paused() -> bool { pause_minutes() > 0 }
+pub(crate) fn banners_paused() -> bool { pause_minutes() > 0 || crate::ilha::pomodoro_silencia() }
+pub(crate) fn foco_atualiza() {
+    let active = banners_paused() || foco_ligado();
+    with_st(|s| s.focus = active);
+}
 pub(crate) fn pause_banners(minutes: u64) {
     let until = if minutes == 0 { 0 } else { unix_seconds() + 60 * minutes };
     shell::set_setting("focus_pause_until", &until.to_string());
+    if minutes == 0 {
+        crate::ilha::pomodoro_solta_silencio();
+    }
     let active = minutes != 0 || !toasts_do_windows_ligados();
     with_st(|s| s.focus = active);
 }
@@ -3213,7 +3220,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             }
             Det::Foco => {
                 let remaining = pause_minutes();
-                let cur = foco_modo(st.focus && remaining == 0);
+                let cur = foco_modo(st.focus && !banners_paused());
                 let syms = ["moon.fill", "briefcase.fill", "bed.double.fill", "person.crop.circle.fill"];
                 for i in 0..4 {
                     row(&tr(FOCO_MODOS[i]), syms[i], 0xE708, cur == i as i32, col(0.37, 0.36, 0.90, 1.0), i as i32, false, &mut y);

@@ -55,6 +55,8 @@ function Get-WacOSBuild([string]$Tag) {
 }
 $currentBuild = Get-WacOSBuild $atual
 $nextBuild = Get-WacOSBuild $novo
+# a custom build made on this PC (71.260) never moves to a published release by itself
+if ($atual -and $null -eq $currentBuild) { Fim "WacOS $atual is a custom build; install the new package with its WacOSSetup.exe." }
 if ($null -eq $currentBuild -or $null -eq $nextBuild) { Erro 'Could not compare WacOS build numbers.' }
 if ($nextBuild -le $currentBuild) { Fim 'WacOS is up to date.' }
 

@@ -378,19 +378,7 @@ pub fn glass_button_radius(r: RectF, dark: bool, hot: bool, radius: f32) {
             }
             return;
         }
-        // A single short shadow keeps the translucent body free from stacked dark fills.
-        br().SetColor(&col(0.0, 0.0, 0.0, if dark { 0.12 } else { 0.06 }));
-        rt().FillRoundedRectangle(&rr(rf(r.left, r.top + 1.0, r.right, r.bottom + 1.0), rad, rad), br());
-        let c = if dark {
-            col(0.32, 0.33, 0.35, if hot { 0.78 } else { 0.54 })
-        } else {
-            col(1.0, 1.0, 1.0, if hot { 0.86 } else { 0.68 })
-        };
-        br().SetColor(&c);
-        rt().FillRoundedRectangle(&rr(r, rad, rad), br());
-        br().SetColor(&if dark { col(1.0, 1.0, 1.0, 0.13) } else { col(0.0, 0.0, 0.0, 0.09) });
-        rt().DrawRoundedRectangle(&rr(rf(r.left + 0.25, r.top + 0.25, r.right - 0.25, r.bottom - 0.25), rad - 0.25, rad - 0.25), br(), 0.5, None);
-        crate::vidro::borda(rt(), r, rad, 0.85, dark, if hot { 0.92 } else { 0.72 }, true, 1.0, -1.0, -1.0);
+        crate::vidro::superficie(rt(), br(), r, rad, dark, if hot { crate::vidro::Estado::Ponteiro } else { crate::vidro::Estado::Repouso });
     }
 }
 pub fn glass_field(r: RectF, dark: bool) {

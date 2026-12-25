@@ -264,7 +264,10 @@ const MEDIO_H: f32 = 158.0;
 const K_MEDIO_MENU: u64 = 0xA100_0000_0000_0050;
 /// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; com a ilha compacta/média/grande, cresce junto
 fn wmax() -> f32 {
-    if ia().grande {
+    if notch() && ia().grande {
+        // a câmera (160) e, dos dois lados para continuar centrado, a coluna das bolhas
+        BORING_OPEN_W + 160.0 + 2.0 * BOLHAS_COLUNA
+    } else if ia().grande {
         WMAX0.max(panel_w() + 38.0 + 40.0)
     } else if ia().medio {
         WMAX0.max(MEDIO_W + 38.0 + 40.0)
@@ -286,6 +289,18 @@ const OPEN_W: f32 = 300.0;
 const BODY_H: f32 = 106.0;
 const NOTCH_W: f32 = 185.0;
 const BORING_OPEN_W: f32 = 640.0;
+/// a coluna das bolhas ao lado do notch, com a margem até a borda da tela
+const BOLHAS_COLUNA: f32 = 40.0;
+/// a largura do monitor da ilha em pt, medida no place()
+static TELA_W: AtomicI32 = AtomicI32::new(i32::MAX);
+/// (largura do notch aberto, o que a câmera acrescenta) para as bolhas caberem na tela
+fn boring_larguras(tela: f32) -> (f32, f32) {
+    let livre = tela - 2.0 * BOLHAS_COLUNA;
+    (BORING_OPEN_W.min(livre).max(480.0), if livre >= BORING_OPEN_W + 160.0 { 160.0 } else { 0.0 })
+}
+fn boring_larg() -> (f32, f32) {
+    boring_larguras(TELA_W.load(Ordering::Relaxed) as f32)
+}
 const BORING_OPEN_H: f32 = 190.0;
 const TM_BORING_STATUS: usize = 153;
 const TM_BORING_MIRROR: usize = 151;
@@ -304,14 +319,22 @@ struct Spr {
 }
 impl Spr {
     fn step(&mut self, dt_ms: f32, response: f32, damping: f32, eps: f32) -> bool {
-        let wn = 6.283_185_3 / response;
-        let (k, c) = (wn * wn, 4.0 * std::f32::consts::PI * damping / response);
-        let mut left = dt_ms / 1000.0;
-        while left > 0.0 {
-            let h = left.min(0.002);
-            self.v += (-k * (self.x - self.t) - c * self.v) * h;
-            self.x += self.v * h;
-            left -= h;
+        // solução exata: o mesmo caminho a 60, 144 ou 240 Hz, e um quadro atrasado não muda a curva
+        let wn = std::f32::consts::TAU / response;
+        let dt = (dt_ms / 1000.0).max(0.0);
+        let (y, v) = (self.x - self.t, self.v);
+        if damping < 0.9999 {
+            let z = damping.max(0.0) * wn;
+            let wd = (wn * wn - z * z).sqrt();
+            let (sn, cs) = (wd * dt).sin_cos();
+            let e = (-z * dt).exp();
+            self.x = self.t + e * (y * cs + (v + z * y) / wd * sn);
+            self.v = e * (v * cs - (z * v + wn * wn * y) / wd * sn);
+        } else {
+            let c = v + wn * y;
+            let e = (-wn * dt).exp();
+            self.x = self.t + e * (y + c * dt);
+            self.v = e * (v - wn * c * dt);
         }
         if (self.x - self.t).abs() < eps && self.v.abs() < eps * 10.0 {
             self.x = self.t;
@@ -468,6 +491,8 @@ enum HitId {
     BoringShelfRemove,
     BoringShelfShare,
     BoringMirror,
+    Cafeina,
+    Pomodoro,
     BoringMirrorCamera,
     BoringBatteryDetails,
     BoringBatterySettings,
@@ -3193,13 +3218,15 @@ fn size_of(m: Mode) -> Size {
     let st = s();
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
     let t3w = if t3_active() { 36.0 } else { 0.0 };
+    let pv = pv + if m == Mode::Idle && notch() && crate::cafeina::ligada() { 20.0 } else { 0.0 };
     if m == Mode::Hud && st.hud == Hud::Peripheral {
         return if notch() { sz(304.0, st.bar_pt + 58.0, 10.0, 20.0) } else { sz(304.0, 60.0, 22.0, 22.0) };
     }
     if m == Mode::Open && ia().grande {
         if notch() {
             let body = expanded_layout().viewport_h;
-            let width = BORING_OPEN_W + if st.tab == TAB_HOME && ilha_mirror::active() { 160.0 } else { 0.0 };
+            let (base, camera) = boring_larg();
+            let width = base + if st.tab == TAB_HOME && ilha_mirror::active() { camera } else { 0.0 };
             return sz(width, boring_header_h() + body + 12.0, 19.0, 24.0);
         }
         let (pw, ph) = (panel_w(), expanded_layout().viewport_h * panel_z() * panel_h_scale() + 6.0);
@@ -3454,6 +3481,7 @@ fn place() {
         // continua exatamente da altura da barra de menus
         let k = k0 * escala_ilha();
         st.bar_pt = (menubar::height_on(mon) as f32 / k).max(18.0);
+        TELA_W.store(((mi.rcMonitor.right - mi.rcMonitor.left) as f32 / k) as i32, Ordering::Relaxed);
         let (w, h) = ((wmax() * k).round() as i32, (hmax() * k).round() as i32);
         let x = mi.rcMonitor.left + (mi.rcMonitor.right - mi.rcMonitor.left - w) / 2;
         // Discord (Grizzly, 04/12/2026): a ilha ficava atrás da barra do monitor dele; ilha_desvio_y desce a ilha (em pt;
@@ -3713,19 +3741,100 @@ pub(crate) fn focus_session(minutes: u64) {
     }
     aviso(&format!("{} · {minutes} min", tr("Foco")));
 }
+/// Pomodoro: 25 min de foco e 5 de pausa, 15 depois de cada quarto foco; as fases seguem sozinhas até Cancelar
+const POMO_FOCO: f64 = 25.0;
+/// 0 = sem Pomodoro; ímpar = foco, par = pausa (1 é o primeiro foco)
+static POMODORO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn pomodoro_minutos(fase: u32) -> f64 {
+    if fase % 2 == 1 {
+        POMO_FOCO
+    } else if fase % 8 == 0 {
+        15.0
+    } else {
+        5.0
+    }
+}
+fn pomodoro_nome(fase: u32) -> String {
+    if fase % 2 == 1 {
+        format!("{} {}/4", tr("Foco"), (fase / 2) % 4 + 1)
+    } else {
+        notch_text("Pausa", "Break", "Descanso")
+    }
+}
+fn pomodoro_fase(fase: u32) {
+    let min = pomodoro_minutos(fase);
+    timer_start(min);
+    POMODORO.store(fase, Ordering::Relaxed);
+    POMO_AVISOS_SOLTOS.store(false, Ordering::Relaxed);
+    pomodoro_silencio_ajusta();
+    start_frames();
+}
+/// até quando (s, Unix) o foco do Pomodoro silencia os avisos; separado da pausa que o usuário liga na Central
+static POMO_SILENCIO_ATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// o usuário reativou os avisos nesta fase: pausar e retomar não os silencia de novo
+static POMO_AVISOS_SOLTOS: AtomicBool = AtomicBool::new(false);
+fn silencio_do_foco(fase: u32, suspenso: bool, agora: u64, falta_ms: f64) -> u64 {
+    if fase % 2 == 1 && !suspenso { agora + (falta_ms / 1000.0).ceil() as u64 + 1 } else { 0 }
+}
+/// o silêncio acompanha a contagem: fase nova, pausa, retomada, ±1 min e fim
+fn pomodoro_silencio_ajusta() {
+    let ate = silencio_do_foco(POMODORO.load(Ordering::Relaxed), s().t_paused || POMO_AVISOS_SOLTOS.load(Ordering::Relaxed), crate::central::unix_seconds(), timer_left());
+    POMO_SILENCIO_ATE.store(ate, Ordering::Relaxed);
+    crate::central::foco_atualiza();
+}
+pub(crate) fn pomodoro_silencia() -> bool {
+    crate::central::unix_seconds() < POMO_SILENCIO_ATE.load(Ordering::Relaxed)
+}
+/// o usuário reativou os avisos no meio do foco
+pub(crate) fn pomodoro_solta_silencio() {
+    POMO_AVISOS_SOLTOS.store(true, Ordering::Relaxed);
+    POMO_SILENCIO_ATE.store(0, Ordering::Relaxed);
+}
+pub(crate) fn pomodoro_comeca() {
+    if !pomodoro_disponivel() {
+        return;
+    }
+    if s().t_run {
+        aviso(&notch_text("Já há um timer em andamento", "A timer is already running", "Ya hay un temporizador en marcha"));
+        return;
+    }
+    pomodoro_fase(1);
+    aviso("Pomodoro · 25 min");
+}
+pub(crate) fn pomodoro_disponivel() -> bool {
+    s().on && !s().wnd.0.is_null()
+}
+/// a sessão de manter acordado mudou (`acabou`: o tempo ou a bateria chegaram ao fim)
+pub(crate) fn cafeina_mudou(acabou: bool) {
+    let st = s();
+    if acabou {
+        aviso(&notch_text("O PC já pode dormir", "Your PC can sleep again", "El PC ya puede suspenderse"));
+    }
+    update();
+    if st.shown && !st.running {
+        paint();
+    }
+}
 fn timer_start(minutes: f64) {
     let st = s();
+    let pomodoro = POMODORO.swap(0, Ordering::Relaxed) != 0;
     st.t_total = minutes * 60000.0;
     crate::isla_bridge::push_timer(&tr("Timer"), &clock(st.t_total / 1000.0), 1.0, false);
     st.t_end = anim::now() + st.t_total;
     st.t_run = true;
     st.t_paused = false;
+    if pomodoro {
+        pomodoro_silencio_ajusta();
+    }
     log!("ilha: timer de {minutes:.0} min");
     crate::isla_bridge::push_timer(&tr("Timer"), &clock(st.t_total / 1000.0), 1.0, false);
     update();
 }
 fn timer_stop() {
     let st = s();
+    if POMODORO.swap(0, Ordering::Relaxed) != 0 {
+        pomodoro_silencio_ajusta();
+    }
     crate::isla_bridge::dismiss_timer();
     st.t_run = false;
     st.t_paused = false;
@@ -9747,12 +9856,12 @@ fn flow_panel_natural_h(recent: &[flow::DictationItem], preview: &str) -> f32 {
     let preview_h = if preview.trim().is_empty() {
         0.0
     } else {
-        50.0 + flow_wrapped_text_h(preview.trim(), &preview_format, if notch() { BORING_OPEN_W - 38.0 - 24.0 - 28.0 } else { 600.0 })
+        50.0 + flow_wrapped_text_h(preview.trim(), &preview_format, if notch() { boring_larg().0 - 38.0 - 24.0 - 28.0 } else { 600.0 })
     };
     let history_h = if recent.is_empty() {
         72.0
     } else {
-        recent.iter().map(|item| flow_recent_row_h(item, &title_format, if notch() { BORING_OPEN_W - 38.0 - 24.0 - 130.0 } else { 502.0 }) + 6.0).sum()
+        recent.iter().map(|item| flow_recent_row_h(item, &title_format, if notch() { boring_larg().0 - 38.0 - 24.0 - 130.0 } else { 502.0 }) + 6.0).sum()
     };
     (if notch() { 24.0 } else { PANEL_CONTENT_TOP_INSET }) + (56.0 + preview_h + if preview_h > 0.0 { 10.0 } else { 0.0 } + history_h).max(120.0)
 }
@@ -9801,6 +9910,7 @@ fn expanded_layout() -> ExpandedLayout {
     } else {
         expanded_natural_content_h()
     };
+    let content_h = if notch() && ia().grande { content_h.max(bolhas_conteudo_min()) } else { content_h };
     let viewport_h = content_h.min(expanded_max_viewport_h());
     ExpandedLayout { viewport_h, max_scroll: (content_h - viewport_h).max(0.0) }
 }
@@ -9966,6 +10076,10 @@ unsafe fn draw_boring_idle(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let st = s();
     let mut slot_box = b;
     slot_box.right -= if st.priv_ != 0 { 14.0 } else { 0.0 };
+    if crate::cafeina::ligada() {
+        // para dentro do espaço da direita, que fica no lugar (o clique do tempo mede a partir da borda)
+        sym(dc, br, "cup.and.saucer.fill", around(slot_box.right - idle_slot_width(false) - 12.0, cy, 13.0, 12.0), ORANGE);
+    }
     if !t3_active() {
         let _ = draw_idle_slot(dc, br, slot_box, cy, true);
     }
@@ -10158,6 +10272,10 @@ unsafe fn calendar_label(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, val
     dc.DrawTextLayout(pt(r.left, r.top), layout, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+/// quantos compromissos cabem na altura da agenda
+fn boring_agenda_linhas(altura: f32) -> usize {
+    (((altura - 49.0) / 22.0).max(3.0)) as usize
+}
 unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let f = fonts();
     let day = BORING_DAY.load(Ordering::Relaxed);
@@ -10203,7 +10321,8 @@ unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrus
     let Some(agenda) = drawn.as_ref() else { return };
     let items = &agenda.items;
     let first = BORING_AGENDA_SCROLL.load(Ordering::Relaxed).max(0) as usize;
-    let first = first.min(items.len().saturating_sub(3));
+    let linhas = boring_agenda_linhas(b.bottom - b.top);
+    let first = first.min(items.len().saturating_sub(linhas));
     let list = rf(b.left, b.top + 48.0, b.right, b.bottom);
     add_hit(HitId::BoringCalendarList, list, 0);
     let account = rf(b.left, b.bottom + 3.0, b.right, b.bottom + 22.0);
@@ -10215,7 +10334,7 @@ unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrus
         sym(dc, br, "calendar.badge.checkmark", around((b.left + b.right) / 2.0, b.top + 75.0, 22.0, 22.0), GRAY);
         calendar_label(dc, br, &tr("No events or reminders"), &f.small_c, rf(b.left, b.top + 88.0, b.right, b.top + 106.0), GRAY);
     } else {
-        for (row, item) in items.iter().skip(first).take(3).enumerate() {
+        for (row, item) in items.iter().skip(first).take(linhas).enumerate() {
             let y = b.top + 49.0 + row as f32 * 22.0;
             let row = rf(b.left, y, b.right, y + 22.0);
             let name_x = if item.reminder || item.task { b.left + 21.0 } else { b.left + 10.0 };
@@ -10265,8 +10384,10 @@ unsafe fn draw_boring_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     let r = b.right - 12.0;
     let top = b.top + 8.0 - st.panel_scroll.clamp(0.0, layout.max_scroll);
     let rows = (st.shelf.len().max(1) + 5) / 6;
-    let share = rf(l, top, l + 106.0, top + 104.0);
-    let area = rf(l + 118.0, top, r, top + rows as f32 * 96.0 + 8.0);
+    // o painel tem a altura da coluna de bolhas: a área de soltar ocupa a sobra
+    let fim = (top + rows as f32 * 96.0 + 8.0).max(viewport.bottom - 4.0);
+    let share = rf(l, top, l + 106.0, fim);
+    let area = rf(l + 118.0, top, r, fim);
     let style = ui::d2d().CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: D2D1_DASH_STYLE_CUSTOM, dashOffset: 0.0 }, Some(&[10.0, 10.0])).ok();
     let ac = ui::accent();
     br.SetColor(&tinta(&if st.drag_in { col(ac.r, ac.g, ac.b, 0.9) } else { col(1.0, 1.0, 1.0, 0.1) }));
@@ -10274,17 +10395,18 @@ unsafe fn draw_boring_shelf(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
     br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if hover(HitId::BoringShelfShare, 0) { 0.22 } else { 0.10 })));
     dc.DrawRoundedRectangle(&comum::rr(share, 12.0, 12.0), br, 3.0, style.as_ref());
     br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.09)));
-    dc.FillEllipse(&ell(pt(l + 53.0, top + 36.0), 27.5, 27.5), br);
-    sym(dc, br, "square.and.arrow.up", around(l + 53.0, top + 36.0, 32.0, 32.0), WHITE);
+    let meio = (top + fim) / 2.0;
+    dc.FillEllipse(&ell(pt(l + 53.0, meio - 14.0), 27.5, 27.5), br);
+    sym(dc, br, "square.and.arrow.up", around(l + 53.0, meio - 14.0, 28.0, 28.0), WHITE);
     let selection = BORING_SHELF_SELECTION.lock().unwrap().clone();
     let selected_count = st.shelf.iter().filter(|p| selection.contains(p)).count();
     let share_label = if selected_count > 0 { format!("{} ({})", tr("Compartilhar"), selected_count) } else { tr("Compartilhar") };
-    text(dc, br, &share_label, &f.small_c, rf(l, top + 70.0, l + 106.0, top + 90.0), GRAY);
+    text(dc, br, &share_label, &f.small_c, rf(l, meio + 20.0, l + 106.0, meio + 40.0), GRAY);
     add_hit(HitId::BoringShelfShare, share, 0);
     let l = area.left;
     if st.shelf.is_empty() {
-        sym(dc, br, "tray.and.arrow.down.fill", around((l + r) / 2.0, top + 36.0, 28.0, 28.0), GRAY);
-        text(dc, br, &tr("Arraste arquivos para cá"), &f.small_c, rf(l, top + 56.0, r, top + 80.0), GRAY);
+        sym(dc, br, "tray.and.arrow.down.fill", around((l + r) / 2.0, meio - 14.0, 30.0, 30.0), GRAY);
+        text(dc, br, &tr("Arraste arquivos para cá"), &f.small_c, rf(l, meio + 12.0, r, meio + 34.0), GRAY);
     } else {
         let rt: ID2D1RenderTarget = dc.cast().unwrap();
         let width = (r - l - 16.0) / 6.0;
@@ -10536,6 +10658,24 @@ unsafe fn draw_boring_device_ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorB
 // The device row is the requested Windows-only addition; no device data in the closed view.
 fn boring_home_base_h() -> f32 {
     (BORING_OPEN_H - s().bar_pt - 6.0).max(160.0)
+}
+
+/// a sobra de altura do Início quando a coluna de bolhas é mais alta que o conteúdo: a capa e a agenda crescem com ela
+fn boring_home_folga() -> f32 {
+    if !notch() || !ia().grande || s().expanded_content_override_h >= 120.0 {
+        return 0.0;
+    }
+    (expanded_layout().viewport_h - expanded_natural_content_h()).clamp(0.0, 132.0)
+}
+/// o lado da capa e o quanto ela desce no cartão do Início
+fn boring_home_capa(folga: f32) -> (f32, f32) {
+    boring_home_capa_em(boring_larg().0, folga)
+}
+/// num notch de `larg` pt: a capa cede para os cinco controles da música caberem antes da agenda
+fn boring_home_capa_em(larg: f32, folga: f32) -> (f32, f32) {
+    let musica = larg - 38.0 - 24.0 - 230.0;
+    let lado = (90.0 + folga.min(44.0)).min(musica - 20.0 - 116.0);
+    (lado, (90.0 + folga - lado) / 2.0)
 }
 
 /// Marquee measured with DirectWrite, clipped to one line, holding at the start before each pass.
@@ -11166,23 +11306,29 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let l = b.left + 12.0;
     let full_r = b.right - 12.0;
     let mirror = ilha_mirror::active();
-    let calendar_right = full_r - if mirror { 160.0 } else { 0.0 };
+    // sem largura para as três colunas, a câmera fica no lugar da agenda
+    let lado_a_lado = boring_larg().1 > 0.0;
+    let calendar_right = full_r - if mirror { boring_larg().1 } else { 0.0 };
     let calendar_left = calendar_right - 215.0;
     let r = calendar_left - 15.0;
     let y = b.top + 12.0 - scroll;
-    add_hit(HitId::Painel, rf(l, y, r, y + 133.0), HUB_MUSIC_ARG);
-    let art = rf(l + 5.0, y + 5.0, l + 95.0, y + 95.0);
-    boring_music_waves(dc, rf(l, y, r, y + 133.0));
+    let folga = boring_home_folga();
+    let (lado, desce) = boring_home_capa(folga);
+    add_hit(HitId::Painel, rf(l, y, r, y + 133.0 + folga), HUB_MUSIC_ARG);
+    let art = rf(l + 5.0, y + 5.0 + desce, l + 5.0 + lado, y + 5.0 + desce + lado);
+    boring_music_waves(dc, rf(l, y, r, y + 133.0 + folga));
     if !boring_art_morph_active() { draw_art(dc, br, art, 13.0); }
     if st.m.has { add_hit(HitId::Art, art, 0); }
-    let x = l + 110.0;
+    let x = l + lado + 20.0;
+    // os textos e controles ficam no meio da altura que sobra
+    let my = y + folga / 2.0;
     let title = if st.m.has { st.m.title.clone() } else { tr("Nada tocando") };
     let tint = if st.m.has { clarear(cor_da_capa_suave(), 0.6) } else { GRAY };
-    boring_marquee(dc, br, &title, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(x, y + 5.0, r, y + 23.0), WHITE);
-    boring_marquee(dc, br, &st.m.artist, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, y + 23.0, r, y + 41.0), tint);
-    boring_timeline(dc, br, x, r, y + 48.0, tint);
+    boring_marquee(dc, br, &title, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(x, my + 5.0, r, my + 23.0), WHITE);
+    boring_marquee(dc, br, &st.m.artist, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, my + 23.0, r, my + 41.0), tint);
+    boring_timeline(dc, br, x, r, my + 48.0, tint);
     let cx = (x + r) / 2.0;
-    let cy = y + 88.0;
+    let cy = my + 88.0;
     let controls = [
         (HitId::Embaralha, "shuffle", -2.0, st.m.has && st.m.can_shuffle, 0),
         (HitId::Prev, "backward.fill", -1.0, st.m.has, 0),
@@ -11199,7 +11345,7 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         sym(dc, br, icon, around(bx, cy, size, size), c);
         if enabled { add_hit(id, around(bx, cy, gap.min(30.0), 28.0), arg); }
     }
-    let utility_y = y + 116.0;
+    let utility_y = my + 116.0;
     let seekable = boring_seekable();
     let utility = [
         (HitId::BoringMediaSkip, "gobackward.15", "ilha_media_skip", seekable, -15),
@@ -11214,10 +11360,10 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         sym(dc, br, icon, around(bx, utility_y, 14.0, 14.0), c);
         if enabled { add_hit(id, around(bx, utility_y, gap.min(30.0), 24.0), arg); }
     }
-    draw_boring_calendar(dc, br, rf(calendar_left, y, calendar_right, y + 120.0));
-    if mirror { draw_boring_mirror(dc, br, rf(calendar_right + 15.0, y, full_r, y + 120.0)); }
+    if !mirror || lado_a_lado { draw_boring_calendar(dc, br, rf(calendar_left, y, calendar_right, y + 120.0 + folga)); }
+    if mirror { draw_boring_mirror(dc, br, rf(if lado_a_lado { calendar_right + 15.0 } else { calendar_left }, y, full_r, y + 120.0 + folga)); }
     let devices = boring_battery_tiles();
-    let mut base_y = b.top + boring_home_base_h() - scroll;
+    let mut base_y = b.top + boring_home_base_h() + folga - scroll;
     if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery {
         let card = rf(l, base_y, full_r, base_y + BORING_BATTERY_CARD_H);
         hub_card(dc, br, card, false);
@@ -11289,9 +11435,10 @@ unsafe fn hub_card(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF,
     let bg = if hot { col(1.0, 1.0, 1.0, 0.095) } else { col(1.0, 1.0, 1.0, 0.052) };
     let bd = if hot { col(1.0, 1.0, 1.0, 0.19) } else { col(1.0, 1.0, 1.0, 0.09) };
     br.SetColor(&tinta(&bg));
-    dc.FillRoundedRectangle(&comum::rr(r, 14.0, 14.0), br);
+    let rad = 14f32.min((r.bottom - r.top) / 2.0);
+    dc.FillRoundedRectangle(&comum::rr(r, rad, rad), br);
     br.SetColor(&tinta(&bd));
-    dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), 13.5, 13.5), br, 0.9, None);
+    dc.DrawRoundedRectangle(&comum::rr(rf(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), rad - 0.5, rad - 0.5), br, 0.9, None);
 }
 
 unsafe fn draw_hub(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF, t: f64) {
@@ -11443,41 +11590,11 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         return;
     }
     let system_hud = st.hud_on && matches!(st.hud, Hud::Vol | Hud::Bri);
-    let tabs = [
-        (TAB_HOME, "Início", "house.fill"), (TAB_SHELF, "Estante", "tray.fill"),
-        (TAB_FLOW, "Flow", "flow.logo"), (TAB_T3, "T3 Code", "bolt.fill"),
-        (TAB_CLAUDE, "Claude", "sparkles"),
-        (TAB_QUOTA, "Cuotas IA", "gauge.with.dots.needle.67percent"),
-        (TAB_CAPTURE, "Capture", "record.circle"),
-        (TAB_TIMER, "Timer", "timer"), (TAB_CLIP, "Copiados", "paperclip"),
-        (TAB_STATS, "Meu PC", "desktopcomputer"), (TAB_IA, "Conversa", "sparkles"),
-    ];
-    for (tab, label, icon) in tabs {
-        if tab == TAB_FLOW && !st.flow.available && !st.flow.running && st.tab != tab { continue; }
-        if tab == TAB_CLAUDE && !claude_on() { continue; }
-        if tab == TAB_QUOTA && !ia_uso_on() && st.tab != tab { continue; }
-        if tab == TAB_T3 && !st.t3.server_alive && st.t3.threads.is_empty() && st.tab != tab { continue; }
-        if tab == TAB_IA && !ia().on && st.tab != tab { continue; }
-        let named = !system_hud && matches!(tab, TAB_HOME | TAB_SHELF | TAB_FLOW | TAB_T3 | TAB_QUOTA | TAB_CAPTURE);
-        let label = if tab == TAB_CAPTURE { notch_text("Captura", "Capture", "Captura") } else if tab == TAB_QUOTA { notch_text("Cuotas", "Quotas", "Cuotas") } else { tr(label) };
-        let width = if named { (largura_texto(&label, &f.small) + 33.0).clamp(54.0, 92.0) } else { 28.0 };
-        let r = rf(x, cy - 13.0, x + width, cy + 13.0);
-        let on = st.tab == tab;
-        if on || hover(HitId::Tab, tab as i32) {
-            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if on { 0.16 } else { 0.07 })));
-            dc.FillRoundedRectangle(&comum::rr(r, 13.0, 13.0), br);
-        }
-        let c = if on { WHITE } else { GRAY };
-        let ic = around(if named { x + 13.0 } else { x + width / 2.0 }, cy, 13.0, 13.0);
-        if tab == TAB_FLOW { draw_flow_logo(dc, br, ic); } else { sym(dc, br, icon, ic, c); }
-        if named { text(dc, br, &label, &f.small, rf(x + 24.0, cy - 10.0, x + width - 3.0, cy + 10.0), c); }
-        if (tab == TAB_FLOW && st.flow.recording) || (tab == TAB_T3 && t3_active()) {
-            br.SetColor(&tinta(&if tab == TAB_FLOW { RED } else if st.t3.pending_requests > 0 { ORANGE } else { GREEN }));
-            dc.FillEllipse(&ell(pt(r.right - 4.0, r.top + 4.0), 2.4, 2.4), br);
-        }
-        add_hit(HitId::Tab, r, tab as i32);
-        x += width + 2.0;
-    }
+    // as seções são as bolhas da lateral (ilha_bolhas.rs); aqui fica o nome da ativa, ou da que está sob o ponteiro
+    let nome = nome_secao(if st.hover_hit == HitId::Tab { (st.hover_arg.max(0) as usize).min(TAB_N - 1) } else { st.tab });
+    let nome_w = largura_texto(&nome, &f.title) + 4.0;
+    text(dc, br, &nome, &f.title, rf(x + 2.0, cy - 10.0, x + 2.0 + nome_w, cy + 10.0), WHITE);
+    x += nome_w + 10.0;
     let gx = b.right - 24.0;
     let gr = around(gx, cy, 24.0, 24.0);
     sym(dc, br, "gearshape.fill", around(gx, cy, 14.0, 14.0), if hover(HitId::Gear, 0) { WHITE } else { GRAY });
@@ -11497,8 +11614,17 @@ unsafe fn draw_boring_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         let mx = gx - 28.0;
         sym(dc, br, "web.camera", around(mx, cy, 14.0, 14.0), if ilha_mirror::active() || hover(HitId::BoringMirror, 0) { WHITE } else { GRAY });
         add_hit(HitId::BoringMirror, around(mx, cy, 24.0, 24.0), 0);
+        // manter acordado: a xícara, com o que falta ao lado
+        let cx = mx - 28.0;
+        let on = crate::cafeina::ligada();
+        sym(dc, br, "cup.and.saucer.fill", around(cx, cy, 16.0, 15.0), if on { ORANGE } else if hover(HitId::Cafeina, 0) { WHITE } else { GRAY });
+        let falta = crate::cafeina::rotulo();
+        let fw = if falta.is_empty() { 0.0 } else { largura_texto(&falta, &f.small) + 4.0 };
+        text(dc, br, &falta, &f.small_r, rf(cx - 13.0 - fw, cy - 9.0, cx - 12.0, cy + 9.0), ORANGE);
+        add_hit(HitId::Cafeina, rf(cx - 13.0 - fw, cy - 12.0, cx + 12.0, cy + 12.0), 0);
+        let left = cx - 16.0 - fw;
         if st.has_battery && (0..=100).contains(&st.bat_pct) {
-            let bx = mx - 43.0;
+            let bx = left - 24.0;
             if bx - 30.0 > x {
                 mark_menu_status(STATUS_BATTERY);
                 let c = if st.bat_ac || st.bat_pct == 100 { GREEN } else if st.bat_pct <= 20 { RED } else { WHITE };
@@ -12782,13 +12908,14 @@ unsafe fn draw_boring_art_morph(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBru
     let closed_x = closed.left + size_of(Mode::Media).rt + 6.0;
     let closed_y = closed.top + st.bar_pt / 2.0 - side / 2.0;
     let open_x = open.left + size_of(Mode::Open).rt + 17.0;
-    let open_y = open.top + boring_header_h() + 4.0 + 17.0 - st.panel_scroll;
+    let (lado, desce) = boring_home_capa(boring_home_folga());
+    let open_y = open.top + boring_header_h() + 4.0 + 17.0 + desce - st.panel_scroll;
     let width = (open.right - open.left) - (closed.right - closed.left);
     let t = if width.abs() > 0.1 { ((st.w.x - (closed.right - closed.left)) / width).clamp(0.0, 1.0) } else { 1.0 };
     let lerp = |a: f32, b: f32| a + (b - a) * t;
     let x = lerp(closed_x, open_x);
     let y = lerp(closed_y, open_y);
-    let size = lerp(side, 90.0);
+    let size = lerp(side, lado);
     draw_art(dc, br, rf(x, y, x + size, y + size), lerp(4.0, 13.0));
 }
 fn shape_rect() -> RectF {
@@ -12802,7 +12929,8 @@ fn rgn_alvo() -> RECT {
     let k = sc();
     let p = shape_rect();
     let m = if notch() && st.theme != Theme::Leopard { 1.0 } else { 4.0 };
-    let r = RECT { left: ((p.left - m) * k).floor() as i32, top: ((p.top - m).max(0.0) * k).floor() as i32, right: ((p.right + m) * k).ceil() as i32, bottom: ((p.bottom + m) * k).ceil() as i32 };
+    let esq = bolhas_faixa().map_or(p.left, |f| f.left.min(p.left));
+    let r = RECT { left: ((esq - m) * k).floor() as i32, top: ((p.top - m).max(0.0) * k).floor() as i32, right: ((p.right + m) * k).ceil() as i32, bottom: ((p.bottom + m) * k).ceil() as i32 };
     if st.a.x < 0.05 && st.a.t == 0.0 {
         return RECT::default(); // sumindo: o clique já passa
     }
@@ -12814,12 +12942,24 @@ fn set_region() {
         return;
     }
     let r = rgn_alvo();
-    if r == st.rgn {
+    // com as bolhas: o corpo e a coluna delas, sem cobrir a barra de menus nem a mesa em volta
+    let k = sc();
+    let faixa = if r == RECT::default() { None } else { bolhas_faixa() };
+    let coluna = faixa.map_or(RECT::default(), |f| RECT { left: (f.left * k).floor() as i32, top: (f.top * k).floor() as i32, right: (f.right * k).ceil() as i32, bottom: (f.bottom * k).ceil() as i32 });
+    if r == st.rgn && coluna == bolhas().faixa {
         return;
     }
     st.rgn = r;
+    bolhas().faixa = coluna;
     unsafe {
-        SetWindowRgn(st.wnd, CreateRectRgn(r.left, r.top, r.right, r.bottom), false);
+        use comum::windows::Win32::Graphics::Gdi::{CombineRgn, DeleteObject, RGN_OR};
+        let g = CreateRectRgn(if faixa.is_some() { ((shape_rect().left - 1.0) * k).floor() as i32 } else { r.left }, r.top, r.right, r.bottom);
+        if faixa.is_some() {
+            let c = CreateRectRgn(coluna.left, coluna.top, coluna.right, coluna.bottom);
+            CombineRgn(g, g, c, RGN_OR);
+            let _ = DeleteObject(c);
+        }
+        SetWindowRgn(st.wnd, g, false);
     }
 }
 fn paint() {
@@ -12944,6 +13084,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     if wacos_open {
         fill = hexcor(0x111417, 1.0);
     }
+    bolhas().cor = fill;
     // o tema Claro: daqui para baixo, com o painel grande aberto, as cores passam pela tinta clara
     LUZ.store(!notch() && visual_ilha() == 4 && st.mode == Mode::Open && ia().grande, std::sync::atomic::Ordering::Relaxed);
     br.SetColor(&tinta(&fill));
@@ -13060,6 +13201,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
             dc.DrawGeometry(&g, &br, px1, None);
         }
     }
+    draw_bolhas(dc, &br, alpha);
 }
 // One timing sample per shell launch. Record no media or calendar content.
 fn sample_card_frame(start: f64, end: f64) {
@@ -13120,6 +13262,7 @@ fn frame() {
     moving |= st.rb.step(dt, resp, damp, 0.05);
     // saindo por cima, some um pouco depois de subir; voltando, desce com um quique leve
     let saindo = st.sobe.t > 0.5;
+    moving |= bolhas_passo(dt, now);
     moving |= st.a.step(dt, if saindo { 0.34 } else { 0.25 }, 1.0, 0.004);
     moving |= if saindo { st.sobe.step(dt, 0.32, 1.0, 0.002) } else { st.sobe.step(dt, 0.45, 0.78, 0.002) };
     // o vidro entra junto com a forma abrindo e sai junto com ela fechando (sem quique: é só a troca do fundo)
@@ -13484,6 +13627,17 @@ fn click_hit(h: Hit, p: Ponto) {
                 update();
             }
         }
+        HitId::Cafeina => {
+            if st.foto.is_none() {
+                crate::cafeina::proximo();
+                cafeina_mudou(false);
+            }
+        }
+        HitId::Pomodoro => {
+            if st.foto.is_none() {
+                pomodoro_comeca();
+            }
+        }
         HitId::BoringMirror => {
             if st.foto.is_none() {
                 if ilha_mirror::active() { stop_boring_mirror(); }
@@ -13641,6 +13795,9 @@ fn click_hit(h: Hit, p: Ponto) {
                 st.t_left = timer_left();
                 st.t_paused = true;
             }
+            if POMODORO.load(Ordering::Relaxed) != 0 {
+                pomodoro_silencio_ajusta();
+            }
             let left = timer_left();
             let prog = if st.t_total > 0.0 { (left / st.t_total) as f32 } else { 0.0 };
             crate::isla_bridge::push_timer(&tr("Timer"), &clock(left / 1000.0), prog, st.t_paused);
@@ -13654,6 +13811,9 @@ fn click_hit(h: Hit, p: Ponto) {
                 st.t_end += 60000.0;
             }
             st.t_total = st.t_total.max(timer_left());
+            if pomodoro_silencia() {
+                pomodoro_silencio_ajusta();
+            }
         }
         HitId::TMinus => {
             // −1 min (só se sobra mais de um minuto: tirar até zero é o "parar")
@@ -13662,6 +13822,9 @@ fn click_hit(h: Hit, p: Ponto) {
                     st.t_left -= 60000.0;
                 } else {
                     st.t_end -= 60000.0;
+                }
+                if pomodoro_silencia() {
+                    pomodoro_silencio_ajusta();
                 }
             }
         }
@@ -14678,7 +14841,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         crate::isla_bridge::dismiss_timer();
                         shell::sound(&px_som_timer()); // o som escolhido no Timer do painel
                         log!("ilha: timer concluído");
-                        if st.on {
+                        let fase = POMODORO.load(Ordering::Relaxed);
+                        if fase != 0 {
+                            let nova = fase + 1;
+                            pomodoro_fase(nova);
+                            if st.on {
+                                show_peek(Peek { title: pomodoro_nome(nova), sub: format!("Pomodoro · {} min", pomodoro_minutos(nova)), glyph: 0xE916, color: ORANGE, ..Default::default() }, 6000);
+                            }
+                        } else if st.on {
                             show_peek(Peek { title: tr("Timer concluído"), sub: clock(st.t_total / 1000.0), glyph: 0xE916, color: ORANGE, ..Default::default() }, 6000);
                         } else {
                             update();
@@ -14855,7 +15025,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         return LRESULT(0);
                     }
                     if matches!(hit.id, HitId::BoringCalendarList | HitId::BoringReminderComplete | HitId::BoringCalendarOpen | HitId::BoringMeetingJoin) {
-                        let limit = BORING_DRAWN_AGENDA.get().as_ref().map_or(0, |agenda| agenda.items.len().saturating_sub(3)) as i32;
+                        let limit = BORING_DRAWN_AGENDA.get().as_ref().map_or(0, |agenda| agenda.items.len().saturating_sub(boring_agenda_linhas(120.0 + boring_home_folga()))) as i32;
                         let cur = BORING_AGENDA_SCROLL.load(Ordering::Relaxed);
                         BORING_AGENDA_SCROLL.store((cur - step).clamp(0, limit), Ordering::Relaxed);
                         paint();
@@ -15413,7 +15583,7 @@ fn vidro_pinta() {
     }
     if let Some(r) = v.peca {
         let pc = crate::backdrop::Piece { r, radius: 0.0, ..Default::default() };
-        crate::backdrop::set_pieces(v.back, wmax() * k, hmax() * k, &[pc], vidro_tinta(), 12.0);
+        crate::backdrop::set_pieces(v.back, wmax() * k, hmax() * k, &[pc], vidro_tinta(), crate::backdrop::PANEL_FROST);
     }
     // o vidro fica inteiro embaixo do preto: quem faz a troca é o preto do corpo da ilha (que anda no mesmo quadro)
     crate::backdrop::fade(v.back, if st.vid.x > 0.001 { st.a.x.clamp(0.0, 1.0) } else { 0.0 }, 1.0, 0.0, 0.0);
@@ -16111,6 +16281,12 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
             st.tab = TAB_CLIP;
             st.clips = VecDeque::from(["Example clipboard entry".into(), "Another example clipboard entry".into()]);
         }
+        "boring-bubbles" => {
+            // no meio da troca: a do Início se soltando e a do Timer sendo puxada
+            st.m = musica();
+            st.open_on = true;
+            *BOLHAS_FOTO.get() = Some((TAB_HOME, TAB_CAPTURE, 0.62));
+        }
         "boring-hud-open" => {
             st.m = musica();
             st.open_on = true;
@@ -16213,6 +16389,7 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
 
 // ---- o painel: chat, memória, timer, copiados, Meu PC, Início, edição do campo e molas
 include!("ilha_painel.rs");
+include!("ilha_bolhas.rs");
 
 include!("ilha_claude_ui.rs");
 include!("ilha_ia_uso_ui.rs");
