@@ -279,6 +279,15 @@ mod bolhas_tests {
         }
     }
     #[test]
+    fn bubbles_stay_on_screen_with_and_without_the_camera() {
+        for tela in [640.0, 683.0, 720.0, 800.0, 960.0, 1440.0] {
+            let (base, camera) = boring_larguras(tela);
+            assert!((tela - base - camera) / 2.0 >= BOLHA_FOLGA + 29.0, "{tela}");
+        }
+        assert_eq!(boring_larguras(1440.0), (640.0, 160.0));
+        assert_eq!(boring_larguras(720.0), (640.0, 0.0));
+    }
+    #[test]
     fn exact_spring_matches_fine_integration_at_any_frame_rate() {
         for (resp, damp) in [(0.42, 0.62), (0.42, 0.8), (0.45, 1.0)] {
             let anda = |fps: f32| {

@@ -266,7 +266,7 @@ const K_MEDIO_MENU: u64 = 0xA100_0000_0000_0050;
 fn wmax() -> f32 {
     if notch() && ia().grande {
         // a câmera (160) e, dos dois lados para continuar centrado, a coluna das bolhas
-        BORING_OPEN_W + 160.0 + 2.0 * 34.0
+        BORING_OPEN_W + 160.0 + 2.0 * BOLHAS_COLUNA
     } else if ia().grande {
         WMAX0.max(panel_w() + 38.0 + 40.0)
     } else if ia().medio {
@@ -289,6 +289,18 @@ const OPEN_W: f32 = 300.0;
 const BODY_H: f32 = 106.0;
 const NOTCH_W: f32 = 185.0;
 const BORING_OPEN_W: f32 = 640.0;
+/// a coluna das bolhas ao lado do notch, com a margem até a borda da tela
+const BOLHAS_COLUNA: f32 = 40.0;
+/// a largura do monitor da ilha em pt, medida no place()
+static TELA_W: AtomicI32 = AtomicI32::new(i32::MAX);
+/// (largura do notch aberto, o que a câmera acrescenta) para as bolhas caberem na tela
+fn boring_larguras(tela: f32) -> (f32, f32) {
+    let livre = tela - 2.0 * BOLHAS_COLUNA;
+    (BORING_OPEN_W.min(livre).max(480.0), if livre >= BORING_OPEN_W + 160.0 { 160.0 } else { 0.0 })
+}
+fn boring_larg() -> (f32, f32) {
+    boring_larguras(TELA_W.load(Ordering::Relaxed) as f32)
+}
 const BORING_OPEN_H: f32 = 190.0;
 const TM_BORING_STATUS: usize = 153;
 const TM_BORING_MIRROR: usize = 151;
@@ -3213,7 +3225,8 @@ fn size_of(m: Mode) -> Size {
     if m == Mode::Open && ia().grande {
         if notch() {
             let body = expanded_layout().viewport_h;
-            let width = BORING_OPEN_W + if st.tab == TAB_HOME && ilha_mirror::active() { 160.0 } else { 0.0 };
+            let (base, camera) = boring_larg();
+            let width = base + if st.tab == TAB_HOME && ilha_mirror::active() { camera } else { 0.0 };
             return sz(width, boring_header_h() + body + 12.0, 19.0, 24.0);
         }
         let (pw, ph) = (panel_w(), expanded_layout().viewport_h * panel_z() * panel_h_scale() + 6.0);
@@ -3468,6 +3481,7 @@ fn place() {
         // continua exatamente da altura da barra de menus
         let k = k0 * escala_ilha();
         st.bar_pt = (menubar::height_on(mon) as f32 / k).max(18.0);
+        TELA_W.store(((mi.rcMonitor.right - mi.rcMonitor.left) as f32 / k) as i32, Ordering::Relaxed);
         let (w, h) = ((wmax() * k).round() as i32, (hmax() * k).round() as i32);
         let x = mi.rcMonitor.left + (mi.rcMonitor.right - mi.rcMonitor.left - w) / 2;
         // Discord (Grizzly, 04/12/2026): a ilha ficava atrás da barra do monitor dele; ilha_desvio_y desce a ilha (em pt;
@@ -9809,12 +9823,12 @@ fn flow_panel_natural_h(recent: &[flow::DictationItem], preview: &str) -> f32 {
     let preview_h = if preview.trim().is_empty() {
         0.0
     } else {
-        50.0 + flow_wrapped_text_h(preview.trim(), &preview_format, if notch() { BORING_OPEN_W - 38.0 - 24.0 - 28.0 } else { 600.0 })
+        50.0 + flow_wrapped_text_h(preview.trim(), &preview_format, if notch() { boring_larg().0 - 38.0 - 24.0 - 28.0 } else { 600.0 })
     };
     let history_h = if recent.is_empty() {
         72.0
     } else {
-        recent.iter().map(|item| flow_recent_row_h(item, &title_format, if notch() { BORING_OPEN_W - 38.0 - 24.0 - 130.0 } else { 502.0 }) + 6.0).sum()
+        recent.iter().map(|item| flow_recent_row_h(item, &title_format, if notch() { boring_larg().0 - 38.0 - 24.0 - 130.0 } else { 502.0 }) + 6.0).sum()
     };
     (if notch() { 24.0 } else { PANEL_CONTENT_TOP_INSET }) + (56.0 + preview_h + if preview_h > 0.0 { 10.0 } else { 0.0 } + history_h).max(120.0)
 }
@@ -11254,7 +11268,9 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let l = b.left + 12.0;
     let full_r = b.right - 12.0;
     let mirror = ilha_mirror::active();
-    let calendar_right = full_r - if mirror { 160.0 } else { 0.0 };
+    // sem largura para as três colunas, a câmera fica no lugar da agenda
+    let lado_a_lado = boring_larg().1 > 0.0;
+    let calendar_right = full_r - if mirror { boring_larg().1 } else { 0.0 };
     let calendar_left = calendar_right - 215.0;
     let r = calendar_left - 15.0;
     let y = b.top + 12.0 - scroll;
@@ -11306,8 +11322,8 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         sym(dc, br, icon, around(bx, utility_y, 14.0, 14.0), c);
         if enabled { add_hit(id, around(bx, utility_y, gap.min(30.0), 24.0), arg); }
     }
-    draw_boring_calendar(dc, br, rf(calendar_left, y, calendar_right, y + 120.0 + folga));
-    if mirror { draw_boring_mirror(dc, br, rf(calendar_right + 15.0, y, full_r, y + 120.0 + folga)); }
+    if !mirror || lado_a_lado { draw_boring_calendar(dc, br, rf(calendar_left, y, calendar_right, y + 120.0 + folga)); }
+    if mirror { draw_boring_mirror(dc, br, rf(if lado_a_lado { calendar_right + 15.0 } else { calendar_left }, y, full_r, y + 120.0 + folga)); }
     let devices = boring_battery_tiles();
     let mut base_y = b.top + boring_home_base_h() + folga - scroll;
     if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery {
