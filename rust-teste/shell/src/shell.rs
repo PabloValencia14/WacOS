@@ -152,6 +152,17 @@ pub fn geracao() -> u64 {
 pub fn setting(key: &str, def: &str) -> String {
     SETTINGS.read().unwrap().get(key).cloned().unwrap_or_else(|| def.to_string())
 }
+/// Lê um ajuste sem alocar `String` no caminho quente de desenho.
+pub fn with_setting<R>(key: &str, def: &str, f: impl FnOnce(&str) -> R) -> R {
+    let g = SETTINGS.read().unwrap();
+    f(g.get(key).map(String::as_str).unwrap_or(def))
+}
+pub fn setting_eq(key: &str, def: &str, expected: &str) -> bool {
+    with_setting(key, def, |v| v == expected)
+}
+pub fn setting_bool(key: &str, def: bool) -> bool {
+    with_setting(key, if def { "1" } else { "0" }, |v| v != "0")
+}
 fn display_allowed(omit: &str, name: &str) -> bool {
     name.is_empty() || !omit.split('|').any(|d| d.eq_ignore_ascii_case(name))
 }

@@ -1,7 +1,8 @@
 //! comum/squircle.h: o canto contínuo da Apple (o mesmo das janelas da WacOSWindow.dll e do Shell), com o cache num
 //! Mutex (os apps desenham em mais de uma thread).
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use crate::{pt, RectF};
@@ -43,8 +44,8 @@ impl SqPerfil {
         best.sqrt()
     }
 }
-static CACHE: Mutex<Option<HashMap<i32, SqPerfil>>> = Mutex::new(None);
-pub fn perfil_sq(r: f32) -> SqPerfil {
+static CACHE: Mutex<Option<HashMap<i32, Arc<SqPerfil>>>> = Mutex::new(None);
+pub fn perfil_sq(r: f32) -> Arc<SqPerfil> {
     let key = (r.max(0.0) * 8.0).round() as i32; // por raio (1/8 de px)
     if let Some(p) = CACHE.lock().ok().and_then(|c| c.as_ref().and_then(|m| m.get(&key).cloned())) {
         return p;
@@ -91,8 +92,9 @@ pub fn perfil_sq(r: f32) -> SqPerfil {
         }
         bez([p4x, p4y, p4x + d, p4y + c, p4x + d, p4y + b + c, p4x + d, p4y + a + b + c], false, &mut pf, &mut add);
     }
+    let pf = Arc::new(pf);
     if let Ok(mut c) = CACHE.lock() {
-        c.get_or_insert_with(HashMap::new).insert(key, pf.clone());
+        c.get_or_insert_with(HashMap::new).insert(key, Arc::clone(&pf));
     }
     pf
 }
@@ -125,12 +127,29 @@ pub unsafe fn sq_retangulo(sk: &ID2D1GeometrySink, r: RectF, radius: f32) {
     }
     sk.EndFigure(D2D1_FIGURE_END_CLOSED);
 }
-/// geometria do squircle (para preencher ou recortar)
+/// geometria do squircle (para preencher ou recortar), em cache por thread para evitar centenas de AddLine por quadro
 pub unsafe fn squircle(f: &ID2D1Factory, r: RectF, radius: f32) -> Option<ID2D1PathGeometry> {
+    const MAX_GEO_CACHE: usize = 64;
+    let key = [r.left.to_bits(), r.top.to_bits(), r.right.to_bits(), r.bottom.to_bits(), radius.to_bits()];
+    thread_local! {
+        static GEOS: RefCell<VecDeque<(ID2D1Factory, [u32; 5], ID2D1PathGeometry)>> = const { RefCell::new(VecDeque::new()) };
+    }
+    if let Some(hit) = GEOS.with(|cache| {
+        cache.borrow().iter().rev().find(|(fac, k, _)| fac == f && *k == key).map(|(_, _, g)| g.clone())
+    }) {
+        return Some(hit);
+    }
     let g = f.CreatePathGeometry().ok()?;
     let s = g.Open().ok()?;
     sq_retangulo(&s, r, radius);
     s.Close().ok()?;
+    GEOS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_GEO_CACHE {
+            cache.pop_front();
+        }
+        cache.push_back((f.clone(), key, g.clone()));
+    });
     Some(g)
 }
 
@@ -211,5 +230,19 @@ pub fn recorte_win10(h: windows::Win32::Foundation::HWND, r: i32, ultimo: &mut (
         *ultimo = k;
         let rg = if r <= 0 { windows::Win32::Graphics::Gdi::HRGN::default() } else { regiao(k.0, k.1, r) };
         let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(h, rg, true); // a janela fica dona da região
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perfil_sq_reuses_cached_arc() {
+        let a = perfil_sq(18.0);
+        let b = perfil_sq(18.0);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!a.xs.is_empty());
+        assert_eq!(a.xs.len(), a.ys.len());
     }
 }

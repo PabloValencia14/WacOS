@@ -27,10 +27,42 @@ pub(super) mod gpu {
     /// a peça é a lente de um ícone de vidro (Dock, Transparente/Tingido): o material do Dock um tom acima,
     /// como o corpo dos ícones do Clear do macOS 26
     pub(super) static ICONE: AtomicBool = AtomicBool::new(false);
+    #[derive(Clone, Copy, Default)]
+    struct DiagClaro {
+        gen: u64,
+        len: usize,
+        vals: [f32; 6],
+    }
+    fn parse_diag_claro(raw: &str) -> ([f32; 6], usize) {
+        let mut vals = [0.0f32; 6];
+        let mut len = 0usize;
+        for part in raw.split(',') {
+            if let Ok(v) = part.trim().parse::<f32>() {
+                if len < vals.len() {
+                    vals[len] = v;
+                }
+                len += 1;
+            }
+        }
+        (vals, len)
+    }
+    fn diag_claro() -> ([f32; 6], usize) {
+        let gen = crate::shell::geracao();
+        thread_local! {
+            static CACHE: std::cell::Cell<DiagClaro> = const { std::cell::Cell::new(DiagClaro { gen: 0, len: 0, vals: [0.0; 6] }) };
+        }
+        let cur = CACHE.get();
+        if cur.gen == gen {
+            return (cur.vals, cur.len);
+        }
+        let (vals, len) = crate::shell::with_setting("diag_vidro_claro", "", parse_diag_claro);
+        CACHE.set(DiagClaro { gen, len, vals });
+        (vals, len)
+    }
     /// quanto da tinta da peça fica por cima do vidro pela GPU no claro (diag_vidro_claro, 6º número, troca na hora)
     pub fn tinta_claro() -> f32 {
-        let d: Vec<f32> = crate::shell::setting("diag_vidro_claro", "").split(',').filter_map(|v| v.trim().parse().ok()).collect();
-        if d.len() == 6 {
+        let (d, len) = diag_claro();
+        if len == 6 {
             d[5].clamp(0.0, 1.0)
         } else {
             0.0
@@ -66,12 +98,13 @@ float3 amostra(float2 q) { return T0.SampleLevel(S0, clamp(q, 0.5, b.zw - 0.5) *
 float4 ps_blur(V i) : SV_Target {
     float2 p = i.pos.xy;
     float sg = max(a.z, 0.01);
+    float inv = -0.5 / (sg * sg);
     int n = (int)a.w;
     float3 acc = amostra(p);
     float ws = 1;
     [loop] for (int k = 1; k <= n; k += 2) {
-        float w1 = exp(-(k * k) / (2 * sg * sg));
-        float w2 = exp(-((k + 1) * (k + 1)) / (2 * sg * sg));
+        float w1 = exp((k * k) * inv);
+        float w2 = exp(((k + 1) * (k + 1)) * inv);
         float w = w1 + w2;
         float o = (k * w1 + (k + 1) * w2) / w;
         acc += w * (amostra(p + a.xy * o) + amostra(p - a.xy * o));
@@ -403,8 +436,8 @@ float4 ps_vidro(V i) : SV_Target {
             // transparente quanto o Dock; escurecer deixava os ícones pesados)
             let icone = ICONE.load(Ordering::Relaxed);
             // diag_vidro_claro=sat,clarear,lmin,lmax,curva: troca o material do claro na hora (para medir contra prints do Mac)
-            let diag: Vec<f32> = if escuro { Vec::new() } else { crate::shell::setting("diag_vidro_claro", "").split(',').filter_map(|v| v.trim().parse().ok()).collect() };
-            let (sat, clarear, lmin, lmax, curva) = if !icone && diag.len() >= 5 {
+            let (diag, diag_len) = if escuro { ([0.0; 6], 0) } else { diag_claro() };
+            let (sat, clarear, lmin, lmax, curva) = if !icone && diag_len >= 5 {
                 (diag[0], diag[1], diag[2], diag[3], diag[4])
             } else if !icone {
                 (sat, clarear, lmin, lmax, 0.32f32)
@@ -444,6 +477,23 @@ float4 ps_vidro(V i) : SV_Target {
                 desistir("desenhar a peça", &e);
                 false
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::parse_diag_claro;
+
+        #[test]
+        fn parse_diag_claro_handles_empty_five_and_six_values() {
+            assert_eq!(parse_diag_claro("").1, 0);
+            let (v5, n5) = parse_diag_claro("1.2, 0.05, 0.15, 0.85, 0.32");
+            assert_eq!(n5, 5);
+            assert!((v5[0] - 1.2).abs() < 1e-6);
+            assert!((v5[4] - 0.32).abs() < 1e-6);
+            let (v6, n6) = parse_diag_claro("1.2, 0.05, 0.15, 0.85, 0.32, 0.4");
+            assert_eq!(n6, 6);
+            assert!((v6[5] - 0.4).abs() < 1e-6);
         }
     }
 }
