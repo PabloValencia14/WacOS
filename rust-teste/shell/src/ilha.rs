@@ -3787,10 +3787,18 @@ pub(crate) fn pomodoro_solta_silencio() {
     POMO_SILENCIO_ATE.store(0, Ordering::Relaxed);
 }
 pub(crate) fn pomodoro_comeca() {
-    if s().on && !s().wnd.0.is_null() {
-        pomodoro_fase(1);
-        aviso("Pomodoro · 25 min");
+    if !pomodoro_disponivel() {
+        return;
     }
+    if s().t_run {
+        aviso(&notch_text("Já há um timer em andamento", "A timer is already running", "Ya hay un temporizador en marcha"));
+        return;
+    }
+    pomodoro_fase(1);
+    aviso("Pomodoro · 25 min");
+}
+pub(crate) fn pomodoro_disponivel() -> bool {
+    s().on && !s().wnd.0.is_null()
 }
 /// a sessão de manter acordado mudou (`acabou`: o tempo ou a bateria chegaram ao fim)
 pub(crate) fn cafeina_mudou(acabou: bool) {

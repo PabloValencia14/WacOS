@@ -2268,7 +2268,7 @@ fn rebuild() {
         "extraer texto"|"ocr region"|"texto en vivo"|"live text" => Some(("region","Extract text from screen","Extraer texto de la pantalla")),
         "ocr" => Some(("ocr","Recognize text in copied image","Leer texto de la imagen copiada")),
         "clipboard"|"portapapeles"|"historial" => Some(("clips","Clipboard history","Historial del portapapeles")),
-        "pomodoro" => Some(("pomodoro","Start Pomodoro · 25 / 5 min","Empezar Pomodoro · 25 / 5 min")),
+        "pomodoro" if crate::ilha::pomodoro_disponivel() => Some(("pomodoro","Start Pomodoro · 25 / 5 min","Empezar Pomodoro · 25 / 5 min")),
         "mantener activo"|"no suspender"|"cafe"|"cafeina"|"café"|"cafeína"|"keep awake"|"caffeine"|"caffeinate"|"amphetamine" => Some(if crate::cafeina::ligada() { ("sleep","Let the PC sleep again","Permitir que el PC se suspenda") } else { ("awake","Keep the PC awake","Mantener el PC activo") }),
         "estudio"|"study" => Some(("study","Study · 25 min","Estudio · 25 min")),
         "trabajo"|"work" => Some(("work","Work · 50 min","Trabajo · 50 min")),
