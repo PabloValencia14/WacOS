@@ -3765,8 +3765,26 @@ fn pomodoro_fase(fase: u32) {
     let min = pomodoro_minutos(fase);
     timer_start(min);
     POMODORO.store(fase, Ordering::Relaxed);
-    crate::central::pause_banners(if fase % 2 == 1 { min as u64 } else { 0 });
+    pomodoro_silencio_ajusta();
     start_frames();
+}
+/// até quando (s, Unix) o foco do Pomodoro silencia os avisos; separado da pausa que o usuário liga na Central
+static POMO_SILENCIO_ATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn silencio_do_foco(fase: u32, pausado: bool, agora: u64, falta_ms: f64) -> u64 {
+    if fase % 2 == 1 && !pausado { agora + (falta_ms / 1000.0).ceil() as u64 + 1 } else { 0 }
+}
+/// o silêncio acompanha a contagem: fase nova, pausa, retomada, ±1 min e fim
+fn pomodoro_silencio_ajusta() {
+    let ate = silencio_do_foco(POMODORO.load(Ordering::Relaxed), s().t_paused, crate::central::unix_seconds(), timer_left());
+    POMO_SILENCIO_ATE.store(ate, Ordering::Relaxed);
+    crate::central::foco_atualiza();
+}
+pub(crate) fn pomodoro_silencia() -> bool {
+    crate::central::unix_seconds() < POMO_SILENCIO_ATE.load(Ordering::Relaxed)
+}
+/// o usuário reativou os avisos no meio do foco
+pub(crate) fn pomodoro_solta_silencio() {
+    POMO_SILENCIO_ATE.store(0, Ordering::Relaxed);
 }
 pub(crate) fn pomodoro_comeca() {
     if s().on && !s().wnd.0.is_null() {
@@ -3787,12 +3805,15 @@ pub(crate) fn cafeina_mudou(acabou: bool) {
 }
 fn timer_start(minutes: f64) {
     let st = s();
-    POMODORO.store(0, Ordering::Relaxed);
+    let pomodoro = POMODORO.swap(0, Ordering::Relaxed) != 0;
     st.t_total = minutes * 60000.0;
     crate::isla_bridge::push_timer(&tr("Timer"), &clock(st.t_total / 1000.0), 1.0, false);
     st.t_end = anim::now() + st.t_total;
     st.t_run = true;
     st.t_paused = false;
+    if pomodoro {
+        pomodoro_silencio_ajusta();
+    }
     log!("ilha: timer de {minutes:.0} min");
     crate::isla_bridge::push_timer(&tr("Timer"), &clock(st.t_total / 1000.0), 1.0, false);
     update();
@@ -3800,7 +3821,7 @@ fn timer_start(minutes: f64) {
 fn timer_stop() {
     let st = s();
     if POMODORO.swap(0, Ordering::Relaxed) != 0 {
-        crate::central::pause_banners(0);
+        pomodoro_silencio_ajusta();
     }
     crate::isla_bridge::dismiss_timer();
     st.t_run = false;
@@ -13757,6 +13778,9 @@ fn click_hit(h: Hit, p: Ponto) {
                 st.t_left = timer_left();
                 st.t_paused = true;
             }
+            if POMODORO.load(Ordering::Relaxed) != 0 {
+                pomodoro_silencio_ajusta();
+            }
             let left = timer_left();
             let prog = if st.t_total > 0.0 { (left / st.t_total) as f32 } else { 0.0 };
             crate::isla_bridge::push_timer(&tr("Timer"), &clock(left / 1000.0), prog, st.t_paused);
@@ -13770,6 +13794,9 @@ fn click_hit(h: Hit, p: Ponto) {
                 st.t_end += 60000.0;
             }
             st.t_total = st.t_total.max(timer_left());
+            if pomodoro_silencia() {
+                pomodoro_silencio_ajusta();
+            }
         }
         HitId::TMinus => {
             // −1 min (só se sobra mais de um minuto: tirar até zero é o "parar")
@@ -13778,6 +13805,9 @@ fn click_hit(h: Hit, p: Ponto) {
                     st.t_left -= 60000.0;
                 } else {
                     st.t_end -= 60000.0;
+                }
+                if pomodoro_silencia() {
+                    pomodoro_silencio_ajusta();
                 }
             }
         }

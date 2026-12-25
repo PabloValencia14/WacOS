@@ -288,6 +288,14 @@ mod bolhas_tests {
         assert_eq!(boring_larguras(720.0), (640.0, 0.0));
     }
     #[test]
+    fn pomodoro_silence_follows_the_countdown() {
+        assert_eq!(silencio_do_foco(1, false, 100, 60_000.0), 161);
+        assert_eq!(silencio_do_foco(1, false, 100, 120_000.0), 221);
+        assert_eq!(silencio_do_foco(1, true, 100, 60_000.0), 0);
+        assert_eq!(silencio_do_foco(2, false, 100, 60_000.0), 0);
+        assert_eq!(silencio_do_foco(0, false, 100, 60_000.0), 0);
+    }
+    #[test]
     fn exact_spring_matches_fine_integration_at_any_frame_rate() {
         for (resp, damp) in [(0.42, 0.62), (0.42, 0.8), (0.45, 1.0)] {
             let anda = |fps: f32| {
