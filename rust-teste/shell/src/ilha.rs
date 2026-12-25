@@ -10225,6 +10225,10 @@ unsafe fn calendar_label(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, val
     dc.DrawTextLayout(pt(r.left, r.top), layout, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+/// quantos compromissos cabem na altura da agenda
+fn boring_agenda_linhas(altura: f32) -> usize {
+    (((altura - 49.0) / 22.0).max(3.0)) as usize
+}
 unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     let f = fonts();
     let day = BORING_DAY.load(Ordering::Relaxed);
@@ -10270,7 +10274,8 @@ unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrus
     let Some(agenda) = drawn.as_ref() else { return };
     let items = &agenda.items;
     let first = BORING_AGENDA_SCROLL.load(Ordering::Relaxed).max(0) as usize;
-    let first = first.min(items.len().saturating_sub(3));
+    let linhas = boring_agenda_linhas(b.bottom - b.top);
+    let first = first.min(items.len().saturating_sub(linhas));
     let list = rf(b.left, b.top + 48.0, b.right, b.bottom);
     add_hit(HitId::BoringCalendarList, list, 0);
     let account = rf(b.left, b.bottom + 3.0, b.right, b.bottom + 22.0);
@@ -10282,7 +10287,7 @@ unsafe fn draw_boring_calendar(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrus
         sym(dc, br, "calendar.badge.checkmark", around((b.left + b.right) / 2.0, b.top + 75.0, 22.0, 22.0), GRAY);
         calendar_label(dc, br, &tr("No events or reminders"), &f.small_c, rf(b.left, b.top + 88.0, b.right, b.top + 106.0), GRAY);
     } else {
-        for (row, item) in items.iter().skip(first).take(3).enumerate() {
+        for (row, item) in items.iter().skip(first).take(linhas).enumerate() {
             let y = b.top + 49.0 + row as f32 * 22.0;
             let row = rf(b.left, y, b.right, y + 22.0);
             let name_x = if item.reminder || item.task { b.left + 21.0 } else { b.left + 10.0 };
@@ -10606,6 +10611,19 @@ unsafe fn draw_boring_device_ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorB
 // The device row is the requested Windows-only addition; no device data in the closed view.
 fn boring_home_base_h() -> f32 {
     (BORING_OPEN_H - s().bar_pt - 6.0).max(160.0)
+}
+
+/// a sobra de altura do Início quando a coluna de bolhas é mais alta que o conteúdo: a capa e a agenda crescem com ela
+fn boring_home_folga() -> f32 {
+    if !notch() || !ia().grande || s().expanded_content_override_h >= 120.0 {
+        return 0.0;
+    }
+    (expanded_layout().viewport_h - expanded_natural_content_h()).clamp(0.0, 132.0)
+}
+/// o lado da capa e o quanto ela desce no cartão do Início
+fn boring_home_capa(folga: f32) -> (f32, f32) {
+    let cresce = folga.min(44.0);
+    (90.0 + cresce, (folga - cresce) / 2.0)
 }
 
 /// Marquee measured with DirectWrite, clipped to one line, holding at the start before each pass.
@@ -11240,19 +11258,23 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
     let calendar_left = calendar_right - 215.0;
     let r = calendar_left - 15.0;
     let y = b.top + 12.0 - scroll;
-    add_hit(HitId::Painel, rf(l, y, r, y + 133.0), HUB_MUSIC_ARG);
-    let art = rf(l + 5.0, y + 5.0, l + 95.0, y + 95.0);
-    boring_music_waves(dc, rf(l, y, r, y + 133.0));
+    let folga = boring_home_folga();
+    let (lado, desce) = boring_home_capa(folga);
+    add_hit(HitId::Painel, rf(l, y, r, y + 133.0 + folga), HUB_MUSIC_ARG);
+    let art = rf(l + 5.0, y + 5.0 + desce, l + 5.0 + lado, y + 5.0 + desce + lado);
+    boring_music_waves(dc, rf(l, y, r, y + 133.0 + folga));
     if !boring_art_morph_active() { draw_art(dc, br, art, 13.0); }
     if st.m.has { add_hit(HitId::Art, art, 0); }
-    let x = l + 110.0;
+    let x = l + lado + 20.0;
+    // os textos e controles ficam no meio da altura que sobra
+    let my = y + folga / 2.0;
     let title = if st.m.has { st.m.title.clone() } else { tr("Nada tocando") };
     let tint = if st.m.has { clarear(cor_da_capa_suave(), 0.6) } else { GRAY };
-    boring_marquee(dc, br, &title, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(x, y + 5.0, r, y + 23.0), WHITE);
-    boring_marquee(dc, br, &st.m.artist, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, y + 23.0, r, y + 41.0), tint);
-    boring_timeline(dc, br, x, r, y + 48.0, tint);
+    boring_marquee(dc, br, &title, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), rf(x, my + 5.0, r, my + 23.0), WHITE);
+    boring_marquee(dc, br, &st.m.artist, &fonte_painel(13.0, DWRITE_FONT_WEIGHT_NORMAL), rf(x, my + 23.0, r, my + 41.0), tint);
+    boring_timeline(dc, br, x, r, my + 48.0, tint);
     let cx = (x + r) / 2.0;
-    let cy = y + 88.0;
+    let cy = my + 88.0;
     let controls = [
         (HitId::Embaralha, "shuffle", -2.0, st.m.has && st.m.can_shuffle, 0),
         (HitId::Prev, "backward.fill", -1.0, st.m.has, 0),
@@ -11269,7 +11291,7 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         sym(dc, br, icon, around(bx, cy, size, size), c);
         if enabled { add_hit(id, around(bx, cy, gap.min(30.0), 28.0), arg); }
     }
-    let utility_y = y + 116.0;
+    let utility_y = my + 116.0;
     let seekable = boring_seekable();
     let utility = [
         (HitId::BoringMediaSkip, "gobackward.15", "ilha_media_skip", seekable, -15),
@@ -11284,10 +11306,10 @@ unsafe fn draw_boring_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b
         sym(dc, br, icon, around(bx, utility_y, 14.0, 14.0), c);
         if enabled { add_hit(id, around(bx, utility_y, gap.min(30.0), 24.0), arg); }
     }
-    draw_boring_calendar(dc, br, rf(calendar_left, y, calendar_right, y + 120.0));
-    if mirror { draw_boring_mirror(dc, br, rf(calendar_right + 15.0, y, full_r, y + 120.0)); }
+    draw_boring_calendar(dc, br, rf(calendar_left, y, calendar_right, y + 120.0 + folga));
+    if mirror { draw_boring_mirror(dc, br, rf(calendar_right + 15.0, y, full_r, y + 120.0 + folga)); }
     let devices = boring_battery_tiles();
-    let mut base_y = b.top + boring_home_base_h() - scroll;
+    let mut base_y = b.top + boring_home_base_h() + folga - scroll;
     if BORING_BATTERY_DETAILS.load(Ordering::Relaxed) && st.has_battery {
         let card = rf(l, base_y, full_r, base_y + BORING_BATTERY_CARD_H);
         hub_card(dc, br, card, false);
@@ -12832,13 +12854,14 @@ unsafe fn draw_boring_art_morph(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBru
     let closed_x = closed.left + size_of(Mode::Media).rt + 6.0;
     let closed_y = closed.top + st.bar_pt / 2.0 - side / 2.0;
     let open_x = open.left + size_of(Mode::Open).rt + 17.0;
-    let open_y = open.top + boring_header_h() + 4.0 + 17.0 - st.panel_scroll;
+    let (lado, desce) = boring_home_capa(boring_home_folga());
+    let open_y = open.top + boring_header_h() + 4.0 + 17.0 + desce - st.panel_scroll;
     let width = (open.right - open.left) - (closed.right - closed.left);
     let t = if width.abs() > 0.1 { ((st.w.x - (closed.right - closed.left)) / width).clamp(0.0, 1.0) } else { 1.0 };
     let lerp = |a: f32, b: f32| a + (b - a) * t;
     let x = lerp(closed_x, open_x);
     let y = lerp(closed_y, open_y);
-    let size = lerp(side, 90.0);
+    let size = lerp(side, lado);
     draw_art(dc, br, rf(x, y, x + size, y + size), lerp(4.0, 13.0));
 }
 fn shape_rect() -> RectF {
@@ -14939,7 +14962,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         return LRESULT(0);
                     }
                     if matches!(hit.id, HitId::BoringCalendarList | HitId::BoringReminderComplete | HitId::BoringCalendarOpen | HitId::BoringMeetingJoin) {
-                        let limit = BORING_DRAWN_AGENDA.get().as_ref().map_or(0, |agenda| agenda.items.len().saturating_sub(3)) as i32;
+                        let limit = BORING_DRAWN_AGENDA.get().as_ref().map_or(0, |agenda| agenda.items.len().saturating_sub(boring_agenda_linhas(120.0 + boring_home_folga()))) as i32;
                         let cur = BORING_AGENDA_SCROLL.load(Ordering::Relaxed);
                         BORING_AGENDA_SCROLL.store((cur - step).clamp(0, limit), Ordering::Relaxed);
                         paint();

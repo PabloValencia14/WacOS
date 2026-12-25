@@ -146,7 +146,20 @@ unsafe fn bolha_forma(c: Ponto, r: f32, vao: f32, parede: f32) -> Option<ID2D1Ge
     let g = ui::d2d().CreatePathGeometry().ok()?;
     let sk = g.Open().ok()?;
     sk.SetFillMode(D2D1_FILL_MODE_WINDING);
-    let arco = |p: Ponto| D2D1_ARC_SEGMENT { point: p, size: D2D_SIZE_F { width: r, height: r }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: D2D1_ARC_SIZE_LARGE };
+    // o arco horário de centro `c`, do ângulo `de` ao `ate` (rad), em trechos de até 90°
+    let arco = |de: f32, ate: f32| {
+        let n = ((ate - de) / std::f32::consts::FRAC_PI_2).ceil().max(1.0);
+        let passo = (ate - de) / n;
+        let k = r * 4.0 / 3.0 * (passo / 4.0).tan();
+        for i in 0..n as usize {
+            let ((s0, c0), (s1, c1)) = ((de + passo * i as f32).sin_cos(), (de + passo * (i + 1) as f32).sin_cos());
+            sk.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: pt(c.x + r * c0 - k * s0, c.y + r * s0 + k * c0),
+                point2: pt(c.x + r * c1 + k * s1, c.y + r * s1 - k * c1),
+                point3: pt(c.x + r * c1, c.y + r * s1),
+            });
+        }
+    };
     if let Some((ang, meia)) = pescoco(vao, r) {
         let (sn, cs) = ang.sin_cos();
         let (cima, baixo) = (pt(c.x + r * cs, c.y - r * sn), pt(c.x + r * cs, c.y + r * sn));
@@ -154,16 +167,15 @@ unsafe fn bolha_forma(c: Ponto, r: f32, vao: f32, parede: f32) -> Option<ID2D1Ge
         // sai tangente à bolha e chega tangente à parede: a curva côncava do líquido
         let (sai, chega) = (d * 0.55, meia * 0.62);
         sk.BeginFigure(baixo, D2D1_FIGURE_BEGIN_FILLED);
-        sk.AddArc(&arco(cima));
+        arco(ang, std::f32::consts::TAU - ang);
         sk.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(cima.x + sn * sai, cima.y + cs * sai), point2: pt(parede, c.y - meia + chega * 0.5), point3: pt(parede, c.y - meia) });
         sk.AddLine(pt(parede + 2.0, c.y - meia));
         sk.AddLine(pt(parede + 2.0, c.y + meia));
         sk.AddLine(pt(parede, c.y + meia));
         sk.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(parede, c.y + meia - chega * 0.5), point2: pt(baixo.x + sn * sai, baixo.y - cs * sai), point3: baixo });
     } else {
-        sk.BeginFigure(pt(c.x, c.y + r), D2D1_FIGURE_BEGIN_FILLED);
-        sk.AddArc(&D2D1_ARC_SEGMENT { arcSize: D2D1_ARC_SIZE_SMALL, ..arco(pt(c.x, c.y - r)) });
-        sk.AddArc(&D2D1_ARC_SEGMENT { arcSize: D2D1_ARC_SIZE_SMALL, ..arco(pt(c.x, c.y + r)) });
+        sk.BeginFigure(pt(c.x + r, c.y), D2D1_FIGURE_BEGIN_FILLED);
+        arco(0.0, std::f32::consts::TAU);
     }
     sk.EndFigure(D2D1_FIGURE_END_CLOSED);
     sk.Close().ok()?;

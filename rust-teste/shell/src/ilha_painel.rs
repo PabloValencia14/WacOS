@@ -1086,8 +1086,12 @@ unsafe fn px_timer_body(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, ca: 
         0 => notch_text("Timer", "Timer", "Temporizador"),
         fase => format!("Pomodoro · {}", pomodoro_nome(fase)),
     };
-    text(dc, br, &titulo, &f.val, rf(ca.left + 4.0, ca.top, ca.right, ca.top + 27.0), WHITE);
-    let ca = rf(ca.left, ca.top + 38.0, ca.right, ca.bottom);
+    // no notch o cabeçalho já diz o nome da seção
+    let com_titulo = !notch() || POMODORO.load(Ordering::Relaxed) != 0;
+    if com_titulo {
+        text(dc, br, &titulo, &f.val, rf(ca.left + 4.0, ca.top, ca.right, ca.top + 27.0), WHITE);
+    }
+    let ca = rf(ca.left, ca.top + if com_titulo { 38.0 } else { 8.0 }, ca.right, ca.bottom);
     let wacos = painel_wacos_aberto() || notch();
     px_giro_le();
     let laranja = if wacos { acento_wacos() } else { hexcor(0xff9f0a, 1.0) };
